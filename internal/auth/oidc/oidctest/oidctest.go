@@ -27,6 +27,7 @@ type Issuer struct {
 	kid    string
 	ecKey  *ecdsa.PrivateKey
 	ecKid  string
+	broken string
 }
 
 // NewIssuer starts an issuer that is closed when the test ends.
@@ -47,6 +48,27 @@ func NewIssuer(t testing.TB) *Issuer {
 	})
 	mux.HandleFunc("/jwks", func(w http.ResponseWriter, r *http.Request) {
 		i.mu.Lock()
+		mode := i.broken
+		i.mu.Unlock()
+		switch mode {
+		case "status":
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			return
+		case "garbage":
+			_, _ = w.Write([]byte("not json"))
+			return
+		case "drop":
+			if hj, ok := w.(http.Hijacker); ok {
+				if c, _, err := hj.Hijack(); err == nil {
+					c.Close()
+				}
+			}
+			return
+		case "hang":
+			<-r.Context().Done()
+			return
+		}
+		i.mu.Lock()
 		set := jose.JSONWebKeySet{Keys: []jose.JSONWebKey{
 			{Key: &i.rsaKey.PublicKey, KeyID: i.kid, Algorithm: "RS256", Use: "sig"},
 			{Key: &i.ecKey.PublicKey, KeyID: i.ecKid, Algorithm: "ES256", Use: "sig"},
@@ -65,6 +87,27 @@ func (i *Issuer) URL() string { return i.srv.URL }
 
 // Client returns an HTTP client for the issuer.
 func (i *Issuer) Client() *http.Client { return i.srv.Client() }
+
+// BreakKeys makes /jwks fail until FixKeys. Modes: "status" (503), "garbage"
+// (200, non-JSON body), "drop" (connection closed) and "hang" (no reply until
+// the request context ends). Discovery is never broken.
+func (i *Issuer) BreakKeys(mode string) {
+	switch mode {
+	case "status", "garbage", "drop", "hang":
+	default:
+		i.t.Fatalf("oidctest: unknown BreakKeys mode %q", mode)
+	}
+	i.mu.Lock()
+	i.broken = mode
+	i.mu.Unlock()
+}
+
+// FixKeys ends BreakKeys.
+func (i *Issuer) FixKeys() {
+	i.mu.Lock()
+	i.broken = ""
+	i.mu.Unlock()
+}
 
 // RotateKey replaces the signing keys with new ones under new kids.
 func (i *Issuer) RotateKey() {
