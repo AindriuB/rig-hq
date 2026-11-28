@@ -1,0 +1,320 @@
+package oidcdev
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"log"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+type fake struct {
+	srv         *httptest.Server
+	noDevice    bool
+	devForm     map[string][]string
+	pollReplies []string // error codes in order; "" = success
+	polls       atomic.Int32
+	pollTimes   []time.Time
+	refreshFn   func(form map[string][]string) (int, map[string]any)
+	refreshes   atomic.Int32
+	mu          sync.Mutex
+}
+
+func newFake(t *testing.T) *fake {
+	f := &fake{}
+	mux := http.NewServeMux()
+	f.srv = httptest.NewServer(mux)
+	t.Cleanup(f.srv.Close)
+	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
+		d := map[string]any{
+			"issuer": f.srv.URL, "authorization_endpoint": f.srv.URL + "/auth",
+			"token_endpoint": f.srv.URL + "/token", "jwks_uri": f.srv.URL + "/jwks",
+		}
+		if !f.noDevice {
+			d["device_authorization_endpoint"] = f.srv.URL + "/device"
+		}
+		json.NewEncoder(w).Encode(d)
+	})
+	mux.HandleFunc("/device", func(w http.ResponseWriter, r *http.Request) {
+		r.ParseForm()
+		f.devForm = r.PostForm
+		json.NewEncoder(w).Encode(map[string]any{
+			"device_code": "dc", "user_code": "ABCD", "verification_uri": "https://v/x",
+			"verification_uri_complete": "https://v/x?c=ABCD", "expires_in": 60, "interval": 1,
+		})
+	})
+	mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
+		r.ParseForm()
+		w.Header().Set("Content-Type", "application/json")
+		if r.PostForm.Get("grant_type") == "refresh_token" {
+			f.refreshes.Add(1)
+			code, body := f.refreshFn(r.PostForm)
+			w.WriteHeader(code)
+			json.NewEncoder(w).Encode(body)
+			return
+		}
+		f.mu.Lock()
+		n := int(f.polls.Add(1)) - 1
+		f.pollTimes = append(f.pollTimes, time.Now())
+		f.mu.Unlock()
+		code := ""
+		if n < len(f.pollReplies) {
+			code = f.pollReplies[n]
+		}
+		if code != "" {
+			w.WriteHeader(400)
+			json.NewEncoder(w).Encode(map[string]any{"error": code})
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{"access_token": "A1", "refresh_token": "R1", "expires_in": 3600})
+	})
+	return f
+}
+
+func fastUnit(t *testing.T) {
+	old := intervalUnit
+	intervalUnit = 20 * time.Millisecond
+	t.Cleanup(func() { intervalUnit = old })
+}
+
+func (f *fake) cfg() Config { return Config{Issuer: f.srv.URL, ClientID: "relay"} }
+
+func TestLoginPollsPendingAndSlowDown(t *testing.T) {
+	fastUnit(t)
+	f := newFake(t)
+	f.pollReplies = []string{"authorization_pending", "slow_down", ""}
+	var prompts int
+	var uri, code string
+	tok, err := Login(context.Background(), f.cfg(), func(u, c, _ string) { prompts++; uri, code = u, c })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prompts != 1 || uri != "https://v/x" || code != "ABCD" {
+		t.Fatalf("prompt %d %q %q", prompts, uri, code)
+	}
+	if tok.Access != "A1" || tok.Refresh != "R1" || tok.Expiry.IsZero() {
+		t.Fatalf("tokens %+v", tok)
+	}
+	// poll 3 follows slow_down: gap must be at least interval + 5 units = 6 units.
+	if gap := f.pollTimes[2].Sub(f.pollTimes[1]); gap < 6*intervalUnit-5*time.Millisecond {
+		t.Fatalf("slow_down gap %v", gap)
+	}
+}
+
+func TestNoDeviceFlow(t *testing.T) {
+	f := newFake(t)
+	f.noDevice = true
+	called := false
+	_, err := Login(context.Background(), f.cfg(), func(string, string, string) { called = true })
+	if !errors.Is(err, ErrNoDeviceFlow) || called {
+		t.Fatalf("err=%v called=%v", err, called)
+	}
+}
+
+func TestTerminalCodes(t *testing.T) {
+	for _, c := range []string{"expired_token", "access_denied"} {
+		t.Run(c, func(t *testing.T) {
+			fastUnit(t)
+			f := newFake(t)
+			f.pollReplies = []string{c}
+			_, err := Login(context.Background(), f.cfg(), nil)
+			if err == nil || !strings.Contains(err.Error(), c) {
+				t.Fatalf("err=%v", err)
+			}
+		})
+	}
+}
+
+func TestLoginCancel(t *testing.T) {
+	f := newFake(t)
+	f.pollReplies = []string{"authorization_pending", "authorization_pending", "authorization_pending"}
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() { time.Sleep(100 * time.Millisecond); cancel() }()
+	start := time.Now()
+	_, err := Login(ctx, f.cfg(), nil) // 1 s interval
+	if !errors.Is(err, context.Canceled) || time.Since(start) > 900*time.Millisecond {
+		t.Fatalf("err=%v after %v", err, time.Since(start))
+	}
+}
+
+func TestDefaultScopesAndClientID(t *testing.T) {
+	fastUnit(t)
+	f := newFake(t)
+	if _, err := Login(context.Background(), f.cfg(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.devForm["scope"]; len(got) != 1 || got[0] != "rig.events:write offline_access" {
+		t.Fatalf("scope %v", got)
+	}
+	if got := f.devForm["client_id"]; len(got) != 1 || got[0] != "relay" {
+		t.Fatalf("client_id %v", got)
+	}
+}
+
+func TestCustomScopes(t *testing.T) {
+	fastUnit(t)
+	f := newFake(t)
+	c := f.cfg()
+	c.Scopes = []string{"a", "b"}
+	if _, err := Login(context.Background(), c, nil); err != nil {
+		t.Fatal(err)
+	}
+	if f.devForm["scope"][0] != "a b" {
+		t.Fatalf("scope %v", f.devForm["scope"])
+	}
+}
+
+func okRefresh(form map[string][]string) (int, map[string]any) {
+	return 200, map[string]any{"access_token": "A2", "refresh_token": "R2", "expires_in": 3600}
+}
+
+func TestTokenFreshDoesNotRefresh(t *testing.T) {
+	f := newFake(t)
+	f.refreshFn = okRefresh
+	s := NewSource(f.cfg(), Tokens{Access: "A0", Refresh: "R0", Expiry: time.Now().Add(time.Hour)}, nil)
+	a, err := s.Token(context.Background())
+	if err != nil || a != "A0" || f.refreshes.Load() != 0 {
+		t.Fatalf("a=%q err=%v n=%d", a, err, f.refreshes.Load())
+	}
+}
+
+func TestTokenRefreshesNearExpiryAndPersistsFirst(t *testing.T) {
+	f := newFake(t)
+	f.refreshFn = okRefresh
+	var persisted Tokens
+	var order []string
+	s := NewSource(f.cfg(), Tokens{Access: "A0", Refresh: "R0", Expiry: time.Now().Add(10 * time.Second)},
+		func(_ context.Context, tk Tokens) error { persisted = tk; order = append(order, "persist"); return nil })
+	a, err := s.Token(context.Background())
+	order = append(order, "return")
+	if err != nil || a != "A2" {
+		t.Fatalf("a=%q err=%v", a, err)
+	}
+	if persisted.Access != "A2" || persisted.Refresh != "R2" || strings.Join(order, ",") != "persist,return" {
+		t.Fatalf("persisted %+v order %v", persisted, order)
+	}
+}
+
+func TestRefreshKeepsOldRefreshWhenNotRotated(t *testing.T) {
+	f := newFake(t)
+	f.refreshFn = func(map[string][]string) (int, map[string]any) {
+		return 200, map[string]any{"access_token": "A2", "expires_in": 3600}
+	}
+	var persisted Tokens
+	s := NewSource(f.cfg(), Tokens{Access: "A0", Refresh: "R0"}, func(_ context.Context, tk Tokens) error { persisted = tk; return nil })
+	if err := s.Refresh(context.Background()); err != nil || persisted.Refresh != "R0" {
+		t.Fatalf("err=%v %+v", err, persisted)
+	}
+}
+
+func TestRefreshAlwaysRefreshes(t *testing.T) {
+	f := newFake(t)
+	f.refreshFn = okRefresh
+	s := NewSource(f.cfg(), Tokens{Access: "A0", Refresh: "R0", Expiry: time.Now().Add(time.Hour)}, nil)
+	if err := s.Refresh(context.Background()); err != nil || f.refreshes.Load() != 1 {
+		t.Fatalf("err=%v n=%d", err, f.refreshes.Load())
+	}
+}
+
+func TestInvalidGrantSaysLoginAgain(t *testing.T) {
+	f := newFake(t)
+	f.refreshFn = func(map[string][]string) (int, map[string]any) {
+		return 400, map[string]any{"error": "invalid_grant"}
+	}
+	s := NewSource(f.cfg(), Tokens{Access: "A0", Refresh: "R0"}, nil)
+	err := s.Refresh(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "righq-relay login") {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestConcurrentTokenSingleRefresh(t *testing.T) {
+	f := newFake(t)
+	f.refreshFn = func(m map[string][]string) (int, map[string]any) {
+		time.Sleep(100 * time.Millisecond)
+		return okRefresh(m)
+	}
+	s := NewSource(f.cfg(), Tokens{Access: "A0", Refresh: "R0", Expiry: time.Now().Add(time.Second)}, nil)
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if a, err := s.Token(context.Background()); err != nil || a != "A2" {
+				t.Errorf("a=%q err=%v", a, err)
+			}
+		}()
+	}
+	wg.Wait()
+	if n := f.refreshes.Load(); n != 1 {
+		t.Fatalf("refreshes=%d", n)
+	}
+}
+
+func TestConcurrentRefreshSingleFlight(t *testing.T) {
+	f := newFake(t)
+	f.refreshFn = func(m map[string][]string) (int, map[string]any) {
+		time.Sleep(100 * time.Millisecond)
+		return okRefresh(m)
+	}
+	s := NewSource(f.cfg(), Tokens{Access: "A0", Refresh: "R0"}, nil)
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() { defer wg.Done(); _ = s.Refresh(context.Background()) }()
+	}
+	wg.Wait()
+	if n := f.refreshes.Load(); n != 1 {
+		t.Fatalf("refreshes=%d", n)
+	}
+}
+
+func TestNoTokenInErrorsOrLogs(t *testing.T) {
+	const sentinel = "SENTINEL-SECRET-TOKEN"
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(nil) })
+	f := newFake(t)
+	f.refreshFn = func(map[string][]string) (int, map[string]any) {
+		return 400, map[string]any{"error": "invalid_request", "access_token": sentinel, "refresh_token": sentinel, "error_description": sentinel}
+	}
+	s := NewSource(f.cfg(), Tokens{Access: sentinel, Refresh: sentinel}, nil)
+	err := s.Refresh(context.Background())
+	if err == nil || strings.Contains(err.Error(), sentinel) || strings.Contains(buf.String(), sentinel) {
+		t.Fatalf("err=%v log=%q", err, buf.String())
+	}
+	f.refreshFn = func(map[string][]string) (int, map[string]any) { return 500, map[string]any{"x": sentinel} }
+	if err := s.Refresh(context.Background()); err == nil || strings.Contains(err.Error(), sentinel) {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestPersistRetriedAfterFailure(t *testing.T) {
+	var calls int
+	var failOnce = true
+	src := NewSource(Config{}, Tokens{Access: "A2", Refresh: "R2", Expiry: time.Now().Add(time.Hour)}, func(context.Context, Tokens) error {
+		calls++
+		if failOnce {
+			failOnce = false
+			return errors.New("disk full")
+		}
+		return nil
+	})
+	src.dirty = true
+	if _, err := src.Token(context.Background()); err == nil {
+		t.Fatal("expected persist error")
+	}
+	if tok, err := src.Token(context.Background()); err != nil || tok != "A2" {
+		t.Fatalf("got %q %v", tok, err)
+	}
+	if calls != 2 {
+		t.Fatalf("persist calls = %d, want 2", calls)
+	}
+}
