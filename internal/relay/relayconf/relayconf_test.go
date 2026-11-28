@@ -41,6 +41,13 @@ func TestPrecedencePerField(t *testing.T) {
 	if err != nil || c.Rig != "rig" || c.Interval != 2*time.Second || c.Store != "keychain" || c.MaxEvents != 1000 || c.MaxBytes != 4<<20 {
 		t.Fatalf("defaults: %+v %v", c, err)
 	}
+	ucd, uerr := os.UserConfigDir()
+	if uerr != nil {
+		t.Fatal(uerr)
+	}
+	if want := filepath.Join(ucd, "righq-relay", "credentials.json"); c.StoreFile != want {
+		t.Fatalf("default StoreFile = %q, want %q", c.StoreFile, want)
+	}
 }
 
 func TestFileMaxima(t *testing.T) {
