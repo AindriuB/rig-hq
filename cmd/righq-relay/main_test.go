@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/AindriuB/rig-hq/internal/relay/relayconf"
 	"github.com/AindriuB/rig-hq/internal/relay/secret"
 	"github.com/AindriuB/rig-hq/internal/relay/state"
 )
@@ -642,4 +643,38 @@ func TestInGitTreePathsAreRefused(t *testing.T) {
 	}
 	// Outside any git tree is accepted.
 	e.login(srv, patSentinel)
+}
+
+func TestStoreFileSymlinkInsideCloneIsRefused(t *testing.T) {
+	e := newEnv(t)
+	outside := filepath.Join(t.TempDir(), "cred.json")
+	e.write(outside, "{}", 0o600)
+	link := filepath.Join(e.repo, "link.json")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Fatal(err)
+	}
+	var stderr strings.Builder
+	_, code := loadConf(common{server: "http://127.0.0.1:1", config: e.config, store: "file", storeFile: link}, relayconf.Overrides{}, func(string) string { return "" }, &stderr)
+	if code != 2 || !strings.Contains(stderr.String(), "git working tree") {
+		t.Fatalf("exit %d, stderr %q", code, stderr.String())
+	}
+}
+
+func TestKeychainStoreIgnoresDefaultStoreFileInGitHome(t *testing.T) {
+	home := t.TempDir()
+	if err := os.Mkdir(filepath.Join(home, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := filepath.Join(t.TempDir(), "cfg.json")
+	getenv := func(k string) string {
+		if k == "HOME" {
+			return home
+		}
+		return ""
+	}
+	var stderr strings.Builder
+	_, code := loadConf(common{server: "http://127.0.0.1:1", config: cfg, store: "keychain"}, relayconf.Overrides{}, getenv, &stderr)
+	if code != 0 {
+		t.Fatalf("keychain refused: exit %d, stderr %q", code, stderr.String())
+	}
 }

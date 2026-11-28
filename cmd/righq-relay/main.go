@@ -110,9 +110,11 @@ func loadConf(c common, o relayconf.Overrides, getenv func(string) string, stder
 		}
 		return cfg, 1
 	}
-	if err := refuseInGitTree(cfg.StoreFile); err != nil {
-		fmt.Fprintf(stderr, "righq-relay: %v\n", err)
-		return cfg, 2
+	if cfg.Store == "file" {
+		if err := refuseInGitTree(cfg.StoreFile); err != nil {
+			fmt.Fprintf(stderr, "righq-relay: %v\n", err)
+			return cfg, 2
+		}
 	}
 	return cfg, 0
 }
@@ -129,8 +131,10 @@ func refuseInGitTree(p string) error {
 	if err != nil {
 		return err
 	}
-	// Resolve symlinks on the deepest existing ancestor.
-	existing, rest := abs, ""
+	// Resolve symlinks on the deepest existing ancestor of the parent
+	// directory (where a store writes its temp file), not on the file itself.
+	base := filepath.Base(abs)
+	existing, rest := filepath.Dir(abs), ""
 	for {
 		if _, err := os.Lstat(existing); err == nil {
 			break
@@ -145,7 +149,7 @@ func refuseInGitTree(p string) error {
 	if r, err := filepath.EvalSymlinks(existing); err == nil {
 		existing = r
 	}
-	full := filepath.Join(existing, rest)
+	full := filepath.Join(existing, rest, base)
 	for d := filepath.Dir(full); ; d = filepath.Dir(d) {
 		if _, err := os.Lstat(filepath.Join(d, ".git")); err == nil {
 			return fmt.Errorf("%s is inside a git working tree (%s); keep config and credentials outside any repository", p, d)
