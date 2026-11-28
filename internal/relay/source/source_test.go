@@ -157,10 +157,12 @@ func TestWorkflow(t *testing.T) {
 		t.Fatalf("argv %q", b)
 	}
 	for _, bad := range []string{`{"workflow":{"name":"","version":1}}`, `{"workflow":{"name":"a","version":0}}`, `{}`, `x`} {
-		bin, _ := fakeRig(t, bad, "", 0)
-		if _, _, err := (Runner{Bin: bin, Repo: "/r"}).Workflow(context.Background()); err == nil {
-			t.Errorf("%s: want error", bad)
-		}
+		t.Run(bad, func(t *testing.T) {
+			bin, _ := fakeRig(t, bad, "", 0)
+			if _, _, err := (Runner{Bin: bin, Repo: "/r"}).Workflow(context.Background()); err == nil {
+				t.Errorf("%s: want error", bad)
+			}
+		})
 	}
 }
 
