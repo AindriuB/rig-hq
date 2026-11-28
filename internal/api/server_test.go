@@ -157,3 +157,66 @@ func TestMetricsMethodLabelBounded(t *testing.T) {
 		t.Error("expected OTHER method label")
 	}
 }
+
+func routed(patterns ...string) *Server {
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })
+	var rs []Route
+	for _, p := range patterns {
+		rs = append(rs, Route{p, h})
+	}
+	return NewServer(Options{Routes: rs})
+}
+
+func TestRouteLabel(t *testing.T) {
+	s := routed("GET /v1/things/{id}")
+	if w := get(s.Handler(), "GET", "/v1/things/7"); w.Code != 204 {
+		t.Fatal(w.Code)
+	}
+	body := get(s.Handler(), "GET", "/metrics").Body.String()
+	if !strings.Contains(body, `route="GET /v1/things/{id}"`) {
+		t.Fatalf("route label missing:\n%s", body)
+	}
+}
+
+func TestMethodNotAllowed(t *testing.T) {
+	s := routed("GET /v1/things/{id}", "PUT /v1/things/{id}")
+	w := get(s.Handler(), "DELETE", "/v1/things/1")
+	if w.Code != 405 || w.Header().Get("Allow") != "GET, HEAD, PUT" ||
+		w.Header().Get("Content-Type") != "application/problem+json" || !strings.Contains(w.Body.String(), `"code":"METHOD_NOT_ALLOWED"`) {
+		t.Fatalf("%d %v %s", w.Code, w.Header(), w.Body)
+	}
+	w = get(routed("GET /v1/things/{id}").Handler(), "DELETE", "/v1/things/1")
+	if w.Header().Get("Allow") != "GET, HEAD" {
+		t.Fatal(w.Header().Get("Allow"))
+	}
+	if w := get(s.Handler(), "HEAD", "/v1/things/1"); w.Code != 204 {
+		t.Fatal(w.Code)
+	}
+}
+
+func TestV1Fallback(t *testing.T) {
+	var hit bool
+	v1 := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hit = true; w.WriteHeader(204) })
+	s := NewServer(Options{V1: v1, Routes: []Route{{"GET /v1/things/{id}", v1}}})
+	hit = false
+	if w := get(s.Handler(), "GET", "/v1/x"); w.Code != 204 || !hit {
+		t.Fatal(w.Code)
+	}
+	w := get(routed("GET /v1/a").Handler(), "GET", "/v1/x")
+	if w.Code != 404 || w.Header().Get("Content-Type") != "application/problem+json" {
+		t.Fatalf("%d %v", w.Code, w.Header())
+	}
+}
+
+func TestMalformedRoutePanics(t *testing.T) {
+	for _, p := range []string{"/v1/x", "GET /x", "GET v1/x"} {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("no panic for %q", p)
+				}
+			}()
+			routed(p)
+		}()
+	}
+}
