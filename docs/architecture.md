@@ -1,0 +1,52 @@
+# Architecture
+
+rig-hq is an optional, read-only team view over rig's per-task event logs. The full spec, including decisions and open questions, is `docs/design.md`; this file only orients.
+
+## Components
+
+| Component | Directory | Port | Owns |
+|---|---|---|---|
+| righq (API server) | `cmd/righq`, `internal/api` | not yet fixed | The `/v1` REST API, ops endpoints, SSE stream, `righq admin` CLI. Stateless. |
+| righq-relay | `cmd/righq-relay` | none | Per-developer forwarder: reads `rig events --follow --json --cursor-file`, POSTs batches, advances the cursor on ack. |
+| auth | `internal/auth` | n/a | `oidc` and `builtin` modes behind one principal model. |
+| ingest and projection | `internal/ingest`, `internal/projection` | n/a | Verbatim idempotent event store and folded task state. |
+| Postgres store | `internal/store/postgres` | 5432 | The only database; events in jsonb plus typed projection tables. |
+| admin | `internal/admin` | n/a | Teams, membership, repo-to-team mapping, builtin tokens. |
+
+## Repository topology
+
+Three public repositories under `github.com/AindriuB`, each its own repo and Go module. Sibling directories under `/srv/dev/projects/` are untracked from each other's side, not submodules.
+
+| Repo | Role |
+|---|---|
+| rig-hq | This repo: the API server and relay. |
+| rig-eventlog | Shared event model and fold (`github.com/AindriuB/rig-eventlog`). Imported by rig and rig-hq. |
+| rig | The CLI that writes the event logs. |
+
+```
+git clone https://github.com/AindriuB/rig-hq.git
+git clone https://github.com/AindriuB/rig-eventlog.git
+git clone https://github.com/AindriuB/rig.git
+```
+
+Use SSH remotes instead if you push from this host.
+
+## How they talk
+
+- rig writes events locally (git refs). The relay, run by each developer, reads them through the `rig events` CLI and POSTs to `righq` over HTTPS (`POST /v1/events`). The relay calls the server; the server never calls out to developers.
+- righq nodes share only Postgres; cross-node SSE fan-out uses LISTEN/NOTIFY.
+- The contract is the OpenAPI spec in `docs/`, and the event format owned by rig-eventlog.
+- Consumers (a later dashboard, rig-crew roles) call the read endpoints.
+
+## Boundaries that must not be crossed
+
+- rig-hq never writes task state except by folding ingested events with rig-eventlog. No other code computes task state.
+- The API has no human write path. Admin is CLI only.
+- Realm and developer identity come from the token, never the request body.
+- No anonymous access in any mode, except the ops endpoints.
+- The server URL and tokens never come from a repo-tracked file, following rig's trust rule.
+- Every row carries `realm_id`.
+
+## Decisions worth knowing
+
+See `docs/design.md` (all dated 2026-11-28). Notably: event-log replication was chosen over hook snapshots and over a remote Store backend.

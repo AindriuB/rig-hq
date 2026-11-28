@@ -1,0 +1,137 @@
+# rig-hq design
+
+Agreed 2026-11-28. This is the durable spec the planner reads. Every item under "Decisions" is decided; only the section "Open questions" is not.
+
+## What rig is, and what rig-hq adds
+
+rig (`github.com/AindriuB/rig`) is a harness-agnostic CLI for a branch-per-task agentic workflow. Each task is an append-only event log, stored locally as git refs in each developer's clone. Nothing outside that clone sees it.
+
+rig-hq is an optional, self-hosted, read-only team view. Every developer's rig pushes its event logs to one server, so a scrum master or project manager can see what each developer and their agent swarms are working on, and what is in flight, blocked or stale.
+
+Two usage modes, both supported:
+
+1. Beside Jira. A product owner or tech lead creates Jira issues and developers start the loop from them. rig already links a task to a tracker issue (`external`). The breakdown into designs, sub-tasks and findings lives in rig and shows in rig-hq.
+2. Instead of Jira. Planning and tracking happen entirely in rig and are viewed in rig-hq.
+
+This repo is the REST API only. A dashboard UI is a separate, later project that consumes the API. The API offers no human writes in any planned version: the only writer is rig, through the relay.
+
+## Repositories
+
+All public, Apache-2.0, under `github.com/AindriuB`. Public so GitHub Actions CI runs.
+
+| Repo | Status | Holds |
+|---|---|---|
+| rig-eventlog | new | Go module `github.com/AindriuB/rig-eventlog`, package `eventlog`: event and payload types, fold of events into task state (task, findings, notes, counters), merge/dedupe, feed cursor. Stdlib only. Versioned independently. |
+| rig | existing | Imports rig-eventlog for its event model. Keeps its git-refs Store backend. |
+| rig-hq | new | `cmd/righq` (API server), `cmd/righq-relay` (forwarder), `internal/{api,auth,ingest,projection,store/postgres,admin}`, `docs/` with the OpenAPI spec. |
+
+rig-eventlog is extracted from rig's `internal/store` (`store.go:151-186` Store port, `event.go:42-75` Event, `feed.go` Cursor, `merge.go`), because `internal/` cannot be imported across modules. Its event format is part of a compatibility promise: a change that alters how existing events fold is a breaking change. rig's existing conformance tests (`internal/store/storetest`) must pass unchanged; they are the proof that extraction changed no behaviour.
+
+## Ingestion
+
+Decided: approach A, event-log replication.
+
+- The server stores rig events verbatim, append-only, idempotent on the event ULID. They are keyed by (realm, repo key `host/path`, task id).
+- Projections (current task state and so on) are folded with rig-eventlog, so rig-hq can never disagree with `rig task show`.
+- Gaps are detected on the per-log `seq`.
+- `righq-relay` runs `rig events --follow --json --cursor-file` (the dashboard pattern in rig `docs/hooks.md:255-285`), POSTs batches, and advances the cursor only after the server acks.
+- The relay's token lives in rig's secret store or the OS keychain, never in a repo file. The server URL follows rig's trust rule (as `tracker.url` does, see `internal/config/trust.go`): it is not read from a repo-tracked file.
+
+Rejected alternatives:
+
+- B, hook snapshots: loses history, has order races, and needs a hook on every developer's machine.
+- C, server as rig's remote Store: too invasive, with network on every agent write. That is rig's own phase-4 `rig sync`. The event API should be shaped so it could later serve as a sync target.
+
+## API
+
+Versioned under `/v1`, described by OpenAPI, served at `/openapi.json`.
+
+| Endpoint | Purpose | Scope |
+|---|---|---|
+| `POST /v1/events` | Ingest a batch: `{source: repo key, clone id, workflow name+version; events[]}`. Realm and developer come from the token, never the body. Response: accepted and duplicate counts, per-task gaps. | `rig.events:write` |
+| `GET /v1/events` | Org feed; filters `since`, `kind`. | `rig.read` |
+| `GET /v1/events/stream` | SSE live feed. Cross-node fan-out via Postgres LISTEN/NOTIFY. | `rig.read` |
+| `GET /v1/tasks` | Paged; filters team, developer, repo, state, `external` (e.g. `jira:PROJ-123`), `updated_since`. | `rig.read` |
+| `GET /v1/tasks/{id}` | State, findings, notes, children, external link. | `rig.read` |
+| `GET /v1/tasks/{id}/events` | That task's event log. | `rig.read` |
+| `GET /v1/summary?team=` | Counts by state, in-flight per developer, blocked by open P1/P2 findings, stale, review rounds near the limit. | `rig.read` |
+| `GET /v1/teams`, `/v1/developers`, `/v1/repos` | Org model listings. | `rig.read` |
+| `/healthz`, `/readyz`, `/metrics`, `/openapi.json` | Ops. Unauthenticated. `/metrics` is Prometheus. | none |
+
+Decided: the ingest path is `/v1/events`, not `/v1/ingest`. Read results are scoped to the caller's teams unless the caller holds org-wide read. Admin is CLI only in v1 (`righq admin`: teams, membership, repo-to-team mapping, builtin tokens); there is no admin HTTP.
+
+## Org model
+
+One deployment is one organisation (for example a department), containing teams, which contain developers and repos. A repo may map to several teams. The server scales horizontally: N stateless `righq` nodes behind a load balancer, one Postgres.
+
+Realms are not in v1. Every row carries `realm_id` with a single default realm, so subdividing later needs no data migration. A realm will map to an issuer plus audience.
+
+## Auth
+
+righq is an OAuth2 resource server. Two modes sit behind one principal model (subject, realm, scopes, teams).
+
+| Mode | How it works |
+|---|---|
+| `oidc` | Validates JWTs from any standard issuer via discovery and JWKS. Accepted audiences and client IDs are configurable. Authorization comes from the standard `scope` claim only (`rig.events:write`, `rig.read`, `rig.admin`). Team membership is held in righq (admin CLI), not read from tokens. A configurable groups claim is a later option. |
+| `builtin` | The out-of-the-box default, because cost data will later be commercially sensitive. righq issues personal access tokens, stored hashed, scoped and expiring, managed by `righq admin token create\|list\|revoke`. |
+
+There is no anonymous access in any mode. Production guidance requires TLS.
+
+Relay auth: in builtin mode, a PAT. In oidc mode, the device-code flow where the issuer supports it, otherwise a pasted issuer token.
+
+Homelab PoC issuer: `https://auth.local/realms/home`, a custom Spring Authorization Server (RS256 JWT, JWKS at `/realms/home/oauth2/jwks`; grants authorization_code with PKCE S256, client_credentials, refresh, device_code, token-exchange). It needs only a client registration through its existing admin API, with no change to the auth project, which is parked. Unverified: its access tokens probably carry only `sub`, `aud` (the client id) and `scope`. That is enough, since authorization uses `scope` and teams live in righq, but confirm before relying on it.
+
+## Cost (aspirational, not v1)
+
+The model must leave room for it. rig is LLM- and harness-agnostic, so cost is a generic `usage` event attached to a task:
+
+- source (for example `claude-code`, `codex`, `human`)
+- metric (`tokens.input`, `tokens.output`, `time.active`, and so on)
+- unit and amount
+- optional `cost {currency, amount}`
+
+Token spend and developer time are the same shape from different sources. Pricing (model price tables, developer hourly rates) is applied at read time from server config and is never hard-coded per harness. Developer-time costing is optional. Claude Code can export cost and token metrics through OpenTelemetry; that is one possible source, not a dependency.
+
+## Stack
+
+- Go, matching rig and rig-crew. Stdlib `net/http` with Go 1.22+ routing, no framework. rig's `go.mod` says go 1.24.0; this host has 1.27.4.
+- pgx for Postgres. SQL migrations embedded in the binary.
+- Event payloads in jsonb, plus typed projection tables.
+- A standard OIDC/JWT library (go-oidc or lestrrat-go/jwx; see open questions).
+
+## Shipping
+
+- Distroless multi-arch (amd64, arm64) image `ghcr.io/aindriub/rig-hq`.
+- `compose.yaml` with righq and Postgres for one-command setup. Multi-node means several righq against one Postgres.
+- Signed releases following rig's `docs/release.md` habits, with manual publish.
+- Homelab PoC: `rig.local` behind Caddy, `auth.local` as issuer.
+- CI on GitHub Actions.
+
+## Build order
+
+| Phase | Content |
+|---|---|
+| 1 | Extract rig-eventlog and move rig onto it. |
+| 2 | rig-hq skeleton, auth (both modes), event store. |
+| 3 | Ingest, projections, read endpoints. |
+| 4 | `righq-relay`. |
+| 5 | SSE stream and multi-node. |
+| 6 | Image, compose, homelab PoC. |
+
+## Later (not v1)
+
+- Flow metrics: cycle time, time in state, throughput (cf. rig phase 5, `docs/design.md` near line 602).
+- Usage and cost endpoints.
+- Realms.
+- OIDC groups claim.
+- The dashboard UI, as a separate project.
+- Possibly serving as rig's phase-4 sync target.
+- rig-crew's PO and scrum-master roles (deferred, `README.md:34-40`) reading from rig-hq.
+
+## Open questions
+
+1. OIDC library: go-oidc or lestrrat-go/jwx.
+2. The exact rig-eventlog API surface. Decide while extracting in phase 1.
+3. Whether `righq-relay` later folds into rig as `rig sync`.
+4. How rig's own `docs/plan`, kept untracked on whichever machine maintains rig, records the rig-side change.
+5. How the relay is deployed per developer: manual, a systemd/launchd unit, or a rig queued hook.

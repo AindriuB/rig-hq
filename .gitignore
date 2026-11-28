@@ -1,0 +1,10 @@
+/.claude/
+/.worktrees/
+
+# The agent-kit loop docs and plan history stay local, as in rig and rig-crew:
+# they are the maintainers' working state, not part of what this repo publishes.
+/CLAUDE.md
+/docs/workflow.md
+/docs/plan/
+/righq
+/righq-relay
