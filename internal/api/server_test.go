@@ -143,3 +143,17 @@ func TestV1Mounted(t *testing.T) {
 		t.Fatal(w.Code)
 	}
 }
+
+func TestMetricsMethodLabelBounded(t *testing.T) {
+	s := NewServer(Options{Version: "v9"})
+	for _, m := range []string{"X0", "X1", "X2"} {
+		get(s.Handler(), m, "/healthz")
+	}
+	body := get(s.Handler(), "GET", "/metrics").Body.String()
+	if strings.Contains(body, `method="X0"`) {
+		t.Error("raw method leaked into labels")
+	}
+	if !strings.Contains(body, `method="OTHER"`) {
+		t.Error("expected OTHER method label")
+	}
+}

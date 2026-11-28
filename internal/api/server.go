@@ -149,9 +149,22 @@ func (s *Server) instrument(next http.Handler) http.Handler {
 		if sw.code == 0 {
 			sw.code = http.StatusOK
 		}
-		s.requests.WithLabelValues(r.Method, pattern, strconv.Itoa(sw.code)).Inc()
-		s.duration.WithLabelValues(r.Method, pattern).Observe(time.Since(start).Seconds())
+		method := metricMethod(r.Method)
+		s.requests.WithLabelValues(method, pattern, strconv.Itoa(sw.code)).Inc()
+		s.duration.WithLabelValues(method, pattern).Observe(time.Since(start).Seconds())
 	})
+}
+
+// metricMethod bounds the method label: client-supplied methods outside the
+// standard set collapse to OTHER.
+func metricMethod(m string) string {
+	switch m {
+	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut,
+		http.MethodPatch, http.MethodDelete, http.MethodConnect,
+		http.MethodOptions, http.MethodTrace:
+		return m
+	}
+	return "OTHER"
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
