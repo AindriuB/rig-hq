@@ -1,0 +1,281 @@
+// Package oidcdev logs the relay in with the OIDC device-code flow (RFC 8628)
+// and keeps its access token fresh. Errors and logs never carry token values.
+package oidcdev
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/coreos/go-oidc/v3/oidc"
+	"golang.org/x/oauth2"
+)
+
+// ErrNoDeviceFlow means the issuer does not advertise a device endpoint.
+var ErrNoDeviceFlow = errors.New("oidcdev: issuer offers no device authorization endpoint")
+
+// Config names the issuer and client. Scopes default to defaultScopes.
+type Config struct {
+	Issuer, ClientID string
+	Scopes           []string
+	HTTP             *http.Client
+}
+
+// Tokens is a token set the caller persists.
+type Tokens struct {
+	Access, Refresh string
+	Expiry          time.Time
+}
+
+// Prompt tells the user where to authorise the login.
+type Prompt func(verificationURI, userCode, verificationURIComplete string)
+
+var defaultScopes = []string{"rig.events:write", "offline_access"}
+
+// intervalUnit scales the server's interval and the slow_down step; tests shrink it.
+var intervalUnit = time.Second
+
+const refreshWindow = 30 * time.Second
+
+func (c Config) ctx(ctx context.Context) context.Context {
+	if c.HTTP != nil {
+		return oidc.ClientContext(ctx, c.HTTP)
+	}
+	return ctx
+}
+
+func (c Config) client() *http.Client {
+	if c.HTTP != nil {
+		return c.HTTP
+	}
+	return http.DefaultClient
+}
+
+func discover(ctx context.Context, cfg Config) (oauth2.Endpoint, error) {
+	p, err := oidc.NewProvider(cfg.ctx(ctx), cfg.Issuer)
+	if err != nil {
+		return oauth2.Endpoint{}, fmt.Errorf("oidcdev: discover issuer: %w", err)
+	}
+	var claims struct {
+		Device string `json:"device_authorization_endpoint"`
+	}
+	if err := p.Claims(&claims); err != nil {
+		return oauth2.Endpoint{}, fmt.Errorf("oidcdev: read discovery: %w", err)
+	}
+	ep := p.Endpoint()
+	ep.DeviceAuthURL = claims.Device
+	return ep, nil
+}
+
+func (c Config) oauth(ep oauth2.Endpoint) *oauth2.Config {
+	sc := c.Scopes
+	if len(sc) == 0 {
+		sc = defaultScopes
+	}
+	return &oauth2.Config{ClientID: c.ClientID, Endpoint: ep, Scopes: sc}
+}
+
+type tokenResp struct {
+	AccessToken  string `json:"access_token"`
+	RefreshToken string `json:"refresh_token"`
+	ExpiresIn    int64  `json:"expires_in"`
+	Error        string `json:"error"`
+}
+
+// Login runs the device flow and returns the issued tokens.
+func Login(ctx context.Context, cfg Config, prompt Prompt) (Tokens, error) {
+	ep, err := discover(ctx, cfg)
+	if err != nil {
+		return Tokens{}, err
+	}
+	if ep.DeviceAuthURL == "" {
+		return Tokens{}, ErrNoDeviceFlow
+	}
+	oc := cfg.oauth(ep)
+	da, err := oc.DeviceAuth(cfg.ctx(ctx))
+	if err != nil {
+		return Tokens{}, fmt.Errorf("oidcdev: device authorization: %s", describe(err))
+	}
+	if prompt != nil {
+		prompt(da.VerificationURI, da.UserCode, da.VerificationURIComplete)
+	}
+	interval := time.Duration(da.Interval) * intervalUnit
+	if da.Interval <= 0 {
+		interval = 5 * intervalUnit
+	}
+	deadline := time.Time{}
+	if !da.Expiry.IsZero() {
+		deadline = da.Expiry
+	}
+	for {
+		t := time.NewTimer(interval)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return Tokens{}, ctx.Err()
+		case <-t.C:
+		}
+		if !deadline.IsZero() && time.Now().After(deadline) {
+			return Tokens{}, errors.New("oidcdev: device login failed: expired_token")
+		}
+		tr, err := post(ctx, cfg, ep.TokenURL, url.Values{
+			"grant_type":  {"urn:ietf:params:oauth:grant-type:device_code"},
+			"device_code": {da.DeviceCode},
+			"client_id":   {cfg.ClientID},
+		})
+		if err != nil {
+			return Tokens{}, err
+		}
+		switch tr.Error {
+		case "":
+			return toTokens(tr, ""), nil
+		case "authorization_pending":
+		case "slow_down":
+			interval += 5 * intervalUnit
+		default:
+			return Tokens{}, fmt.Errorf("oidcdev: device login failed: %s", tr.Error)
+		}
+	}
+}
+
+// post sends a token-endpoint form and decodes the reply; never echoes the body.
+func post(ctx context.Context, cfg Config, tokenURL string, form url.Values) (tokenResp, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenURL, strings.NewReader(form.Encode()))
+	if err != nil {
+		return tokenResp{}, fmt.Errorf("oidcdev: token request: %w", urlErrOnly(err))
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+	resp, err := cfg.client().Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return tokenResp{}, ctx.Err()
+		}
+		return tokenResp{}, fmt.Errorf("oidcdev: token request: %w", urlErrOnly(err))
+	}
+	defer resp.Body.Close()
+	var tr tokenResp
+	if err := json.NewDecoder(http.MaxBytesReader(nil, resp.Body, 1<<20)).Decode(&tr); err != nil {
+		return tokenResp{}, fmt.Errorf("oidcdev: token endpoint returned status %d with an unreadable body", resp.StatusCode)
+	}
+	if tr.Error == "" && (resp.StatusCode != http.StatusOK || tr.AccessToken == "") {
+		return tokenResp{}, fmt.Errorf("oidcdev: token endpoint returned status %d without a token", resp.StatusCode)
+	}
+	return tr, nil
+}
+
+// urlErrOnly drops the request URL query/body details from transport errors.
+func urlErrOnly(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return ue.Err
+	}
+	return err
+}
+
+// describe renders an oauth2 error by its code only, never its body.
+func describe(err error) string {
+	var re *oauth2.RetrieveError
+	if errors.As(err, &re) {
+		if re.ErrorCode != "" {
+			return re.ErrorCode
+		}
+		return fmt.Sprintf("status %d", re.Response.StatusCode)
+	}
+	return urlErrOnly(err).Error()
+}
+
+func toTokens(tr tokenResp, oldRefresh string) Tokens {
+	t := Tokens{Access: tr.AccessToken, Refresh: tr.RefreshToken}
+	if t.Refresh == "" {
+		t.Refresh = oldRefresh
+	}
+	if tr.ExpiresIn > 0 {
+		t.Expiry = time.Now().Add(time.Duration(tr.ExpiresIn) * time.Second)
+	}
+	return t
+}
+
+// Source hands out a fresh access token, refreshing and persisting as needed.
+type Source struct {
+	cfg     Config
+	persist func(context.Context, Tokens) error
+
+	mu  sync.Mutex
+	t   Tokens
+	gen atomic.Uint64
+	ep  *oauth2.Endpoint
+}
+
+// NewSource wraps t. persist receives every refreshed token set before it is used.
+func NewSource(cfg Config, t Tokens, persist func(context.Context, Tokens) error) *Source {
+	return &Source{cfg: cfg, t: t, persist: persist}
+}
+
+// Token returns the access token, refreshing first when under 30 s remain.
+func (s *Source) Token(ctx context.Context) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.t.Access != "" && (s.t.Expiry.IsZero() || time.Until(s.t.Expiry) > refreshWindow) {
+		return s.t.Access, nil
+	}
+	if err := s.refreshLocked(ctx); err != nil {
+		return "", err
+	}
+	return s.t.Access, nil
+}
+
+// Refresh always refreshes, unless another caller's refresh finished while waiting.
+func (s *Source) Refresh(ctx context.Context) error {
+	gen := s.gen.Load()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.gen.Load() != gen {
+		return nil
+	}
+	return s.refreshLocked(ctx)
+}
+
+func (s *Source) refreshLocked(ctx context.Context) error {
+	if s.t.Refresh == "" {
+		return errors.New("oidcdev: no refresh token; run `righq-relay login` again")
+	}
+	if s.ep == nil {
+		ep, err := discover(ctx, s.cfg)
+		if err != nil {
+			return err
+		}
+		s.ep = &ep
+	}
+	tr, err := post(ctx, s.cfg, s.ep.TokenURL, url.Values{
+		"grant_type":    {"refresh_token"},
+		"refresh_token": {s.t.Refresh},
+		"client_id":     {s.cfg.ClientID},
+	})
+	if err != nil {
+		return err
+	}
+	switch tr.Error {
+	case "":
+	case "invalid_grant":
+		return errors.New("oidcdev: refresh token rejected (invalid_grant); run `righq-relay login` again")
+	default:
+		return fmt.Errorf("oidcdev: refresh failed: %s", tr.Error)
+	}
+	nt := toTokens(tr, s.t.Refresh)
+	s.t = nt
+	s.gen.Add(1)
+	if s.persist != nil {
+		if err := s.persist(ctx, nt); err != nil {
+			return fmt.Errorf("oidcdev: persist refreshed tokens: %w", err)
+		}
+	}
+	return nil
+}
