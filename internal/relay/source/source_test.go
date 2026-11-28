@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/AindriuB/rig-hq/internal/repokey"
 )
@@ -105,6 +106,36 @@ func TestScanFnError(t *testing.T) {
 	err := Runner{Bin: bin, Repo: "/r"}.Scan(context.Background(), "c", false, func(Item) error { n++; return boom })
 	if !errors.Is(err, boom) || n != 1 {
 		t.Fatalf("err=%v n=%d", err, n)
+	}
+}
+
+// lingeringRig prints stdout and then keeps running (exec sleep), so Scan
+// only returns promptly if it kills the process.
+func lingeringRig(t *testing.T, stdout string) string {
+	t.Helper()
+	d := t.TempDir()
+	must(t, os.WriteFile(filepath.Join(d, "out.txt"), []byte(stdout), 0o644))
+	bin := filepath.Join(d, "rig")
+	must(t, os.WriteFile(bin, []byte("#!/bin/sh\ncat '"+d+"/out.txt'\nexec sleep 5\n"), 0o755))
+	return bin
+}
+
+func TestScanKillsRigOnBadLine(t *testing.T) {
+	bin := lingeringRig(t, "nope\n")
+	start := time.Now()
+	_, err := collect(Runner{Bin: bin, Repo: "/r"}, false)
+	if err == nil || time.Since(start) > 2*time.Second {
+		t.Fatalf("err=%v after %v", err, time.Since(start))
+	}
+}
+
+func TestScanKillsRigOnFnError(t *testing.T) {
+	bin := lingeringRig(t, `{"format":1,"event":{"id":"a"},"task":null}`+"\n")
+	boom := errors.New("boom")
+	start := time.Now()
+	err := Runner{Bin: bin, Repo: "/r"}.Scan(context.Background(), "c", false, func(Item) error { return boom })
+	if !errors.Is(err, boom) || time.Since(start) > 2*time.Second {
+		t.Fatalf("err=%v after %v", err, time.Since(start))
 	}
 }
 
