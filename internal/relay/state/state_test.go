@@ -223,10 +223,18 @@ func TestNothingOutsideCommonDir(t *testing.T) {
 	}
 	defer os.Chmod(parent, 0o700)
 	d := open(t, c, url)
-	d.CloneID()
-	d.Begin()
-	d.Commit()
-	d.Reset()
+	if _, err := d.CloneID(); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := d.Begin(); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Reset(); err != nil {
+		t.Fatal(err)
+	}
 	ents, _ := os.ReadDir(parent)
 	if len(ents) != 1 {
 		t.Fatalf("parent has %d entries", len(ents))
