@@ -1,0 +1,238 @@
+// Package client is the relay's HTTP client for POST /v1/events.
+package client
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// TokenSource supplies the bearer token.
+type TokenSource interface {
+	Token(ctx context.Context) (string, error)
+}
+
+// Refresher is optional on a TokenSource: it obtains a fresh token after a 401.
+type Refresher interface {
+	Refresh(ctx context.Context) error
+}
+
+// Source identifies the sending clone and workflow.
+type Source struct {
+	Repo, Clone, WorkflowName string
+	WorkflowVersion           int
+}
+
+// Item is one event; an empty Task is a repo note. Event is sent untouched.
+type Item struct {
+	Task  string
+	Event json.RawMessage
+}
+
+// Range is an inclusive run of missing sequence numbers.
+type Range struct {
+	From int `json:"from"`
+	To   int `json:"to"`
+}
+
+// Gap lists the missing ranges of one log.
+type Gap struct {
+	Repo    string  `json:"repo"`
+	Task    string  `json:"task"`
+	Missing []Range `json:"missing"`
+}
+
+// Result is the server's answer to an accepted batch.
+type Result struct {
+	Accepted   int   `json:"accepted"`
+	Duplicates int   `json:"duplicates"`
+	Gaps       []Gap `json:"gaps"`
+}
+
+// Class says what the loop should do about an error.
+type Class int
+
+const (
+	// Retryable: try again later (429, 5xx, transport).
+	Retryable Class = iota
+	// Rejected: the request is wrong; retrying it unchanged will not help.
+	Rejected
+	// Unauthorized: re-authenticate.
+	Unauthorized
+)
+
+func (c Class) String() string {
+	switch c {
+	case Retryable:
+		return "retryable"
+	case Rejected:
+		return "rejected"
+	case Unauthorized:
+		return "unauthorized"
+	}
+	return "unknown"
+}
+
+// EventError is one invalid event reported by INVALID_EVENTS.
+type EventError struct {
+	Index             int `json:"index"`
+	ID, Field, Reason string
+}
+
+// Error is every failure Post returns.
+type Error struct {
+	Class      Class
+	Status     int
+	Code       string
+	Detail     string
+	RetryAfter time.Duration
+	Events     []EventError
+}
+
+func (e *Error) Error() string {
+	s := fmt.Sprintf("relay ingest %s", e.Class)
+	if e.Status != 0 {
+		s += fmt.Sprintf(": status %d", e.Status)
+	}
+	if e.Code != "" {
+		s += " " + e.Code
+	}
+	if e.Detail != "" {
+		s += ": " + e.Detail
+	}
+	return s
+}
+
+// Client posts batches to a relay server.
+type Client struct {
+	BaseURL   string
+	HTTP      *http.Client
+	Tokens    TokenSource
+	UserAgent string
+}
+
+const maxResponse = 1 << 20
+
+// Post sends items as one batch, splitting on 413 and refreshing once on 401.
+func (c *Client) Post(ctx context.Context, src Source, items []Item) (Result, error) {
+	refreshed := false
+	return c.post(ctx, src, items, &refreshed)
+}
+
+func (c *Client) post(ctx context.Context, src Source, items []Item, refreshed *bool) (Result, error) {
+	for {
+		res, err := c.once(ctx, src, items)
+		e, ok := err.(*Error)
+		if !ok {
+			return res, err
+		}
+		switch {
+		case e.Status == http.StatusRequestEntityTooLarge:
+			if len(items) <= 1 {
+				e.Class = Rejected
+				return Result{}, e
+			}
+			mid := len(items) / 2
+			a, err := c.post(ctx, src, items[:mid], refreshed)
+			if err != nil {
+				return Result{}, err
+			}
+			b, err := c.post(ctx, src, items[mid:], refreshed)
+			if err != nil {
+				return Result{}, err
+			}
+			a.Accepted += b.Accepted
+			a.Duplicates += b.Duplicates
+			a.Gaps = append(a.Gaps, b.Gaps...)
+			return a, nil
+		case e.Class == Unauthorized && !*refreshed:
+			r, ok := c.Tokens.(Refresher)
+			if !ok {
+				return Result{}, e
+			}
+			*refreshed = true
+			if err := r.Refresh(ctx); err != nil {
+				return Result{}, &Error{Class: Unauthorized, Status: e.Status, Code: e.Code, Detail: "token refresh failed"}
+			}
+			continue
+		}
+		return Result{}, e
+	}
+}
+
+func (c *Client) once(ctx context.Context, src Source, items []Item) (Result, error) {
+	tok, err := c.Tokens.Token(ctx)
+	if err != nil {
+		return Result{}, &Error{Class: Unauthorized, Detail: "no token available"}
+	}
+	url := strings.TrimRight(c.BaseURL, "/") + "/v1/events"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(encodeBody(src, items)))
+	if err != nil {
+		return Result{}, &Error{Class: Rejected, Detail: "bad request: invalid base URL"}
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+tok)
+	if c.UserAgent != "" {
+		req.Header.Set("User-Agent", c.UserAgent)
+	}
+	hc := c.HTTP
+	if hc == nil {
+		hc = http.DefaultClient
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return Result{}, &Error{Class: Retryable, Detail: "transport error: " + strings.ReplaceAll(err.Error(), tok, "[redacted]")}
+	}
+	defer resp.Body.Close()
+	body, rerr := io.ReadAll(io.LimitReader(resp.Body, maxResponse))
+	if resp.StatusCode == http.StatusOK {
+		var r Result
+		if rerr != nil || json.Unmarshal(body, &r) != nil {
+			return Result{}, &Error{Class: Retryable, Status: 200, Detail: "unreadable response body"}
+		}
+		return r, nil
+	}
+	e := &Error{Status: resp.StatusCode, RetryAfter: retryAfter(resp.Header.Get("Retry-After"))}
+	var p struct {
+		Code   string `json:"code"`
+		Detail string `json:"detail"`
+		Errors []struct {
+			Index  int    `json:"index"`
+			ID     string `json:"id"`
+			Field  string `json:"field"`
+			Reason string `json:"reason"`
+		} `json:"errors"`
+	}
+	if rerr == nil && json.Unmarshal(body, &p) == nil {
+		e.Code, e.Detail = p.Code, p.Detail
+		if e.Code == "INVALID_EVENTS" {
+			for _, x := range p.Errors {
+				e.Events = append(e.Events, EventError{Index: x.Index, ID: x.ID, Field: x.Field, Reason: x.Reason})
+			}
+		}
+	}
+	switch s := resp.StatusCode; {
+	case s == http.StatusUnauthorized || s == http.StatusForbidden:
+		e.Class = Unauthorized
+	case s == http.StatusTooManyRequests || s >= 500:
+		e.Class = Retryable
+	default:
+		e.Class = Rejected
+	}
+	return Result{}, e
+}
+
+// retryAfter parses a delta-seconds value; an HTTP-date or junk gives zero.
+func retryAfter(v string) time.Duration {
+	n, err := strconv.Atoi(strings.TrimSpace(v))
+	if err != nil || n < 0 {
+		return 0
+	}
+	return time.Duration(n) * time.Second
+}
