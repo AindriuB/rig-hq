@@ -23,7 +23,12 @@ import (
 	"github.com/AindriuB/rig-hq/internal/auth/builtin"
 	"github.com/AindriuB/rig-hq/internal/auth/oidc"
 	"github.com/AindriuB/rig-hq/internal/config"
+	"github.com/AindriuB/rig-hq/internal/feedapi"
+	"github.com/AindriuB/rig-hq/internal/httpx"
+	"github.com/AindriuB/rig-hq/internal/ingest"
+	"github.com/AindriuB/rig-hq/internal/orgapi"
 	"github.com/AindriuB/rig-hq/internal/store/postgres"
+	"github.com/AindriuB/rig-hq/internal/tasksapi"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -169,15 +174,19 @@ func serve(ctx context.Context, args []string, getenv func(string) string, stder
 		log.Error("listen failed", "err", err)
 		return 1
 	}
-	notFound := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusNotFound)
-		_, _ = io.WriteString(w, `{"code":"NOT_FOUND","message":"not found"}`+"\n")
-	})
+	var routes []api.Route
+	routes = append(routes, ingest.Routes(ingest.Deps{Store: st, Log: log})...)
+	routes = append(routes, tasksapi.Routes(tasksapi.Deps{Store: st, Log: log})...)
+	routes = append(routes, orgapi.Routes(orgapi.Deps{Store: st, Log: log, Now: time.Now})...)
+	routes = append(routes, feedapi.Routes(feedapi.Deps{Store: st, Log: log})...)
+	for i := range routes {
+		routes[i].Handler = auth.Middleware(a)(routes[i].Handler)
+	}
 	srvAPI := api.NewServer(api.Options{
 		Version: version, Logger: log,
-		Ready: []api.ReadyCheck{{Name: "database", Check: st.Ping}},
-		V1:    auth.Middleware(a)(notFound),
+		Ready:  []api.ReadyCheck{{Name: "database", Check: st.Ping}},
+		V1:     auth.Middleware(a)(httpx.NotFound),
+		Routes: routes,
 	})
 	srv := &http.Server{Handler: srvAPI.Handler(), ReadHeaderTimeout: 10 * time.Second}
 
