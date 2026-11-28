@@ -1,9 +1,10 @@
 # rig-hq
 
-`righq` is the server side of rig. Phases 1 and 2 are built: the binary
-serves the operational endpoints, migrates Postgres and authenticates `/v1/`.
-There are no `/v1` endpoints yet, so an authenticated request to `/v1/` gets
-404. Ingest and the read endpoints are phase 3 (see `docs/design.md`).
+`righq` is the server side of rig. It serves the operational endpoints,
+migrates Postgres, authenticates `/v1/` and serves the `/v1` API: ingest of
+rig event batches and read endpoints for tasks, the org feed, the summary and
+the org model. The live SSE stream and the relay (`righq-relay`) are not built
+yet (see `docs/design.md`).
 
 ## Running
 
@@ -58,3 +59,21 @@ subject, name, scopes, created, expires and a status of `active`, `expired` or
 startup, and `serve` exits 1 naming the issuer if it cannot). Tokens must
 carry one of the configured audiences. Scopes are read from `scope` or `scp`,
 as a space-separated string or an array. `admin token` is for builtin mode.
+
+## API
+
+The full contract, with parameters, responses and the problem body, is
+`docs/openapi.json`; the running server serves it at `/openapi.json`. Errors
+are `application/problem+json` with a stable `code`.
+
+| Route | Scope |
+|---|---|
+| `POST /v1/events` | `rig.events:write` |
+| `GET /v1/events` | `rig.read` |
+| `GET /v1/tasks`, `/v1/tasks/{id}`, `/v1/tasks/{id}/events` | `rig.read` |
+| `GET /v1/summary` | `rig.read` |
+| `GET /v1/teams`, `/v1/developers`, `/v1/repos` | `rig.read` |
+
+Reads are limited to the caller's teams; a task outside them answers 404. A
+query parameter that is present but empty is a 400 `INVALID_PARAMETER`. A
+JSON `null` task in an ingest item is a 422 `INVALID_EVENTS`.
