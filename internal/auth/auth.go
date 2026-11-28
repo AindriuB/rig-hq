@@ -60,6 +60,10 @@ func writeError(w http.ResponseWriter, status int, challenge, code, message stri
 	_ = json.NewEncoder(w).Encode(map[string]string{"code": code, "message": message})
 }
 
+// RetryAfterSeconds is the delay-seconds value of the Retry-After header sent
+// with every 503 AUTH_UNAVAILABLE.
+const RetryAfterSeconds = "5"
+
 const challengeBase = `Bearer realm="righq"`
 
 // Middleware authenticates the Authorization bearer token with a. The query
@@ -79,6 +83,7 @@ func Middleware(a Authenticator) func(http.Handler) http.Handler {
 				writeError(w, http.StatusUnauthorized, challengeBase+`, error="invalid_token"`, "INVALID_TOKEN", "invalid token")
 				return
 			case err != nil:
+				w.Header().Set("Retry-After", RetryAfterSeconds)
 				writeError(w, http.StatusServiceUnavailable, "", "AUTH_UNAVAILABLE", "authentication unavailable")
 				return
 			}

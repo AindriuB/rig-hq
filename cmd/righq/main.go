@@ -10,13 +10,21 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
+	"github.com/AindriuB/rig-hq/internal/admin"
 	"github.com/AindriuB/rig-hq/internal/api"
+	"github.com/AindriuB/rig-hq/internal/auth"
+	"github.com/AindriuB/rig-hq/internal/auth/builtin"
+	"github.com/AindriuB/rig-hq/internal/auth/oidc"
 	"github.com/AindriuB/rig-hq/internal/config"
+	"github.com/AindriuB/rig-hq/internal/store/postgres"
+	"github.com/jackc/pgx/v5"
 )
 
 var version = "dev"
@@ -25,6 +33,11 @@ const usage = `usage: righq <command>
 
 commands:
   serve [--config FILE]  run the server
+  migrate [--config FILE]
+                         apply the database migrations
+  admin token create --subject S --scope X [--scope Y] [--name N] [--ttl 90d]
+  admin token list
+  admin token revoke ID  manage builtin tokens (all accept --config FILE)
   version                print the version
   help                   show this help
 `
@@ -51,39 +64,117 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 		return 0
 	case "serve":
 		return serve(ctx, args[1:], getenv, stderr)
+	case "migrate":
+		return migrate(ctx, args[1:], getenv, stdout, stderr)
+	case "admin":
+		return adminCmd(ctx, args[1:], getenv, stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "righq: unknown command %q\n\n%s", args[0], usage)
 		return 2
 	}
 }
 
-func serve(ctx context.Context, args []string, getenv func(string) string, stderr io.Writer) int {
-	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+// loadConfig parses the --config flag (plus any extra flags registered by
+// extra) and loads the configuration. It returns exit code 0 on success.
+func loadConfig(name string, args []string, getenv func(string) string, stderr io.Writer, extra func(*flag.FlagSet)) (config.Config, []string, int) {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	path := fs.String("config", getenv("RIGHQ_CONFIG"), "path to the JSON config file")
+	if extra != nil {
+		extra(fs)
+	}
 	if err := fs.Parse(args); err != nil {
-		return 2
+		return config.Config{}, nil, 2
 	}
 	cfg, err := config.Load(*path, getenv)
 	if err != nil {
 		fmt.Fprintf(stderr, "righq: %v\n", err)
-		return 1
+		return config.Config{}, nil, 1
+	}
+	if cfg.DatabaseURL == "" {
+		fmt.Fprintln(stderr, "righq: database_url is required: set RIGHQ_DATABASE_URL")
+		return config.Config{}, nil, 2
+	}
+	return cfg, fs.Args(), 0
+}
+
+// redact removes the DSN, and the password inside it, from an error message.
+func redact(msg, dsn string) string {
+	if dsn == "" {
+		return msg
+	}
+	if u, err := url.Parse(dsn); err == nil && u.User != nil {
+		if pw, ok := u.User.Password(); ok && pw != "" {
+			msg = strings.ReplaceAll(msg, pw, "[redacted]")
+		}
+	}
+	return strings.ReplaceAll(msg, dsn, "[redacted]")
+}
+
+// openStore opens and migrates the database. Errors never contain the DSN.
+func openStore(ctx context.Context, cfg config.Config) (*postgres.Store, int, error) {
+	st, err := postgres.Open(ctx, cfg.DatabaseURL)
+	if err != nil {
+		return nil, 1, errors.New(redact(err.Error(), cfg.DatabaseURL))
+	}
+	if err := st.Migrate(ctx); err != nil {
+		st.Close()
+		return nil, 1, errors.New(redact(err.Error(), cfg.DatabaseURL))
+	}
+	return st, 0, nil
+}
+
+func serve(ctx context.Context, args []string, getenv func(string) string, stderr io.Writer) int {
+	cfg, _, code := loadConfig("serve", args, getenv, stderr, nil)
+	if code != 0 {
+		return code
 	}
 	var level slog.Level
 	_ = level.UnmarshalText([]byte(cfg.Log.Level))
 	log := slog.New(slog.NewJSONHandler(stderr, &slog.HandlerOptions{Level: level}))
+
+	st, code, err := openStore(ctx, cfg)
+	if err != nil {
+		log.Error("database unavailable", "err", err)
+		return code
+	}
+	defer st.Close()
+
+	var a auth.Authenticator
+	switch cfg.Auth.Mode {
+	case "oidc":
+		a, err = oidc.New(ctx, oidc.Config{
+			Issuer: cfg.Auth.OIDC.Issuer, Audiences: cfg.Auth.OIDC.Audiences,
+			ClientIDs: cfg.Auth.OIDC.ClientIDs, RealmID: auth.DefaultRealmID,
+		})
+		if err != nil {
+			log.Error("oidc setup failed", "issuer", cfg.Auth.OIDC.Issuer, "err", err)
+			return 1
+		}
+	default:
+		a = builtin.New(admin.Lookup(st), time.Now)
+	}
 
 	ln, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
 		log.Error("listen failed", "err", err)
 		return 1
 	}
-	api := api.NewServer(api.Options{Version: version, Logger: log})
-	srv := &http.Server{Handler: api.Handler(), ReadHeaderTimeout: 10 * time.Second}
+	notFound := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, `{"code":"NOT_FOUND","message":"not found"}`+"\n")
+	})
+	srvAPI := api.NewServer(api.Options{
+		Version: version, Logger: log,
+		Ready: []api.ReadyCheck{{Name: "database", Check: st.Ping}},
+		V1:    auth.Middleware(a)(notFound),
+	})
+	srv := &http.Server{Handler: srvAPI.Handler(), ReadHeaderTimeout: 10 * time.Second}
 
 	errc := make(chan error, 1)
 	go func() { errc <- srv.Serve(ln) }()
-	log.Info("serving", "addr", ln.Addr().String(), "version", version)
+	log.Info("serving", "addr", ln.Addr().String(), "mode", cfg.Auth.Mode, "version", version)
 
 	select {
 	case err := <-errc:
@@ -91,7 +182,7 @@ func serve(ctx context.Context, args []string, getenv func(string) string, stder
 		return 1
 	case <-ctx.Done():
 	}
-	api.Drain()
+	srvAPI.Drain()
 	sctx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 	defer cancel()
 	if err := srv.Shutdown(sctx); err != nil {
@@ -103,4 +194,115 @@ func serve(ctx context.Context, args []string, getenv func(string) string, stder
 	}
 	log.Info("stopped")
 	return 0
+}
+
+func migrate(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) int {
+	cfg, _, code := loadConfig("migrate", args, getenv, stderr, nil)
+	if code != 0 {
+		return code
+	}
+	st, code, err := openStore(ctx, cfg)
+	if err != nil {
+		fmt.Fprintf(stderr, "righq: %v\n", err)
+		return code
+	}
+	defer st.Close()
+	v, err := schemaVersion(ctx, cfg.DatabaseURL)
+	if err != nil {
+		fmt.Fprintf(stderr, "righq: %s\n", redact(err.Error(), cfg.DatabaseURL))
+		return 1
+	}
+	fmt.Fprintf(stdout, "migrations up to date (version %d)\n", v)
+	return 0
+}
+
+type listFlag []string
+
+func (l *listFlag) String() string     { return strings.Join(*l, ",") }
+func (l *listFlag) Set(v string) error { *l = append(*l, v); return nil }
+
+func adminCmd(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) int {
+	if len(args) < 2 || args[0] != "token" {
+		fmt.Fprint(stderr, usage)
+		return 2
+	}
+	sub, rest := args[1], args[2:]
+	var (
+		subject, name, ttl string
+		scopes             listFlag
+	)
+	switch sub {
+	case "create", "list", "revoke":
+	default:
+		fmt.Fprintf(stderr, "righq: unknown admin token command %q\n\n%s", sub, usage)
+		return 2
+	}
+	cfg, pos, code := loadConfig("admin token "+sub, rest, getenv, stderr, func(fs *flag.FlagSet) {
+		if sub == "create" {
+			fs.StringVar(&subject, "subject", "", "token subject")
+			fs.StringVar(&name, "name", "", "token name")
+			fs.StringVar(&ttl, "ttl", "", "lifetime: <n>d or a Go duration (default 90d)")
+			fs.Var(&scopes, "scope", "scope to grant (repeatable)")
+		}
+	})
+	if code != 0 {
+		return code
+	}
+	fail := func(err error) int {
+		fmt.Fprintf(stderr, "righq: %s\n", redact(err.Error(), cfg.DatabaseURL))
+		return 1
+	}
+	if (sub == "revoke" && len(pos) != 1) || (sub != "revoke" && len(pos) != 0) {
+		fmt.Fprint(stderr, usage)
+		return 2
+	}
+	var d time.Duration
+	if sub == "create" {
+		var err error
+		if d, err = admin.ParseTTL(ttl); err != nil {
+			return fail(err)
+		}
+	}
+	st, code, err := openStore(ctx, cfg)
+	if err != nil {
+		return fail(err)
+	}
+	defer st.Close()
+	now := time.Now().UTC()
+	switch sub {
+	case "create":
+		c, err := admin.CreateToken(ctx, st, now, subject, name, scopes, d)
+		if err != nil {
+			return fail(err)
+		}
+		fmt.Fprintln(stdout, c.Plaintext)
+		fmt.Fprintf(stdout, "id: %s\nexpires: %s\n", c.ID, c.ExpiresAt.UTC().Format(time.RFC3339))
+	case "list":
+		rows, err := admin.ListTokens(ctx, st, now)
+		if err != nil {
+			return fail(err)
+		}
+		for _, r := range rows {
+			fmt.Fprintf(stdout, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", r.ID, r.Subject, r.Name, strings.Join(r.Scopes, ","),
+				r.CreatedAt.UTC().Format(time.RFC3339), r.ExpiresAt.UTC().Format(time.RFC3339), r.Status)
+		}
+	case "revoke":
+		if err := admin.RevokeToken(ctx, st, now, pos[0]); err != nil {
+			return fail(err)
+		}
+		fmt.Fprintf(stdout, "revoked %s\n", pos[0])
+	}
+	return 0
+}
+
+// schemaVersion reads the highest applied migration version.
+func schemaVersion(ctx context.Context, dsn string) (int, error) {
+	conn, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Close(context.WithoutCancel(ctx))
+	var v int
+	err = conn.QueryRow(ctx, `select coalesce(max(version), 0) from schema_migrations`).Scan(&v)
+	return v, err
 }
