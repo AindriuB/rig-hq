@@ -37,11 +37,18 @@ var ok200 = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Wr
 
 func code(t *testing.T, w *httptest.ResponseRecorder) string {
 	t.Helper()
-	var b map[string]string
+	if ct := w.Header().Get("Content-Type"); ct != "application/problem+json" {
+		t.Fatalf("content type %q", ct)
+	}
+	var b map[string]any
 	if err := json.Unmarshal(w.Body.Bytes(), &b); err != nil {
 		t.Fatal(err)
 	}
-	return b["code"]
+	if b["status"] != float64(w.Code) || b["detail"] == "" || b["detail"] == nil {
+		t.Fatalf("problem body %s", w.Body)
+	}
+	c, _ := b["code"].(string)
+	return c
 }
 
 func TestMissingOrWrongSchemeOrEmptyToken(t *testing.T) {

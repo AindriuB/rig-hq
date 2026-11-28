@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
+	"sort"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -14,6 +16,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	righq "github.com/AindriuB/rig-hq"
+	"github.com/AindriuB/rig-hq/internal/httpx"
 )
 
 const readyTimeout = 2 * time.Second
@@ -23,10 +26,17 @@ type ReadyCheck struct {
 	Check func(context.Context) error
 }
 
+// Route is a method-qualified /v1 pattern, e.g. "GET /v1/tasks/{id}".
+type Route struct {
+	Pattern string
+	Handler http.Handler
+}
+
 type Options struct {
 	Version  string
 	Ready    []ReadyCheck
 	V1       http.Handler
+	Routes   []Route
 	Registry *prometheus.Registry
 	Logger   *slog.Logger
 }
@@ -72,13 +82,43 @@ func NewServer(opts Options) *Server {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write(righq.OpenAPI)
 	})
-	if opts.V1 != nil {
-		mux.Handle("/v1/", opts.V1)
-	} else {
-		mux.HandleFunc("/v1/", func(w http.ResponseWriter, r *http.Request) {
-			writeJSON(w, http.StatusNotFound, map[string]any{"code": "NOT_FOUND", "message": "not found"})
-		})
+	allowed := http.NewServeMux() // path patterns, to find the methods a path accepts
+	methods := map[string][]string{}
+	for _, rt := range opts.Routes {
+		method, path, ok := strings.Cut(rt.Pattern, " ")
+		if !ok || !strings.HasPrefix(path, "/v1/") || strings.ContainsAny(method, " /") {
+			panic("api: malformed route pattern " + strconv.Quote(rt.Pattern))
+		}
+		mux.Handle(rt.Pattern, rt.Handler)
+		if _, seen := methods[path]; !seen {
+			allowed.Handle(path, http.NotFoundHandler())
+		}
+		methods[path] = append(methods[path], method)
 	}
+	fallback := opts.V1
+	if fallback == nil {
+		fallback = httpx.NotFound
+	}
+	mux.HandleFunc("/v1/", func(w http.ResponseWriter, r *http.Request) {
+		if _, path := allowed.Handler(r); path != "" {
+			set := map[string]bool{}
+			for _, m := range methods[path] {
+				set[m] = true
+				if m == http.MethodGet {
+					set[http.MethodHead] = true
+				}
+			}
+			list := make([]string, 0, len(set))
+			for m := range set {
+				list = append(list, m)
+			}
+			sort.Strings(list)
+			w.Header().Set("Allow", strings.Join(list, ", "))
+			httpx.Problem(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "method not allowed", nil)
+			return
+		}
+		fallback.ServeHTTP(w, r)
+	})
 	s.handler = s.instrument(mux)
 	return s
 }

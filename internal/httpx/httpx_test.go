@@ -1,0 +1,185 @@
+package httpx
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+
+	"github.com/jackc/pgx/v5/pgconn"
+)
+
+func TestProblem(t *testing.T) {
+	w := httptest.NewRecorder()
+	Problem(w, 422, "INVALID_EVENTS", "bad", map[string]any{"index": 3, "status": 1, "code": "X"})
+	if w.Header().Get("Content-Type") != "application/problem+json" {
+		t.Fatal(w.Header())
+	}
+	var m map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &m); err != nil {
+		t.Fatal(err)
+	}
+	if len(m) != 6 || m["type"] != "about:blank" || m["title"] != "Unprocessable Entity" || m["status"] != float64(422) ||
+		m["detail"] != "bad" || m["code"] != "INVALID_EVENTS" || m["index"] != float64(3) {
+		t.Fatalf("%v", m)
+	}
+	if w.Header().Get("Retry-After") != "" {
+		t.Fatal("unexpected Retry-After")
+	}
+	w = httptest.NewRecorder()
+	Problem(w, 503, "X", "d", nil)
+	if w.Header().Get("Retry-After") != "5" {
+		t.Fatal(w.Header())
+	}
+	w = httptest.NewRecorder()
+	w.Header().Set("Retry-After", "30")
+	Problem(w, 503, "X", "d", nil)
+	if w.Header().Get("Retry-After") != "30" {
+		t.Fatal(w.Header())
+	}
+}
+
+func TestJSONWithETag(t *testing.T) {
+	do := func(v any, inm string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("GET", "/", nil)
+		if inm != "" {
+			r.Header.Set("If-None-Match", inm)
+		}
+		w := httptest.NewRecorder()
+		JSONWithETag(w, r, v)
+		return w
+	}
+	first := do(map[string]int{"a": 1}, "")
+	tag := first.Header().Get("ETag")
+	if first.Code != 200 || len(tag) != 34 || tag[0] != '"' || first.Header().Get("Cache-Control") != "private, no-cache" {
+		t.Fatalf("%d %q", first.Code, tag)
+	}
+	for _, inm := range []string{tag, "W/" + tag, "*", `"zzz", ` + tag} {
+		w := do(map[string]int{"a": 1}, inm)
+		if w.Code != 304 || w.Body.Len() != 0 || w.Header().Get("ETag") != tag || w.Header().Get("Cache-Control") != "private, no-cache" {
+			t.Errorf("%q: %d %q", inm, w.Code, w.Body)
+		}
+	}
+	if w := do(map[string]int{"a": 1}, `"other"`); w.Code != 200 {
+		t.Fatal(w.Code)
+	}
+	if do(map[string]int{"a": 2}, "").Header().Get("ETag") == tag {
+		t.Fatal("etag unchanged")
+	}
+}
+
+func TestQuery(t *testing.T) {
+	w := httptest.NewRecorder()
+	if _, ok := Query(w, httptest.NewRequest("GET", "/?a=1&z=2&b=3", nil), "a"); ok ||
+		w.Code != 400 || !strings.Contains(w.Body.String(), `"code":"UNKNOWN_PARAMETER"`) || !strings.Contains(w.Body.String(), `"param":"b"`) {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	w = httptest.NewRecorder()
+	q, ok := Query(w, httptest.NewRequest("GET", "/?a=1", nil), "a", "b")
+	if !ok || q.Get("a") != "1" {
+		t.Fatal("rejected valid query")
+	}
+}
+
+func TestLimit(t *testing.T) {
+	for _, c := range []struct {
+		in   string
+		want int
+		ok   bool
+	}{{"", 50, true}, {"limit=0", 0, false}, {"limit=x", 0, false}, {"limit=-1", 0, false}, {"limit=201", 0, false}, {"limit=200", 200, true}, {"limit=1", 1, true}} {
+		q, _ := url.ParseQuery(c.in)
+		w := httptest.NewRecorder()
+		n, ok := Limit(w, q, 50, 200)
+		if n != c.want || ok != c.ok {
+			t.Errorf("%q: %d %v", c.in, n, ok)
+		}
+		if !ok && (w.Code != 400 || !strings.Contains(w.Body.String(), `"code":"INVALID_PARAMETER"`) || !strings.Contains(w.Body.String(), `"param":"limit"`)) {
+			t.Errorf("%q: %d %s", c.in, w.Code, w.Body)
+		}
+	}
+}
+
+func TestCursor(t *testing.T) {
+	type cur struct {
+		ID int64  `json:"id"`
+		T  string `json:"t"`
+	}
+	s := EncodeCursor(cur{7, "x"})
+	var got cur
+	if err := DecodeCursor(s, &got); err != nil || got != (cur{7, "x"}) {
+		t.Fatal(got, err)
+	}
+	if strings.ContainsAny(s, "=+/") {
+		t.Fatal(s)
+	}
+	bad := []string{
+		"!" + s[1:],
+		EncodeCursor(map[string]any{"id": 1, "extra": 2}),
+		s + "e30",        // trailing garbage after valid base64 body
+		"eyJpZCI6MX17fQ", // {"id":1}{}
+		"bm90IGpzb24",    // not json
+		"",
+	}
+	for _, b := range bad {
+		if err := DecodeCursor(b, &cur{}); err == nil {
+			t.Errorf("decoded %q", b)
+		}
+	}
+}
+
+func TestNextLink(t *testing.T) {
+	w := httptest.NewRecorder()
+	SetNextLink(w, httptest.NewRequest("GET", "/v1/tasks?limit=5&cursor=old&state=open", nil), "cursor", "NEW")
+	l := w.Header().Get("Link")
+	if !strings.HasPrefix(l, "</v1/tasks?") || !strings.HasSuffix(l, `>; rel="next"`) ||
+		!strings.Contains(l, "cursor=NEW") || !strings.Contains(l, "limit=5") || !strings.Contains(l, "state=open") || strings.Contains(l, "old") {
+		t.Fatal(l)
+	}
+}
+
+func TestStoreError(t *testing.T) {
+	log := discard()
+	for _, err := range []error{&pgconn.PgError{Code: "08006", Message: "conn"}, context.DeadlineExceeded, &pgconn.PgError{Code: "40P01"}} {
+		w := httptest.NewRecorder()
+		StoreError(w, log, err)
+		if w.Code != 503 || w.Header().Get("Retry-After") != RetryAfterSeconds || !strings.Contains(w.Body.String(), "STORE_UNAVAILABLE") {
+			t.Errorf("%v: %d %v", err, w.Code, w.Header())
+		}
+	}
+	w := httptest.NewRecorder()
+	StoreError(w, log, &pgconn.PgError{Code: "23505", Message: "duplicate key secret-event-text"})
+	if w.Code != 500 || strings.Contains(w.Body.String(), "secret-event-text") || strings.Contains(w.Body.String(), "23505") || !strings.Contains(w.Body.String(), `"code":"INTERNAL"`) {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	w = httptest.NewRecorder()
+	StoreError(w, log, errors.New("plain secret-event-text"))
+	if w.Code != 500 || strings.Contains(w.Body.String(), "secret") {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+}
+
+func TestIsTransient(t *testing.T) {
+	for code, want := range map[string]bool{"53300": true, "57P01": true, "40001": true, "23505": false, "42P01": false} {
+		if IsTransient(&pgconn.PgError{Code: code}) != want {
+			t.Errorf("%s", code)
+		}
+	}
+	if IsTransient(nil) || IsTransient(errors.New("x")) {
+		t.Error("non-transient flagged")
+	}
+}
+
+func TestNotFound(t *testing.T) {
+	w := httptest.NewRecorder()
+	NotFound.ServeHTTP(w, httptest.NewRequest("GET", "/", nil))
+	if w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), `"code":"NOT_FOUND"`) {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+}
+
+func discard() *slog.Logger { return slog.New(slog.DiscardHandler) }
