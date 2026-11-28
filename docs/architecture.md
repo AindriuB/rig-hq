@@ -7,7 +7,7 @@ rig-hq is an optional, read-only team view over rig's per-task event logs. The f
 | Component | Directory | Port | Owns |
 |---|---|---|---|
 | righq (API server) | `cmd/righq`, `internal/api` | not yet fixed | The `/v1` REST API, ops endpoints, SSE stream, `righq admin` CLI. Stateless. |
-| righq-relay | `cmd/righq-relay` | none | Per-developer forwarder: reads `rig events --follow --json --cursor-file`, POSTs batches, advances the cursor on ack. |
+| righq-relay | `cmd/righq-relay` | none | Per-developer forwarder: runs one `rig events --json --cursor-file` scan at a time on a scratch cursor copy (no `--follow`), POSTs batches, promotes the copy only after every batch is acked. |
 | auth | `internal/auth` | n/a | `oidc` and `builtin` modes behind one principal model. |
 | ingest and projection | `internal/ingest`, `internal/projection` | n/a | Verbatim idempotent event store and folded task state. |
 | Postgres store | `internal/store/postgres` | 5432 | The only database; events in jsonb plus typed projection tables. |

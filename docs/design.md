@@ -34,7 +34,7 @@ Decided: approach A, event-log replication.
 - The server stores rig events verbatim, append-only, idempotent on the event ULID. They are keyed by (realm, repo key `host/path`, task id).
 - Projections (current task state and so on) are folded with rig-eventlog, so rig-hq can never disagree with `rig task show`.
 - Gaps are detected on the per-log `seq`.
-- `righq-relay` runs `rig events --follow --json --cursor-file` (the dashboard pattern in rig `docs/hooks.md:255-285`), POSTs batches, and advances the cursor only after the server acks.
+- `righq-relay` runs one `rig events --json --cursor-file` scan at a time against a scratch copy of its cursor, POSTs batches, and promotes the copy to the real cursor only after every batch is acknowledged. It does not use `--follow`: rig rewrites its cursor file after every scan, so a follow run would advance the cursor before the server acks.
 - The relay's token lives in rig's secret store or the OS keychain, never in a repo file. The server URL follows rig's trust rule (as `tracker.url` does, see `internal/config/trust.go`): it is not read from a repo-tracked file.
 
 Rejected alternatives:
