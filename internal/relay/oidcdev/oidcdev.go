@@ -213,7 +213,7 @@ type Source struct {
 	gen atomic.Uint64
 	// dirty marks refreshed tokens not yet persisted; persist is retried until it succeeds.
 	dirty bool
-	ep  *oauth2.Endpoint
+	ep    *oauth2.Endpoint
 }
 
 // NewSource wraps t. persist receives every refreshed token set before it is used.
