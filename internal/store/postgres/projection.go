@@ -82,7 +82,7 @@ func (s *Store) RefreshTask(ctx context.Context, realm int64, repoKey, taskID st
 			realm, repoKey, taskID); err != nil {
 			return fmt.Errorf("refresh task: delete: %w", err)
 		}
-		return commitProj(ctx, tx)
+		return projCommit(ctx, tx)
 	}
 
 	devs := make([]string, len(row.Developers))
@@ -112,10 +112,10 @@ func (s *Store) RefreshTask(ctx context.Context, realm int64, repoKey, taskID st
 	if err != nil {
 		return fmt.Errorf("refresh task: upsert: %w", err)
 	}
-	return commitProj(ctx, tx)
+	return projCommit(ctx, tx)
 }
 
-func commitProj(ctx context.Context, tx pgx.Tx) error {
+func projCommit(ctx context.Context, tx pgx.Tx) error {
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("refresh task: %w", err)
 	}
