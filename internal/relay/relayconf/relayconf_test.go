@@ -1,0 +1,182 @@
+package relayconf
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func env(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
+
+func write(t *testing.T, dir, body string) string {
+	t.Helper()
+	p := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestPrecedencePerField(t *testing.T) {
+	repo, dir := t.TempDir(), t.TempDir()
+	p := write(t, dir, `{"server":"https://file.example","rig":"file-rig","interval":"3s","store":"file","storeFile":"`+filepath.Join(dir, "f.json")+`"}`)
+	e := env(map[string]string{"RIGHQ_RELAY_SERVER": "https://env.example", "RIGHQ_RELAY_RIG": "env-rig", "RIGHQ_RELAY_INTERVAL": "4s", "RIGHQ_RELAY_STORE": "keychain", "RIGHQ_RELAY_STORE_FILE": filepath.Join(dir, "e.json")})
+	o := Overrides{Server: "https://flag.example", Rig: "flag-rig", Interval: "5s", Store: "file", StoreFile: filepath.Join(dir, "g.json")}
+
+	c, err := Load(p, o, e, repo)
+	if err != nil || c.Server != "https://flag.example" || c.Rig != "flag-rig" || c.Interval != 5*time.Second || c.Store != "file" || !strings.HasSuffix(c.StoreFile, "g.json") {
+		t.Fatalf("flags: %+v %v", c, err)
+	}
+	c, err = Load(p, Overrides{}, e, repo)
+	if err != nil || c.Server != "https://env.example" || c.Rig != "env-rig" || c.Interval != 4*time.Second || c.Store != "keychain" || !strings.HasSuffix(c.StoreFile, "e.json") {
+		t.Fatalf("env: %+v %v", c, err)
+	}
+	c, err = Load(p, Overrides{}, env(nil), repo)
+	if err != nil || c.Server != "https://file.example" || c.Rig != "file-rig" || c.Interval != 3*time.Second || c.Store != "file" || !strings.HasSuffix(c.StoreFile, "f.json") {
+		t.Fatalf("file: %+v %v", c, err)
+	}
+	c, err = Load(filepath.Join(dir, "none.json"), Overrides{Server: "https://x.example"}, env(nil), repo)
+	if err != nil || c.Rig != "rig" || c.Interval != 2*time.Second || c.Store != "keychain" || c.MaxEvents != 1000 || c.MaxBytes != 4<<20 {
+		t.Fatalf("defaults: %+v %v", c, err)
+	}
+	ucd, uerr := os.UserConfigDir()
+	if uerr != nil {
+		t.Fatal(uerr)
+	}
+	if want := filepath.Join(ucd, "righq-relay", "credentials.json"); c.StoreFile != want {
+		t.Fatalf("default StoreFile = %q, want %q", c.StoreFile, want)
+	}
+}
+
+func TestFileMaxima(t *testing.T) {
+	dir := t.TempDir()
+	p := write(t, dir, `{"server":"https://a.example","maxEvents":10,"maxBytes":100000}`)
+	c, err := Load(p, Overrides{}, env(nil), t.TempDir())
+	if err != nil || c.MaxEvents != 10 || c.MaxBytes != 100000 {
+		t.Fatalf("%+v %v", c, err)
+	}
+}
+
+func TestConfigInsideRepoRefused(t *testing.T) {
+	repo := t.TempDir()
+	p := write(t, repo, `{"server":"https://a.example"}`)
+	if _, err := Load(p, Overrides{}, env(nil), repo); err == nil || !strings.Contains(err.Error(), p) {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestConfigSymlinkIntoRepoRefused(t *testing.T) {
+	repo, dir := t.TempDir(), t.TempDir()
+	write(t, repo, `{"server":"https://a.example"}`)
+	link := filepath.Join(dir, "config.json")
+	if err := os.Symlink(filepath.Join(repo, "config.json"), link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(link, Overrides{}, env(nil), repo); err == nil {
+		t.Fatal("want refusal")
+	}
+}
+
+func TestMissingConfigInRepoRefused(t *testing.T) {
+	repo := t.TempDir()
+	if _, err := Load(filepath.Join(repo, "sub", "config.json"), Overrides{Server: "https://a.example"}, env(nil), repo); err == nil {
+		t.Fatal("want refusal")
+	}
+}
+
+func TestStoreFileInsideRepoRefused(t *testing.T) {
+	repo := t.TempDir()
+	sf := filepath.Join(repo, "creds.json")
+	_, err := Load(filepath.Join(t.TempDir(), "c.json"), Overrides{Server: "https://a.example", StoreFile: sf}, env(nil), repo)
+	if err == nil || !strings.Contains(err.Error(), sf) {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestStrictJSON(t *testing.T) {
+	for name, body := range map[string]string{
+		"unknown":  `{"server":"https://a.example","bogus":1}`,
+		"trailing": `{"server":"https://a.example"} {}`,
+		"type":     `{"server":5}`,
+		"duration": `{"server":"https://a.example","interval":"soon"}`,
+	} {
+		p := write(t, t.TempDir(), body)
+		_, err := Load(p, Overrides{}, env(nil), t.TempDir())
+		if err == nil || !strings.Contains(err.Error(), p) {
+			t.Errorf("%s: got %v", name, err)
+		}
+	}
+}
+
+func TestNormaliseServerAccepts(t *testing.T) {
+	for in, want := range map[string]string{
+		"https://Example.COM/":      "https://example.com",
+		"HTTPS://a.example:8443/x/": "https://a.example:8443/x",
+		"http://localhost:8080":     "http://localhost:8080",
+		"http://127.1.2.3":          "http://127.1.2.3",
+		"http://[::1]:9":            "http://[::1]:9",
+	} {
+		got, err := NormaliseServer(in)
+		if err != nil || got != want {
+			t.Errorf("%s: %q %v", in, got, err)
+		}
+	}
+}
+
+func TestNormaliseServerRefusesDistinct(t *testing.T) {
+	seen := map[string]string{}
+	for _, in := range []string{"http://example.com", "ftp://example.com", "https://u:p@example.com", "https://example.com?a=1", "https://example.com#f", "https:///x"} {
+		_, err := NormaliseServer(in)
+		if err == nil {
+			t.Errorf("%s accepted", in)
+			continue
+		}
+		if prev, ok := seen[err.Error()]; ok {
+			t.Errorf("%s and %s share message %q", in, prev, err)
+		}
+		seen[err.Error()] = in
+	}
+}
+
+func TestMissingServerMessage(t *testing.T) {
+	_, err := Load(filepath.Join(t.TempDir(), "c.json"), Overrides{}, env(nil), t.TempDir())
+	if err == nil {
+		t.Fatal("want error")
+	}
+	for _, s := range []string{"--server", "RIGHQ_RELAY_SERVER", "c.json"} {
+		if !strings.Contains(err.Error(), s) {
+			t.Errorf("missing %q in %v", s, err)
+		}
+	}
+}
+
+func TestOutOfRangeNamesField(t *testing.T) {
+	for field, o := range map[string]Overrides{
+		"interval": {Interval: "10ms"},
+		"store":    {Store: "vault"},
+	} {
+		o.Server = "https://a.example"
+		_, err := Load(filepath.Join(t.TempDir(), "c.json"), o, env(nil), t.TempDir())
+		if err == nil || !strings.Contains(err.Error(), field) {
+			t.Errorf("%s: %v", field, err)
+		}
+	}
+	for field, body := range map[string]string{
+		"maxEvents": `{"server":"https://a.example","maxEvents":1001}`,
+		"maxBytes":  `{"server":"https://a.example","maxBytes":1}`,
+	} {
+		_, err := Load(write(t, t.TempDir(), body), Overrides{}, env(nil), t.TempDir())
+		if err == nil || !strings.Contains(err.Error(), field) {
+			t.Errorf("%s: %v", field, err)
+		}
+	}
+}
+
+func TestDefaultPath(t *testing.T) {
+	p, err := DefaultPath()
+	if err != nil || !strings.HasSuffix(p, filepath.Join("righq-relay", "config.json")) {
+		t.Fatalf("%q %v", p, err)
+	}
+}
