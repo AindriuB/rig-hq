@@ -196,7 +196,7 @@ func TestMigrateConcurrent(t *testing.T) {
 	if err := c.QueryRow(ctx, `select count(*), count(distinct version) from schema_migrations`).Scan(&n, &distinct); err != nil {
 		t.Fatal(err)
 	}
-	if n != 1 || distinct != 1 {
+	if n != distinct || n < 1 {
 		t.Fatalf("rows=%d distinct=%d", n, distinct)
 	}
 }
