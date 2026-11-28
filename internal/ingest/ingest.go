@@ -1,0 +1,333 @@
+// Package ingest serves POST /v1/events: a relay sends batches of rig events,
+// which are stored verbatim and idempotently, with the source recorded, the
+// touched task projections refreshed and per-log seq gaps reported.
+package ingest
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"mime"
+	"net/http"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/AindriuB/rig-eventlog"
+	"github.com/AindriuB/rig-hq/internal/api"
+	"github.com/AindriuB/rig-hq/internal/auth"
+	"github.com/AindriuB/rig-hq/internal/httpx"
+	"github.com/AindriuB/rig-hq/internal/projection"
+	"github.com/AindriuB/rig-hq/internal/repokey"
+	"github.com/AindriuB/rig-hq/internal/store/postgres"
+)
+
+const (
+	defaultMaxBytes  = 8 << 20
+	defaultMaxEvents = 1000
+	maxSubject       = 256
+	maxInt4          = 1<<31 - 1
+	minInt4          = -(1 << 31)
+)
+
+// Store is the part of the store that ingest uses.
+type Store interface {
+	AppendEvents(ctx context.Context, realm int64, recs []postgres.EventRecord) (accepted, duplicates int, err error)
+	TouchSource(ctx context.Context, realm int64, src postgres.Source, at time.Time) error
+	RefreshTask(ctx context.Context, realm int64, repoKey, taskID string, fold postgres.FoldFunc) error
+	Gaps(ctx context.Context, realm int64, repoKey, taskID string) ([]postgres.SeqRange, error)
+}
+
+// Deps are the handler's dependencies. Zero limits mean 8 MiB and 1000 events.
+type Deps struct {
+	Store     Store
+	Log       *slog.Logger
+	MaxBytes  int64
+	MaxEvents int
+}
+
+// Routes returns POST /v1/events behind the rig.events:write scope.
+func Routes(d Deps) []api.Route {
+	if d.Log == nil {
+		d.Log = slog.New(slog.DiscardHandler)
+	}
+	if d.MaxBytes <= 0 {
+		d.MaxBytes = defaultMaxBytes
+	}
+	if d.MaxEvents <= 0 {
+		d.MaxEvents = defaultMaxEvents
+	}
+	h := &handler{d}
+	return []api.Route{{
+		Pattern: "POST /v1/events",
+		Handler: auth.RequireScope(auth.ScopeEventsWrite, http.HandlerFunc(h.serve)),
+	}}
+}
+
+type handler struct{ Deps }
+
+type envelope struct {
+	Source *struct {
+		Repo     string `json:"repo"`
+		Clone    string `json:"clone"`
+		Workflow struct {
+			Name    string `json:"name"`
+			Version int    `json:"version"`
+		} `json:"workflow"`
+	} `json:"source"`
+	Events []struct {
+		Task  string          `json:"task"`
+		Event json.RawMessage `json:"event"`
+	} `json:"events"`
+}
+
+type fieldError struct {
+	Field  string `json:"field"`
+	Reason string `json:"reason"`
+}
+
+type eventError struct {
+	Index  int    `json:"index"`
+	ID     string `json:"id"`
+	Field  string `json:"field"`
+	Reason string `json:"reason"`
+}
+
+type missing struct {
+	From int `json:"from"`
+	To   int `json:"to"`
+}
+
+type logGaps struct {
+	Repo    string    `json:"repo"`
+	Task    string    `json:"task"`
+	Missing []missing `json:"missing"`
+}
+
+type result struct {
+	Accepted   int       `json:"accepted"`
+	Duplicates int       `json:"duplicates"`
+	Gaps       []logGaps `json:"gaps"`
+}
+
+func (h *handler) serve(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.FromContext(r.Context())
+	if p.Subject == "" || len(p.Subject) > maxSubject || strings.ContainsRune(p.Subject, 0) || !utf8.ValidString(p.Subject) {
+		httpx.Problem(w, http.StatusForbidden, "INVALID_PRINCIPAL", "principal subject is not usable", nil)
+		return
+	}
+	if mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || mt != "application/json" {
+		w.Header().Set("Accept", "application/json")
+		httpx.Problem(w, http.StatusUnsupportedMediaType, "UNSUPPORTED_MEDIA_TYPE", "Content-Type must be application/json", nil)
+		return
+	}
+	if ce := strings.TrimSpace(r.Header.Get("Content-Encoding")); ce != "" && !strings.EqualFold(ce, "identity") {
+		w.Header().Set("Accept-Encoding", "identity")
+		httpx.Problem(w, http.StatusUnsupportedMediaType, "UNSUPPORTED_MEDIA_TYPE", "Content-Encoding must be identity", nil)
+		return
+	}
+
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, h.MaxBytes))
+	if err != nil {
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			httpx.Problem(w, http.StatusRequestEntityTooLarge, "BODY_TOO_LARGE", "request body is too large", map[string]any{"limit": h.MaxBytes})
+			return
+		}
+		malformed(w, "request body could not be read")
+		return
+	}
+	var env envelope
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&env); err != nil {
+		malformed(w, "body is not a valid ingest envelope")
+		return
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		malformed(w, "trailing data after the envelope")
+		return
+	}
+	if env.Source == nil || env.Events == nil {
+		malformed(w, "source and events are required")
+		return
+	}
+	for _, it := range env.Events {
+		if t := bytes.TrimSpace(it.Event); len(t) == 0 || t[0] != '{' {
+			malformed(w, "every event must be a JSON object")
+			return
+		}
+	}
+	if len(env.Events) > h.MaxEvents {
+		httpx.Problem(w, http.StatusRequestEntityTooLarge, "TOO_MANY_EVENTS", "too many events in one batch", map[string]any{"limit": h.MaxEvents})
+		return
+	}
+
+	if errs := checkSource(env); len(errs) > 0 {
+		httpx.Problem(w, http.StatusUnprocessableEntity, "INVALID_SOURCE", "source is invalid", map[string]any{"errors": errs})
+		return
+	}
+	src := env.Source
+	recs := make([]postgres.EventRecord, len(env.Events))
+	var bad []eventError
+	for i, it := range env.Events {
+		var ev eventlog.Event
+		errs := checkEvent(i, it.Task, it.Event, &ev)
+		bad = append(bad, errs...)
+		recs[i] = postgres.EventRecord{RepoKey: src.Repo, TaskID: it.Task, CloneID: src.Clone,
+			Developer: p.Subject, Event: ev, Raw: it.Event}
+	}
+	if len(bad) > 0 {
+		invalidEvents(w, bad)
+		return
+	}
+
+	ctx := r.Context()
+	accepted, dups, err := h.Store.AppendEvents(ctx, p.RealmID, recs)
+	if err != nil {
+		var ie *postgres.InvalidEventsError
+		if errors.As(err, &ie) {
+			var out []eventError
+			for _, e := range ie.Events {
+				out = append(out, eventError{Index: e.Index, ID: clip(e.ID), Field: "event", Reason: e.Reason})
+			}
+			invalidEvents(w, out)
+			return
+		}
+		httpx.StoreError(w, h.Log, err)
+		return
+	}
+	err = h.Store.TouchSource(ctx, p.RealmID, postgres.Source{
+		RepoKey: src.Repo, CloneID: src.Clone, Developer: p.Subject,
+		WorkflowName: src.Workflow.Name, WorkflowVersion: src.Workflow.Version,
+	}, time.Now())
+	if err != nil {
+		httpx.StoreError(w, h.Log, err)
+		return
+	}
+	var tasks, logs []string
+	seen := map[string]bool{}
+	for _, it := range env.Events {
+		if seen[it.Task] {
+			continue
+		}
+		seen[it.Task] = true
+		logs = append(logs, it.Task)
+		if it.Task != "" {
+			tasks = append(tasks, it.Task)
+		}
+	}
+	for _, t := range tasks {
+		if err := h.Store.RefreshTask(ctx, p.RealmID, src.Repo, t, projection.Fold); err != nil {
+			httpx.StoreError(w, h.Log, err)
+			return
+		}
+	}
+	res := result{Accepted: accepted, Duplicates: dups, Gaps: []logGaps{}}
+	for _, t := range logs {
+		g, err := h.Store.Gaps(ctx, p.RealmID, src.Repo, t)
+		if err != nil {
+			httpx.StoreError(w, h.Log, err)
+			return
+		}
+		if len(g) == 0 {
+			continue
+		}
+		lg := logGaps{Repo: src.Repo, Task: t, Missing: make([]missing, len(g))}
+		for i, m := range g {
+			lg.Missing[i] = missing{From: m.From, To: m.To}
+		}
+		res.Gaps = append(res.Gaps, lg)
+	}
+	httpx.JSON(w, http.StatusOK, res)
+}
+
+func malformed(w http.ResponseWriter, detail string) {
+	httpx.Problem(w, http.StatusBadRequest, "MALFORMED_BODY", detail, nil)
+}
+
+func invalidEvents(w http.ResponseWriter, errs []eventError) {
+	httpx.Problem(w, http.StatusUnprocessableEntity, "INVALID_EVENTS", "one or more events are invalid; nothing was written", map[string]any{"errors": errs})
+}
+
+func checkSource(env envelope) []fieldError {
+	s := env.Source
+	var errs []fieldError
+	if err := repokey.Valid(s.Repo); err != nil {
+		errs = append(errs, fieldError{"source.repo", err.Error()})
+	}
+	switch {
+	case s.Clone == "":
+		errs = append(errs, fieldError{"source.clone", "is empty"})
+	case len(s.Clone) > 128:
+		errs = append(errs, fieldError{"source.clone", "is over 128 bytes"})
+	case !storable(s.Clone):
+		errs = append(errs, fieldError{"source.clone", "holds NUL or invalid UTF-8"})
+	}
+	switch {
+	case s.Workflow.Name == "":
+		errs = append(errs, fieldError{"source.workflow.name", "is empty"})
+	case !storable(s.Workflow.Name):
+		errs = append(errs, fieldError{"source.workflow.name", "holds NUL or invalid UTF-8"})
+	}
+	if s.Workflow.Version < 1 {
+		errs = append(errs, fieldError{"source.workflow.version", "is below 1"})
+	}
+	return errs
+}
+
+// storable reports whether s can sit in a Postgres text column.
+func storable(s string) bool { return !strings.ContainsRune(s, 0) && utf8.ValidString(s) }
+
+// clip shortens an id echoed back in an error.
+func clip(s string) string {
+	if len(s) <= 128 {
+		return s
+	}
+	s = s[:128]
+	for !utf8.ValidString(s) {
+		s = s[:len(s)-1]
+	}
+	return s
+}
+
+// checkEvent applies the per-event rules. It decodes raw into ev.
+func checkEvent(i int, task string, raw json.RawMessage, ev *eventlog.Event) []eventError {
+	var errs []eventError
+	add := func(field, reason string) {
+		errs = append(errs, eventError{Index: i, ID: clip(ev.ID), Field: field, Reason: reason})
+	}
+	if err := json.Unmarshal(raw, ev); err != nil {
+		field := "event"
+		var ute *json.UnmarshalTypeError
+		if errors.As(err, &ute) && ute.Field != "" {
+			field = ute.Field
+		}
+		add(field, "does not decode as a rig event")
+		return errs
+	}
+	text := func(field, s string, min, max int) {
+		switch {
+		case len(s) < min:
+			add(field, "is empty")
+		case len(s) > max:
+			add(field, "is over the length limit")
+		case !storable(s):
+			add(field, "holds NUL or invalid UTF-8")
+		}
+	}
+	text("id", ev.ID, 1, 128)
+	text("kind", ev.Kind, 1, 128)
+	text("actor", ev.Actor, 0, 1024)
+	text("task", task, 0, 128)
+	if ev.Seq < 1 || ev.Seq > maxInt4 {
+		add("seq", "is outside 1..2147483647")
+	}
+	if ev.V < minInt4 || ev.V > maxInt4 {
+		add("v", "is outside the int4 range")
+	}
+	return errs
+}
