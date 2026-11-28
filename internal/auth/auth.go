@@ -1,0 +1,105 @@
+// Package auth holds the principal model and the bearer middleware that the
+// builtin and OIDC authenticators plug into.
+package auth
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"slices"
+	"strings"
+)
+
+const (
+	ScopeEventsWrite = "rig.events:write"
+	ScopeRead        = "rig.read"
+	ScopeAdmin       = "rig.admin"
+)
+
+// DefaultRealmID is the single realm used until multi-realm support lands.
+const DefaultRealmID int64 = 1
+
+// Principal is the authenticated caller. TokenID is set for builtin principals only.
+type Principal struct {
+	Subject string
+	RealmID int64
+	Scopes  []string
+	Teams   []string
+	Mode    string
+	TokenID string
+}
+
+// HasScope reports whether the principal holds exactly scope.
+func (p Principal) HasScope(scope string) bool {
+	return slices.Contains(p.Scopes, scope)
+}
+
+// ErrInvalidToken is wrapped by an Authenticator to reject a presented token.
+var ErrInvalidToken = errors.New("invalid token")
+
+// Authenticator turns a bearer token into a Principal.
+type Authenticator interface {
+	Authenticate(ctx context.Context, token string) (Principal, error)
+}
+
+type ctxKey struct{}
+
+// FromContext returns the principal stored by Middleware.
+func FromContext(ctx context.Context) (Principal, bool) {
+	p, ok := ctx.Value(ctxKey{}).(Principal)
+	return p, ok
+}
+
+func writeError(w http.ResponseWriter, status int, challenge, code, message string) {
+	if challenge != "" {
+		w.Header().Set("WWW-Authenticate", challenge)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]string{"code": code, "message": message})
+}
+
+const challengeBase = `Bearer realm="righq"`
+
+// Middleware authenticates the Authorization bearer token with a. The query
+// string is never consulted.
+func Middleware(a Authenticator) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			scheme, token, _ := strings.Cut(strings.TrimSpace(r.Header.Get("Authorization")), " ")
+			token = strings.TrimSpace(token)
+			if !strings.EqualFold(scheme, "Bearer") || token == "" {
+				writeError(w, http.StatusUnauthorized, challengeBase, "UNAUTHENTICATED", "authentication required")
+				return
+			}
+			p, err := a.Authenticate(r.Context(), token)
+			switch {
+			case errors.Is(err, ErrInvalidToken):
+				writeError(w, http.StatusUnauthorized, challengeBase+`, error="invalid_token"`, "INVALID_TOKEN", "invalid token")
+				return
+			case err != nil:
+				writeError(w, http.StatusServiceUnavailable, "", "AUTH_UNAVAILABLE", "authentication unavailable")
+				return
+			}
+			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxKey{}, p)))
+		})
+	}
+}
+
+// RequireScope rejects requests whose principal lacks scope. It must run
+// behind Middleware.
+func RequireScope(scope string, h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p, ok := FromContext(r.Context())
+		if !ok {
+			writeError(w, http.StatusUnauthorized, challengeBase, "UNAUTHENTICATED", "authentication required")
+			return
+		}
+		if !p.HasScope(scope) {
+			writeError(w, http.StatusForbidden, challengeBase+`, error="insufficient_scope", scope="`+scope+`"`, "INSUFFICIENT_SCOPE", "insufficient scope")
+			return
+		}
+		h.ServeHTTP(w, r)
+	})
+}
