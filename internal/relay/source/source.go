@@ -1,0 +1,258 @@
+// Package source reads the local clone for the relay: rig's event feed, its
+// workflow, and the repository's identity. Every subprocess is run as an
+// argument vector, never through a shell.
+package source
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/url"
+	"os/exec"
+	"strings"
+	"sync"
+	"time"
+)
+
+// ErrFormat marks an event line whose format is not 1.
+var ErrFormat = errors.New("unsupported rig events line format")
+
+// Item is one event of the feed. Task is "" for a repository note. Event is the
+// event member exactly as rig printed it.
+type Item struct {
+	Task    string
+	EventID string
+	Event   json.RawMessage
+}
+
+// Runner runs rig and git against one clone.
+type Runner struct {
+	Bin    string    // "" means "rig" on PATH
+	Repo   string    // the clone directory
+	Stderr io.Writer // receives every rig stderr line as it arrives; may be nil
+}
+
+func (r Runner) bin() string {
+	if r.Bin == "" {
+		return "rig"
+	}
+	return r.Bin
+}
+
+// lineTap forwards written bytes to w and remembers the last non-empty line.
+type lineTap struct {
+	mu   sync.Mutex
+	w    io.Writer
+	part []byte
+	last string
+}
+
+func (t *lineTap) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.w != nil {
+		_, _ = t.w.Write(p)
+	}
+	t.part = append(t.part, p...)
+	for {
+		i := bytes.IndexByte(t.part, '\n')
+		if i < 0 {
+			break
+		}
+		if s := strings.TrimSpace(string(t.part[:i])); s != "" {
+			t.last = s
+		}
+		t.part = t.part[i+1:]
+	}
+	return len(p), nil
+}
+
+func (t *lineTap) lastLine() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if s := strings.TrimSpace(string(t.part)); s != "" {
+		return s
+	}
+	return t.last
+}
+
+type wireLine struct {
+	Format int             `json:"format"`
+	Event  json.RawMessage `json:"event"`
+	Task   *struct {
+		ID string `json:"id"`
+	} `json:"task"`
+}
+
+func parseLine(line []byte) (Item, error) {
+	var w wireLine
+	if err := json.Unmarshal(line, &w); err != nil {
+		return Item{}, fmt.Errorf("not a JSON object: %v", err)
+	}
+	if w.Format != 1 {
+		return Item{}, fmt.Errorf("format %d: %w", w.Format, ErrFormat)
+	}
+	ev := bytes.TrimSpace(w.Event)
+	if len(ev) == 0 || ev[0] != '{' {
+		return Item{}, errors.New("no event object")
+	}
+	var id struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(ev, &id); err != nil {
+		return Item{}, fmt.Errorf("bad event: %v", err)
+	}
+	it := Item{EventID: id.ID, Event: json.RawMessage(append([]byte(nil), ev...))}
+	if w.Task != nil {
+		it.Task = w.Task.ID
+	}
+	return it, nil
+}
+
+// Scan runs one `rig events --json` scan from cursorFile and calls fn for each
+// item in order. It stops rig and returns the error when fn fails or a line is
+// malformed.
+func (r Runner) Scan(ctx context.Context, cursorFile string, fromStart bool, fn func(Item) error) error {
+	args := []string{"events", "--json", "--cursor-file", cursorFile, "--repo", r.Repo}
+	if fromStart {
+		args = append(args, "--from-start")
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, r.bin(), args...)
+	// A wrapper that does not exec leaves a grandchild holding the pipes after
+	// the kill; WaitDelay makes Wait force-close them instead of hanging.
+	cmd.WaitDelay = time.Second
+	tap := &lineTap{w: r.Stderr}
+	cmd.Stderr = tap
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("start rig: %w", err)
+	}
+	loopErr := func() error {
+		br := bufio.NewReaderSize(out, 64*1024)
+		for n := 1; ; n++ {
+			line, rerr := br.ReadBytes('\n')
+			if len(bytes.TrimSpace(line)) > 0 {
+				it, perr := parseLine(line)
+				if perr != nil {
+					return fmt.Errorf("rig events line %d: %w", n, perr)
+				}
+				if ferr := fn(it); ferr != nil {
+					return ferr
+				}
+			}
+			if rerr == io.EOF {
+				return nil
+			}
+			if rerr != nil {
+				return fmt.Errorf("read rig events: %w", rerr)
+			}
+		}
+	}()
+	if loopErr != nil {
+		cancel()
+		_ = cmd.Wait()
+		return loopErr
+	}
+	if werr := cmd.Wait(); werr != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if l := tap.lastLine(); l != "" {
+			return fmt.Errorf("rig events: %v: %s", werr, l)
+		}
+		return fmt.Errorf("rig events: %w", werr)
+	}
+	return nil
+}
+
+// Workflow returns the workflow name and version rig reports.
+func (r Runner) Workflow(ctx context.Context) (string, int, error) {
+	out, err := r.run(ctx, r.bin(), "workflow", "show", "--json", "--repo", r.Repo)
+	if err != nil {
+		return "", 0, err
+	}
+	var v struct {
+		Workflow struct {
+			Name    string `json:"name"`
+			Version int    `json:"version"`
+		} `json:"workflow"`
+	}
+	if err := json.Unmarshal(out, &v); err != nil {
+		return "", 0, fmt.Errorf("rig workflow show: %w", err)
+	}
+	if v.Workflow.Name == "" || v.Workflow.Version < 1 {
+		return "", 0, fmt.Errorf("rig workflow show: name %q version %d is not a workflow", v.Workflow.Name, v.Workflow.Version)
+	}
+	return v.Workflow.Name, v.Workflow.Version, nil
+}
+
+// RepoKey derives the repo key from the clone's origin remote.
+func (r Runner) RepoKey(ctx context.Context) (string, error) {
+	out, err := r.run(ctx, "git", "-C", r.Repo, "remote", "get-url", "origin")
+	if err != nil {
+		return "", fmt.Errorf("origin remote: %w", err)
+	}
+	return RepoKey(string(out))
+}
+
+// CommonDir returns the absolute git common directory of the clone.
+func (r Runner) CommonDir(ctx context.Context) (string, error) {
+	out, err := r.run(ctx, "git", "-C", r.Repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+func (r Runner) run(ctx context.Context, name string, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		if l := strings.TrimSpace(stderr.String()); l != "" {
+			return nil, fmt.Errorf("%s %s: %v: %s", name, args[0], err, l)
+		}
+		return nil, fmt.Errorf("%s %s: %w", name, args[0], err)
+	}
+	return out, nil
+}
+
+// RepoKey normalises a remote URL to host/path, as rig does: ssh, scp-like,
+// git and https forms of one remote give one key. A local path is an error.
+func RepoKey(remote string) (string, error) {
+	remote = strings.TrimSpace(remote)
+	var host, path string
+	if strings.Contains(remote, "://") {
+		u, err := url.Parse(remote)
+		if err != nil {
+			return "", fmt.Errorf("repo key of %q: %w", remote, err)
+		}
+		host, path = u.Hostname(), u.Path
+	} else {
+		h, p, ok := strings.Cut(remote, ":")
+		if ok && !strings.ContainsAny(h, `/\`) {
+			if i := strings.LastIndex(h, "@"); i >= 0 {
+				h = h[i+1:]
+			}
+			if len(h) >= 2 { // not a Windows drive letter, C:\repo
+				host, path = h, p
+			}
+		}
+	}
+	path = strings.TrimSuffix(strings.Trim(path, "/"), ".git")
+	path = strings.Trim(path, "/")
+	if host == "" || path == "" {
+		return "", fmt.Errorf("remote %q has no repo key: it names no host and path", remote)
+	}
+	return strings.ToLower(host) + "/" + path, nil
+}
