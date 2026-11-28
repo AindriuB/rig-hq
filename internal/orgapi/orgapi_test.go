@@ -32,6 +32,8 @@ func (authn) Authenticate(_ context.Context, tok string) (auth.Principal, error)
 		return auth.Principal{Subject: "root", RealmID: 1, Scopes: []string{auth.ScopeRead, auth.ScopeAdmin}}, nil
 	case "ann":
 		return auth.Principal{Subject: "ann", RealmID: 1, Scopes: []string{auth.ScopeRead}}, nil
+	case "cat":
+		return auth.Principal{Subject: "cat", RealmID: 1, Scopes: []string{auth.ScopeRead}}, nil
 	case "noscope":
 		return auth.Principal{Subject: "ann", RealmID: 1}, nil
 	}
@@ -205,6 +207,7 @@ func setupOrg(t *testing.T) http.Handler {
 	_ = s.AddMember(ctx, 1, "a", "cat")
 	_ = s.MapRepo(ctx, 1, "a", "ra")
 	_ = s.MapRepo(ctx, 1, "b", "rb")
+	_ = s.MapRepo(ctx, 1, "b", "ra")
 	err := s.TouchSource(ctx, 1, postgres.Source{RepoKey: "loose", CloneID: "c", Developer: "solo"}, now)
 	if err != nil {
 		t.Fatal(err)
@@ -311,5 +314,21 @@ func TestOrgScopeRequired(t *testing.T) {
 				t.Fatalf("%d %v", code, m)
 			}
 		})
+	}
+}
+
+func TestScopeSingleTeamTeamsAndRepos(t *testing.T) {
+	h := setupOrg(t)
+	// cat is in a only; ra is also mapped to b, which cat must not see.
+	_, m := get(t, h, "cat", "/v1/teams")
+	it := items(m)
+	if len(it) != 1 || it[0]["name"] != "a" {
+		t.Fatalf("teams %v", m)
+	}
+	_, m = get(t, h, "cat", "/v1/repos")
+	for _, r := range items(m) {
+		if r["key"] == "ra" && !reflect.DeepEqual(r["teams"], []any{"a"}) {
+			t.Fatalf("ra teams %v", r["teams"])
+		}
 	}
 }
