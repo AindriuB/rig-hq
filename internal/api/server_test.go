@@ -1,0 +1,145 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	righq "github.com/AindriuB/rig-hq"
+)
+
+func get(h http.Handler, method, path string) *httptest.ResponseRecorder {
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(method, path, nil))
+	return w
+}
+
+func TestHealthz(t *testing.T) {
+	w := get(NewServer(Options{}).Handler(), "GET", "/healthz")
+	if w.Code != 200 || strings.TrimSpace(w.Body.String()) != `{"status":"ok"}` {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+}
+
+func TestReadyzOK(t *testing.T) {
+	s := NewServer(Options{Ready: []ReadyCheck{{"db", func(context.Context) error { return nil }}}})
+	w := get(s.Handler(), "GET", "/readyz")
+	if w.Code != 200 || strings.TrimSpace(w.Body.String()) != `{"status":"ready"}` {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+}
+
+func failed(t *testing.T, w *httptest.ResponseRecorder) []string {
+	t.Helper()
+	var b struct {
+		Status string   `json:"status"`
+		Failed []string `json:"failed"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &b); err != nil || w.Code != 503 || b.Status != "not ready" {
+		t.Fatalf("%d %s %v", w.Code, w.Body, err)
+	}
+	return b.Failed
+}
+
+func TestReadyzFailingCheck(t *testing.T) {
+	s := NewServer(Options{Ready: []ReadyCheck{
+		{"ok", func(context.Context) error { return nil }},
+		{"db", func(context.Context) error { return errors.New("down") }},
+	}})
+	f := failed(t, get(s.Handler(), "GET", "/readyz"))
+	if len(f) != 1 || f[0] != "db" {
+		t.Fatalf("%v", f)
+	}
+}
+
+func TestReadyzCheckTimesOut(t *testing.T) {
+	block := make(chan struct{})
+	defer close(block)
+	s := NewServer(Options{Ready: []ReadyCheck{{"slow", func(context.Context) error { <-block; return nil }}}})
+	start := time.Now()
+	f := failed(t, get(s.Handler(), "GET", "/readyz"))
+	if len(f) != 1 || f[0] != "slow" || time.Since(start) > 4*time.Second {
+		t.Fatalf("%v after %v", f, time.Since(start))
+	}
+}
+
+func TestReadyzAfterDrain(t *testing.T) {
+	s := NewServer(Options{})
+	s.Drain()
+	f := failed(t, get(s.Handler(), "GET", "/readyz"))
+	if len(f) != 1 || f[0] != "draining" {
+		t.Fatalf("%v", f)
+	}
+}
+
+func TestMetricsCountByRoutePattern(t *testing.T) {
+	s := NewServer(Options{Version: "v9"})
+	get(s.Handler(), "GET", "/healthz")
+	get(s.Handler(), "GET", "/no/such")
+	body := get(s.Handler(), "GET", "/metrics").Body.String()
+	for _, want := range []string{
+		`righq_http_requests_total{code="200",method="GET",route="GET /healthz"} 1`,
+		`righq_http_requests_total{code="404",method="GET",route="unmatched"} 1`,
+		`righq_build_info{version="v9"} 1`,
+		`righq_http_request_duration_seconds_count{method="GET",route="GET /healthz"} 1`,
+		`go_goroutines`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("metrics missing %q", want)
+		}
+	}
+	if strings.Contains(body, "/no/such") {
+		t.Error("raw path leaked into labels")
+	}
+}
+
+func TestOpenAPIServed(t *testing.T) {
+	w := get(NewServer(Options{}).Handler(), "GET", "/openapi.json")
+	if w.Code != 200 || w.Header().Get("Content-Type") != "application/json" || w.Body.String() != string(righq.OpenAPI) {
+		t.Fatalf("%d %q", w.Code, w.Header().Get("Content-Type"))
+	}
+}
+
+func TestOpenAPIDocument(t *testing.T) {
+	var d struct {
+		OpenAPI    string         `json:"openapi"`
+		Paths      map[string]any `json:"paths"`
+		Components struct {
+			SecuritySchemes map[string]map[string]string `json:"securitySchemes"`
+		} `json:"components"`
+	}
+	if err := json.Unmarshal(righq.OpenAPI, &d); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(d.OpenAPI, "3.1.") {
+		t.Fatal(d.OpenAPI)
+	}
+	for _, p := range []string{"/healthz", "/readyz", "/metrics", "/openapi.json"} {
+		if _, ok := d.Paths[p]; !ok {
+			t.Errorf("missing path %s", p)
+		}
+	}
+	b := d.Components.SecuritySchemes["bearer"]
+	if b["type"] != "http" || b["scheme"] != "bearer" {
+		t.Fatalf("%v", b)
+	}
+}
+
+func TestV1NilIs404(t *testing.T) {
+	w := get(NewServer(Options{}).Handler(), "GET", "/v1/anything")
+	if w.Code != 404 || !strings.Contains(w.Body.String(), `"code":"NOT_FOUND"`) {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+}
+
+func TestV1Mounted(t *testing.T) {
+	v1 := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })
+	if w := get(NewServer(Options{V1: v1}).Handler(), "GET", "/v1/x"); w.Code != 204 {
+		t.Fatal(w.Code)
+	}
+}
