@@ -94,9 +94,15 @@ func newFlags(name string, stderr io.Writer) *flag.FlagSet {
 }
 
 // loadConf resolves settings; a missing server is a usage error (2).
-func loadConf(c common, o relayconf.Overrides, getenv func(string) string, repoRoot string, stderr io.Writer) (relayconf.Config, int) {
+func loadConf(c common, o relayconf.Overrides, getenv func(string) string, stderr io.Writer) (relayconf.Config, int) {
 	o.Server, o.Store, o.StoreFile = c.server, c.store, c.storeFile
-	cfg, err := relayconf.Load(c.config, o, getenv, repoRoot)
+	for _, p := range []string{c.config, c.storeFile} {
+		if err := refuseInGitTree(p); err != nil {
+			fmt.Fprintf(stderr, "righq-relay: %v\n", err)
+			return relayconf.Config{}, 2
+		}
+	}
+	cfg, err := relayconf.Load(c.config, o, getenv, "")
 	if err != nil {
 		fmt.Fprintf(stderr, "righq-relay: %v\n", err)
 		if strings.HasPrefix(err.Error(), "server: not set") {
@@ -104,7 +110,50 @@ func loadConf(c common, o relayconf.Overrides, getenv func(string) string, repoR
 		}
 		return cfg, 1
 	}
+	if err := refuseInGitTree(cfg.StoreFile); err != nil {
+		fmt.Fprintf(stderr, "righq-relay: %v\n", err)
+		return cfg, 2
+	}
 	return cfg, 0
+}
+
+// refuseInGitTree refuses a path whose directory chain holds a .git entry of
+// either kind (directory, or file as in linked worktrees and submodules). The
+// path is made absolute and symlinks on its deepest existing ancestor are
+// resolved first. An empty path is accepted.
+func refuseInGitTree(p string) error {
+	if p == "" {
+		return nil
+	}
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return err
+	}
+	// Resolve symlinks on the deepest existing ancestor.
+	existing, rest := abs, ""
+	for {
+		if _, err := os.Lstat(existing); err == nil {
+			break
+		}
+		parent := filepath.Dir(existing)
+		if parent == existing {
+			break
+		}
+		rest = filepath.Join(filepath.Base(existing), rest)
+		existing = parent
+	}
+	if r, err := filepath.EvalSymlinks(existing); err == nil {
+		existing = r
+	}
+	full := filepath.Join(existing, rest)
+	for d := filepath.Dir(full); ; d = filepath.Dir(d) {
+		if _, err := os.Lstat(filepath.Join(d, ".git")); err == nil {
+			return fmt.Errorf("%s is inside a git working tree (%s); keep config and credentials outside any repository", p, d)
+		}
+		if d == filepath.Dir(d) {
+			return nil
+		}
+	}
 }
 
 func openStore(cfg relayconf.Config) (secret.Store, error) {
@@ -151,7 +200,7 @@ func runCmd(ctx context.Context, args []string, getenv func(string) string, stde
 		fmt.Fprintf(stderr, "righq-relay: %v\n", err)
 		return 1
 	}
-	cfg, code := loadConf(c, relayconf.Overrides{Rig: *rigBin, Interval: *interval}, getenv, absRepo, stderr)
+	cfg, code := loadConf(c, relayconf.Overrides{Rig: *rigBin, Interval: *interval}, getenv, stderr)
 	if code != 0 {
 		return code
 	}
@@ -260,7 +309,7 @@ func (s *scopeList) String() string     { return strings.Join(*s, " ") }
 func (s *scopeList) Set(v string) error { *s = append(*s, v); return nil }
 
 func loginCmd(ctx context.Context, args []string, getenv func(string) string, stdin io.Reader, stderr io.Writer) int {
-	fs := newFlags("login", stderr)
+	fs := newFlags("login", io.Discard)
 	var c common
 	c.register(fs)
 	tok := fs.Bool("token", false, "read a token from stdin")
@@ -270,6 +319,8 @@ func loginCmd(ctx context.Context, args []string, getenv func(string) string, st
 	var scopes scopeList
 	fs.Var(&scopes, "scope", "OIDC scope (repeatable)")
 	if err := fs.Parse(args); err != nil {
+		// The flag package would echo the offending value, which may be a token.
+		fmt.Fprintln(stderr, "righq-relay login: invalid arguments; a token is read from stdin (--token takes no value), never given as an argument")
 		return 2
 	}
 	usageErr := func(msg string) int {
@@ -284,7 +335,7 @@ func loginCmd(ctx context.Context, args []string, getenv func(string) string, st
 	case *device && (*issuer == "" || *clientID == ""):
 		return usageErr("--device needs --issuer and --client-id")
 	}
-	cfg, code := loadConf(c, relayconf.Overrides{}, getenv, "", stderr)
+	cfg, code := loadConf(c, relayconf.Overrides{}, getenv, stderr)
 	if code != 0 {
 		return code
 	}
@@ -341,7 +392,7 @@ func logoutCmd(ctx context.Context, args []string, getenv func(string) string, s
 		fmt.Fprintf(stderr, "righq-relay logout: unexpected argument %q\n", fs.Arg(0))
 		return 2
 	}
-	cfg, code := loadConf(c, relayconf.Overrides{}, getenv, "", stderr)
+	cfg, code := loadConf(c, relayconf.Overrides{}, getenv, stderr)
 	if code != 0 {
 		return code
 	}

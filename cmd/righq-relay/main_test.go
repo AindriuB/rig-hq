@@ -584,3 +584,62 @@ func TestVersion(t *testing.T) {
 		t.Fatalf("exit %d out %q", code, out)
 	}
 }
+
+func TestLoginTokenEqualsFormDoesNotEchoToken(t *testing.T) {
+	e := newEnv(t)
+	code, out, errOut := e.do(context.Background(), "", append([]string{"login", "--token=" + patSentinel}, e.base("http://127.0.0.1:1")...)...)
+	if code != 2 {
+		t.Fatalf("exit %d", code)
+	}
+	notContain(t, "output", out, errOut)
+}
+
+func TestInGitTreePathsAreRefused(t *testing.T) {
+	e := newEnv(t)
+	sub := filepath.Join(e.repo, "sub", "dir")
+	inStore := filepath.Join(sub, "cred.json")
+	inCfg := filepath.Join(sub, "cfg.json")
+	e.write(filepath.Join(e.repo, "f"), "x", 0o644)
+	for _, args := range [][]string{
+		{"-c", "user.name=t", "-c", "user.email=t@t", "add", "f"},
+		{"-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "i"},
+	} {
+		if out, err := exec.Command("git", append([]string{"-C", e.repo}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	wt := filepath.Join(t.TempDir(), "wt")
+	if out, err := exec.Command("git", "-C", e.repo, "worktree", "add", "-q", wt).CombinedOutput(); err != nil {
+		t.Fatalf("worktree add: %v %s", err, out)
+	}
+	srv := "http://127.0.0.1:1"
+	ctx := context.Background()
+
+	code, _, errOut := e.do(ctx, patSentinel+"\n", "login", "--token", "--server", srv, "--config", e.config, "--store", "file", "--store-file", inStore)
+	if code != 2 || !strings.Contains(errOut, inStore) {
+		t.Fatalf("login: exit %d, stderr %q", code, errOut)
+	}
+	notContain(t, "stderr", errOut)
+	if fileExists(inStore) || fileExists(sub) {
+		t.Fatal("refused login wrote into the working tree")
+	}
+	if code, _, errOut = e.do(ctx, "", "logout", "--server", srv, "--config", e.config, "--store", "file", "--store-file", inStore); code != 2 {
+		t.Fatalf("logout: exit %d %s", code, errOut)
+	}
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	e.write(inCfg, `{}`, 0o600)
+	for name, args := range map[string][]string{
+		"run in repo subdir, store":   {"run", "--repo", sub, "--rig", e.rig, "--server", srv, "--config", e.config, "--store", "file", "--store-file", inStore},
+		"run in repo subdir, config":  {"run", "--repo", sub, "--rig", e.rig, "--server", srv, "--config", inCfg, "--store", "file", "--store-file", e.storeFile},
+		"run linked worktree, store":  {"run", "--repo", wt, "--rig", e.rig, "--server", srv, "--config", e.config, "--store", "file", "--store-file", filepath.Join(e.repo, "c.json")},
+		"run linked worktree, config": {"run", "--repo", wt, "--rig", e.rig, "--server", srv, "--config", filepath.Join(wt, "cfg.json"), "--store", "file", "--store-file", e.storeFile},
+	} {
+		if code, _, errOut := e.do(ctx, "", args...); code != 2 {
+			t.Errorf("%s: exit %d %s", name, code, errOut)
+		}
+	}
+	// Outside any git tree is accepted.
+	e.login(srv, patSentinel)
+}
