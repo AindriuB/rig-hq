@@ -535,3 +535,39 @@ func rawPool(t *testing.T, s *postgres.Store) *pgx.Conn {
 	t.Cleanup(func() { c.Close(ctx) })
 	return c
 }
+
+func TestIngestNullTask(t *testing.T) {
+	s := newStore(t)
+	srv := newServer(t, ingest.Deps{Store: s}, writer)
+	r := post(t, srv, batch(
+		item("T1", ev(1, "T1", "created", created)),
+		fmt.Sprintf(`{"task":null,"event":%s}`, ev(2, "E2", "transition", `{"from":"new","to":"doing"}`)),
+	), nil)
+	assertProblem(t, r, 422, "INVALID_EVENTS")
+	errs := r.json(t)["errors"].([]any)
+	if len(errs) != 1 {
+		t.Fatalf("errors %v", errs)
+	}
+	e := errs[0].(map[string]any)
+	if e["index"] != float64(1) || e["field"] != "task" {
+		t.Fatalf("error %v", e)
+	}
+	if n := count(t, s); n != 0 {
+		t.Fatalf("%d events written", n)
+	}
+}
+
+func TestIngestAbsentTask(t *testing.T) {
+	s := newStore(t)
+	srv := newServer(t, ingest.Deps{Store: s}, writer)
+	r := post(t, srv, batch(
+		fmt.Sprintf(`{"event":%s}`, ev(1, "N1", "note", `{"text":"hi"}`)),
+	), nil)
+	if r.Status != 200 {
+		t.Fatalf("status %d: %s", r.Status, r.Body)
+	}
+	notes, err := s.TaskEvents(ctx, 1, repo, "")
+	if err != nil || len(notes) != 1 {
+		t.Fatalf("notes %v err %v", notes, err)
+	}
+}

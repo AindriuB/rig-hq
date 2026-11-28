@@ -97,6 +97,16 @@ func (d Deps) events(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if q.Has("since") && q.Get("since") == "" {
+		httpx.InvalidParam(w, "since", "since must not be empty")
+		return
+	}
+	for _, k := range q["kind"] {
+		if k == "" {
+			httpx.InvalidParam(w, "kind", "kind must not be empty")
+			return
+		}
+	}
 	since := q.Get("since")
 	var after wireCursor
 	if q.Has("since") && since != "" {
