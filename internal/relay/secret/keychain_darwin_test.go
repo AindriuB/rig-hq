@@ -21,17 +21,36 @@ func TestSecurityValueOnlyOnStdin(t *testing.T) {
 	}
 	argv := st.read(t, "argv")
 	noToken(t, "argv", argv)
-	if strings.TrimSpace(argv) != "-i" {
-		t.Errorf("argv = %q, want only -i", argv)
+	want := "add-generic-password\n-U\n-s\nrighq-relay\n-a\nhttps://hq.example.com\n-w\n"
+	if argv != want {
+		t.Errorf("argv = %q, want %q", argv, want)
 	}
 	in := st.read(t, "stdin")
-	if !strings.HasPrefix(in, `add-generic-password -U -s righq-relay -a "https://hq.example.com" -w `) {
-		t.Errorf("stdin = %q", in)
-	}
 	noToken(t, "stdin (must be base64)", in)
-	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(in[strings.LastIndex(in, " ")+1:]))
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(in))
 	if err != nil || string(raw) != testToken {
 		t.Errorf("stdin payload does not decode to the value: %v", err)
+	}
+}
+
+func TestSecurityLargeValue(t *testing.T) {
+	st := newStub(t, "security")
+	kc, _ := Keychain()
+	ctx := context.Background()
+	big := strings.Repeat("tok.", 5000) // 20000 bytes
+	if err := kc.Set(ctx, "a", big); err != nil {
+		t.Fatalf("Set large = %v", err)
+	}
+	enc := base64.StdEncoding.EncodeToString([]byte(big))
+	argv := st.read(t, "argv")
+	if strings.Contains(argv, big) || strings.Contains(argv, enc) || strings.Contains(argv, big[:64]) {
+		t.Error("value appears in argv")
+	}
+	in := st.read(t, "stdin")
+	st.write(t, "out", in)
+	got, err := kc.Get(ctx, "a")
+	if err != nil || got != big {
+		t.Errorf("round trip failed: err=%v len=%d", err, len(got))
 	}
 }
 

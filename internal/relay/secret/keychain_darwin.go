@@ -13,33 +13,20 @@ import (
 // securityNotFound is the exit code security uses for a missing item.
 const securityNotFound = 44
 
-// maxCommandLine is the longest security -i command line Set will send.
-const maxCommandLine = 2048
-
 // Keychain returns the macOS Keychain store, reached through security(1).
 func Keychain() (Store, error) { return keychain{}, nil }
 
 type keychain struct{}
 
-// quote wraps s for a security -i command line.
-func quote(s string) string {
-	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(s) + `"`
-}
-
-// Set writes the command to security's stdin so the value is never in an
-// argument list. The value is base64 encoded to avoid any quoting.
+// Set passes the base64 encoded value on stdin to add-generic-password with a
+// trailing -w, which makes security read the password from stdin. The value
+// is in no argument and there is no command-line length cap.
 func (keychain) Set(ctx context.Context, account, value string) error {
 	if err := checkAccount(account); err != nil {
 		return err
 	}
-	cmd := "add-generic-password -U -s " + Service + " -a " + quote(account) +
-		" -w " + base64.StdEncoding.EncodeToString([]byte(value)) + "\n"
-	// security -i reads a line buffer of about 4095 bytes and runs the
-	// overflow as a separate command, so refuse anything near that.
-	if len(cmd) > maxCommandLine {
-		return fmt.Errorf("secret: keychain set: value is too large (command line over %d bytes)", maxCommandLine)
-	}
-	if _, err := run(ctx, cmd, "security", "-i"); err != nil {
+	in := base64.StdEncoding.EncodeToString([]byte(value)) + "\n"
+	if _, err := run(ctx, in, "security", "add-generic-password", "-U", "-s", Service, "-a", account, "-w"); err != nil {
 		return fmt.Errorf("secret: keychain set: %w", err)
 	}
 	return nil
