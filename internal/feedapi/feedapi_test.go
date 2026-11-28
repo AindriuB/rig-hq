@@ -205,3 +205,21 @@ func TestFeedHTTPScopeAndKind(t *testing.T) {
 		t.Fatalf("kind filter: %d", n)
 	}
 }
+
+func TestFeedEmptyParams(t *testing.T) {
+	_, h := setup(t)
+	for _, c := range []struct{ target, param string }{
+		{"/v1/events?since=", "since"},
+		{"/v1/events?kind=", "kind"},
+		{"/v1/events?kind=transition&kind=", "kind"},
+	} {
+		w := get(h, "admin", c.target)
+		if w.Code != 400 || !strings.Contains(w.Body.String(), "INVALID_PARAMETER") ||
+			!strings.Contains(w.Body.String(), `"param":"`+c.param+`"`) {
+			t.Errorf("%s: %d %s", c.target, w.Code, w.Body)
+		}
+	}
+	if w := get(h, "admin", "/v1/events"); w.Code != 200 {
+		t.Fatalf("bare feed: %d %s", w.Code, w.Body)
+	}
+}

@@ -79,9 +79,23 @@ type envelope struct {
 		} `json:"workflow"`
 	} `json:"source"`
 	Events []struct {
-		Task  string          `json:"task"`
+		Task  taskField       `json:"task"`
 		Event json.RawMessage `json:"event"`
 	} `json:"events"`
+}
+
+// taskField tells an explicit JSON null from an absent member; V is "" for both.
+type taskField struct {
+	V    string
+	Null bool
+}
+
+func (t *taskField) UnmarshalJSON(b []byte) error {
+	if bytes.Equal(bytes.TrimSpace(b), []byte("null")) {
+		t.Null = true
+		return nil
+	}
+	return json.Unmarshal(b, &t.V)
 }
 
 type fieldError struct {
@@ -177,7 +191,7 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request) {
 		var ev eventlog.Event
 		errs := checkEvent(i, it.Task, it.Event, &ev)
 		bad = append(bad, errs...)
-		recs[i] = postgres.EventRecord{RepoKey: src.Repo, TaskID: it.Task, CloneID: src.Clone,
+		recs[i] = postgres.EventRecord{RepoKey: src.Repo, TaskID: it.Task.V, CloneID: src.Clone,
 			Developer: p.Subject, Event: ev, Raw: it.Event}
 	}
 	if len(bad) > 0 {
@@ -211,13 +225,13 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request) {
 	var tasks, logs []string
 	seen := map[string]bool{}
 	for _, it := range env.Events {
-		if seen[it.Task] {
+		if seen[it.Task.V] {
 			continue
 		}
-		seen[it.Task] = true
-		logs = append(logs, it.Task)
-		if it.Task != "" {
-			tasks = append(tasks, it.Task)
+		seen[it.Task.V] = true
+		logs = append(logs, it.Task.V)
+		if it.Task.V != "" {
+			tasks = append(tasks, it.Task.V)
 		}
 	}
 	for _, t := range tasks {
@@ -295,7 +309,7 @@ func clip(s string) string {
 }
 
 // checkEvent applies the per-event rules. It decodes raw into ev.
-func checkEvent(i int, task string, raw json.RawMessage, ev *eventlog.Event) []eventError {
+func checkEvent(i int, task taskField, raw json.RawMessage, ev *eventlog.Event) []eventError {
 	var errs []eventError
 	add := func(field, reason string) {
 		errs = append(errs, eventError{Index: i, ID: clip(ev.ID), Field: field, Reason: reason})
@@ -322,7 +336,10 @@ func checkEvent(i int, task string, raw json.RawMessage, ev *eventlog.Event) []e
 	text("id", ev.ID, 1, 128)
 	text("kind", ev.Kind, 1, 128)
 	text("actor", ev.Actor, 0, 1024)
-	text("task", task, 0, 128)
+	if task.Null {
+		add("task", "must not be null")
+	}
+	text("task", task.V, 0, 128)
 	if ev.Seq < 1 || ev.Seq > maxInt4 {
 		add("seq", "is outside 1..2147483647")
 	}
