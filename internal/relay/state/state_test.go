@@ -226,11 +226,21 @@ func TestNothingOutsideCommonDir(t *testing.T) {
 	if _, err := d.CloneID(); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := d.Begin(); err != nil {
-		t.Fatal(err)
+	s, from, err := d.Begin()
+	if err != nil || !from {
+		t.Fatal(err, from)
 	}
+	write(t, s, "one")
 	if err := d.Commit(); err != nil {
 		t.Fatal(err)
+	}
+	if _, from, err := d.Begin(); err != nil || from {
+		t.Fatal(err, from)
+	}
+	for _, n := range []string{"cursor", "cursor.next"} {
+		if !exists(filepath.Join(d.Path(), n)) {
+			t.Fatalf("%s not under Path()", n)
+		}
 	}
 	if err := d.Reset(); err != nil {
 		t.Fatal(err)
