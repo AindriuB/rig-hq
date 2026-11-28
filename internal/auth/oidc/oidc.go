@@ -12,10 +12,10 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	gooidc "github.com/coreos/go-oidc/v3/oidc"
+	"github.com/go-jose/go-jose/v4"
 
 	"github.com/AindriuB/rig-hq/internal/auth"
 )
@@ -42,56 +42,154 @@ type Authenticator struct {
 	cfg      Config
 	verifier *gooidc.IDTokenVerifier
 	now      func() time.Time
-	client   *http.Client
-	rec      *recorder
 }
 
 var _ auth.Authenticator = (*Authenticator)(nil)
 
-// recorder wraps a transport and counts failed JWKS fetches.
-type recorder struct {
-	base     http.RoundTripper
-	mu       sync.RWMutex
-	jwksURI  string
-	failures atomic.Int64
+var algs = []jose.SignatureAlgorithm{jose.RS256, jose.ES256}
+
+// slot records, for one Authenticate call, why the keys were not available.
+type slot struct {
+	mu          sync.Mutex
+	fetchFailed bool
+	ctxErr      error
 }
 
-func (r *recorder) setJWKS(u string) {
-	r.mu.Lock()
-	r.jwksURI = u
-	r.mu.Unlock()
+type slotKey struct{}
+
+func (s *slot) setFetchFailed() {
+	s.mu.Lock()
+	s.fetchFailed = true
+	s.mu.Unlock()
 }
 
-func (r *recorder) RoundTrip(req *http.Request) (*http.Response, error) {
-	resp, err := r.base.RoundTrip(req)
-	r.mu.RLock()
-	uri := r.jwksURI
-	r.mu.RUnlock()
-	if uri == "" || req.URL.String() != uri {
-		return resp, err
+func (s *slot) setCtxEnded(err error) {
+	s.mu.Lock()
+	s.ctxErr = err
+	s.mu.Unlock()
+}
+
+// fetch is one in-flight JWKS request shared by every caller that misses.
+type fetch struct {
+	done chan struct{}
+	keys []jose.JSONWebKey
+	err  error
+}
+
+// keySet is a gooidc.KeySet over a key cache and at most one in-flight fetch.
+type keySet struct {
+	client   *http.Client
+	uri      string
+	mu       sync.Mutex
+	keys     []jose.JSONWebKey
+	inflight *fetch
+}
+
+func (k *keySet) VerifySignature(ctx context.Context, raw string) ([]byte, error) {
+	jws, err := jose.ParseSigned(raw, algs)
+	if err != nil || len(jws.Signatures) != 1 {
+		return nil, errors.New("malformed token")
 	}
+	kid := jws.Signatures[0].Header.KeyID
+	k.mu.Lock()
+	cached := k.keys
+	cachedKid := kid != "" && slices.ContainsFunc(cached, func(j jose.JSONWebKey) bool { return j.KeyID == kid })
+	if cachedKid || kid == "" {
+		if p, ok := verifyWith(jws, cached, kid); ok {
+			k.mu.Unlock()
+			return p, nil
+		}
+	}
+	if cachedKid {
+		k.mu.Unlock()
+		return nil, errors.New("signature does not verify")
+	}
+	f := k.inflight
+	if f == nil {
+		f = &fetch{done: make(chan struct{})}
+		k.inflight = f
+		go k.run(f)
+	}
+	k.mu.Unlock()
+
+	sl, _ := ctx.Value(slotKey{}).(*slot)
+	select {
+	case <-f.done:
+	case <-ctx.Done():
+		if sl != nil {
+			sl.setCtxEnded(ctx.Err())
+		}
+		return nil, ctx.Err()
+	}
+	if f.err != nil {
+		if sl != nil {
+			sl.setFetchFailed()
+		}
+		return nil, f.err
+	}
+	if p, ok := verifyWith(jws, f.keys, kid); ok {
+		return p, nil
+	}
+	return nil, errors.New("no key verifies the signature")
+}
+
+func verifyWith(jws *jose.JSONWebSignature, keys []jose.JSONWebKey, kid string) ([]byte, bool) {
+	for i := range keys {
+		if kid != "" && keys[i].KeyID != kid {
+			continue
+		}
+		if p, err := jws.Verify(&keys[i]); err == nil {
+			return p, true
+		}
+	}
+	return nil, false
+}
+
+// run performs the fetch on a context detached from every caller; the client
+// Timeout bounds it.
+func (k *keySet) run(f *fetch) {
+	keys, err := k.get()
+	k.mu.Lock()
+	if err == nil {
+		k.keys = keys
+	}
+	f.keys, f.err = keys, err
+	k.inflight = nil
+	k.mu.Unlock()
+	close(f.done)
+}
+
+func (k *keySet) get() ([]jose.JSONWebKey, error) {
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, k.uri, nil)
 	if err != nil {
-		r.failures.Add(1)
+		return nil, err
+	}
+	resp, err := k.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		r.failures.Add(1)
-		return resp, nil
-	}
-	body, rerr := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if rerr != nil {
-		r.failures.Add(1)
-		return nil, rerr
+		return nil, fmt.Errorf("fetching keys: status %s", resp.Status)
 	}
 	var set struct {
 		Keys []json.RawMessage `json:"keys"`
 	}
-	if json.Unmarshal(body, &set) != nil || set.Keys == nil {
-		r.failures.Add(1)
+	if err := json.Unmarshal(body, &set); err != nil {
+		return nil, fmt.Errorf("fetching keys: %w", err)
 	}
-	resp.Body = io.NopCloser(bytes.NewReader(body))
-	return resp, nil
+	if set.Keys == nil {
+		return nil, errors.New("fetching keys: no keys array")
+	}
+	var jwks jose.JSONWebKeySet
+	if err := json.Unmarshal(body, &jwks); err != nil {
+		return nil, fmt.Errorf("fetching keys: %w", err)
+	}
+	return jwks.Keys, nil
 }
 
 // New runs discovery against cfg.Issuer once.
@@ -103,20 +201,11 @@ func New(ctx context.Context, cfg Config) (*Authenticator, error) {
 	if now == nil {
 		now = time.Now
 	}
-	var client http.Client
-	if cfg.HTTPClient != nil {
-		client = *cfg.HTTPClient
-	} else {
-		client.Timeout = defaultTimeout
+	client := cfg.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: defaultTimeout}
 	}
-	base := client.Transport
-	if base == nil {
-		base = http.DefaultTransport
-	}
-	rec := &recorder{base: base}
-	client.Transport = rec
-	dctx := gooidc.ClientContext(ctx, &client)
-	p, err := gooidc.NewProvider(dctx, cfg.Issuer)
+	p, err := gooidc.NewProvider(gooidc.ClientContext(ctx, client), cfg.Issuer)
 	if err != nil {
 		return nil, fmt.Errorf("oidc discovery for issuer %s: %w", cfg.Issuer, err)
 	}
@@ -126,42 +215,74 @@ func New(ctx context.Context, cfg Config) (*Authenticator, error) {
 	if err := p.Claims(&meta); err != nil {
 		return nil, fmt.Errorf("oidc discovery for issuer %s: %w", cfg.Issuer, err)
 	}
-	rec.setJWKS(meta.JWKSURI)
-	v := p.Verifier(&gooidc.Config{
+	ks := &keySet{client: client, uri: meta.JWKSURI}
+	v := gooidc.NewVerifier(cfg.Issuer, ks, &gooidc.Config{
 		SkipClientIDCheck:    true,
 		SupportedSigningAlgs: []string{"RS256", "ES256"},
 		Now:                  now,
 	})
-	return &Authenticator{cfg: cfg, verifier: v, now: now, client: &client, rec: rec}, nil
+	return &Authenticator{cfg: cfg, verifier: v, now: now}, nil
 }
 
 func invalid(format string, args ...any) error {
 	return fmt.Errorf("%w: %s", auth.ErrInvalidToken, fmt.Sprintf(format, args...))
 }
 
+// precheck rejects, before any key lookup, a token that is malformed, has a
+// wrong alg or issuer, or is expired or not yet valid by a.now with no leeway.
+func (a *Authenticator) precheck(token string) error {
+	jws, err := jose.ParseSigned(token, algs)
+	if err != nil || len(jws.Signatures) != 1 {
+		return invalid("malformed token or unsupported alg")
+	}
+	var c struct {
+		Iss string   `json:"iss"`
+		Exp *float64 `json:"exp"`
+		NBF *float64 `json:"nbf"`
+	}
+	if err := json.Unmarshal(jws.UnsafePayloadWithoutVerification(), &c); err != nil {
+		return invalid("claims: %v", err)
+	}
+	if c.Iss != a.cfg.Issuer {
+		return invalid("issuer not accepted")
+	}
+	now := a.now()
+	if c.Exp == nil || now.After(time.Unix(int64(*c.Exp), 0)) {
+		return invalid("token expired")
+	}
+	if c.NBF != nil && now.Before(time.Unix(int64(*c.NBF), 0)) {
+		return invalid("token not yet valid")
+	}
+	return nil
+}
+
 // Authenticate verifies token and returns its principal.
 func (a *Authenticator) Authenticate(ctx context.Context, token string) (auth.Principal, error) {
-	ctx = gooidc.ClientContext(ctx, a.client)
-	before := a.rec.failures.Load()
-	t, err := a.verifier.Verify(ctx, token)
+	if err := a.precheck(token); err != nil {
+		return auth.Principal{}, err
+	}
+	sl := &slot{}
+	t, err := a.verifier.Verify(context.WithValue(ctx, slotKey{}, sl), token)
 	if err != nil {
-		if a.rec.failures.Load() > before {
+		sl.mu.Lock()
+		failed, cerr := sl.fetchFailed, sl.ctxErr
+		sl.mu.Unlock()
+		switch {
+		case cerr != nil:
+			return auth.Principal{}, fmt.Errorf("%w: %w: %v", ErrUnavailable, cerr, err)
+		case failed:
 			return auth.Principal{}, fmt.Errorf("%w: %v", ErrUnavailable, err)
 		}
 		return auth.Principal{}, fmt.Errorf("%w: %v", auth.ErrInvalidToken, err)
 	}
 	var c struct {
 		Sub      string          `json:"sub"`
-		NBF      *float64        `json:"nbf"`
 		AZP      string          `json:"azp"`
 		ClientID string          `json:"client_id"`
 		Scope    json.RawMessage `json:"scope"`
 	}
 	if err := t.Claims(&c); err != nil {
 		return auth.Principal{}, invalid("claims: %v", err)
-	}
-	if c.NBF != nil && a.now().Before(time.Unix(int64(*c.NBF), 0)) {
-		return auth.Principal{}, invalid("token not yet valid")
 	}
 	if !slices.ContainsFunc(t.Audience, func(s string) bool { return slices.Contains(a.cfg.Audiences, s) }) {
 		return auth.Principal{}, invalid("audience not accepted")

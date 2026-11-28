@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -177,7 +178,7 @@ func unavailable(t *testing.T, a *oidc.Authenticator, tok string) {
 }
 
 func TestKeysUnavailable(t *testing.T) {
-	for _, mode := range []string{"status", "garbage", "drop", "hang"} {
+	for _, mode := range []string{"status", "garbage", "nokeys", "drop", "hang"} {
 		t.Run(mode, func(t *testing.T) {
 			iss := oidctest.NewIssuer(t)
 			c := *iss.Client()
@@ -204,29 +205,6 @@ func TestUnavailableMiddleware(t *testing.T) {
 	_ = json.NewDecoder(w.Body).Decode(&body)
 	if w.Code != 503 || body.Code != "AUTH_UNAVAILABLE" || w.Header().Get("WWW-Authenticate") != "" {
 		t.Fatalf("code=%d body=%+v hdr=%v", w.Code, body, w.Header())
-	}
-}
-
-func TestOutageStillRejectsBadTokens(t *testing.T) {
-	iss, a := setup(t, nil)
-	cached := iss.Sign(claims(iss, nil))
-	if _, err := a.Authenticate(context.Background(), cached); err != nil {
-		t.Fatal(err)
-	}
-	iss.BreakKeys("status")
-	rejected(t, a, "not-a-jwt")
-	rejected(t, a, iss.SignWith("HS256", claims(iss, nil)))
-	rejected(t, a, iss.Sign(claims(iss, map[string]any{"iss": "https://evil.example"})))
-	rejected(t, a, iss.Sign(claims(iss, map[string]any{"exp": now.Add(-time.Hour).Unix()})))
-	if _, err := a.Authenticate(context.Background(), cached); err != nil {
-		t.Fatalf("cached key: %v", err)
-	}
-	iss.RotateKey()
-	fresh := iss.Sign(claims(iss, nil))
-	unavailable(t, a, fresh)
-	iss.FixKeys()
-	if _, err := a.Authenticate(context.Background(), fresh); err != nil {
-		t.Fatalf("after FixKeys: %v", err)
 	}
 }
 
@@ -260,4 +238,322 @@ func TestDefaultClientTimeout(t *testing.T) {
 	if time.Since(start) > 2*time.Second {
 		t.Fatal("took too long")
 	}
+}
+
+// tamper alters the signature of a compact JWS without breaking its encoding.
+func tamper(tok string) string {
+	i := len(tok) - 10
+	c := byte('A')
+	if tok[i] == 'A' {
+		c = 'B'
+	}
+	return tok[:i] + string(c) + tok[i+1:]
+}
+
+func clientWith(iss *oidctest.Issuer, d time.Duration) *http.Client {
+	c := *iss.Client()
+	c.Timeout = d
+	return &c
+}
+
+func newWith(t *testing.T, iss *oidctest.Issuer, c *http.Client) *oidc.Authenticator {
+	t.Helper()
+	a, err := oidc.New(context.Background(), oidc.Config{Issuer: iss.URL(), Audiences: []string{"rig"}, RealmID: 7, HTTPClient: c, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a
+}
+
+func waitHits(t *testing.T, iss *oidctest.Issuer, n int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for iss.JWKSHits() < n {
+		if time.Now().After(deadline) {
+			t.Fatalf("hits = %d, want %d", iss.JWKSHits(), n)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+type result struct {
+	p   auth.Principal
+	err error
+}
+
+func async(ctx context.Context, a *oidc.Authenticator, tok string) <-chan result {
+	ch := make(chan result, 1)
+	go func() {
+		p, err := a.Authenticate(ctx, tok)
+		ch <- result{p, err}
+	}()
+	return ch
+}
+
+func recv(t *testing.T, ch <-chan result) result {
+	t.Helper()
+	select {
+	case r := <-ch:
+		return r
+	case <-time.After(10 * time.Second):
+		t.Fatal("call did not return")
+		return result{}
+	}
+}
+
+func wantUnavailable(t *testing.T, err error) {
+	t.Helper()
+	if !errors.Is(err, oidc.ErrUnavailable) || errors.Is(err, auth.ErrInvalidToken) {
+		t.Fatalf("err = %v, want ErrUnavailable only", err)
+	}
+}
+
+func wantInvalid(t *testing.T, err error) {
+	t.Helper()
+	if !errors.Is(err, auth.ErrInvalidToken) || errors.Is(err, oidc.ErrUnavailable) {
+		t.Fatalf("err = %v, want ErrInvalidToken only", err)
+	}
+}
+
+func TestColdOutageRejectsKeyIndependent(t *testing.T) {
+	iss, a := setup(t, nil)
+	iss.BreakKeys("status")
+	toks := map[string]string{
+		"not-jws":   "not-a-jwt",
+		"hs256":     iss.SignWith("HS256", claims(iss, nil)),
+		"none":      iss.SignWith("none", claims(iss, nil)),
+		"wrong-iss": iss.Sign(claims(iss, map[string]any{"iss": "https://evil.example"})),
+		"expired":   iss.Sign(claims(iss, map[string]any{"exp": now.Add(-time.Hour).Unix()})),
+		"nbf":       iss.Sign(claims(iss, map[string]any{"nbf": now.Add(time.Minute).Unix()})),
+	}
+	for name, tok := range toks {
+		t.Run(name, func(t *testing.T) {
+			_, err := a.Authenticate(context.Background(), tok)
+			wantInvalid(t, err)
+		})
+	}
+	if h := iss.JWKSHits(); h != 0 {
+		t.Fatalf("hits = %d, want 0", h)
+	}
+}
+
+func TestBadSigKnownKidNoFetch(t *testing.T) {
+	iss, a := setup(t, nil)
+	tok := iss.Sign(claims(iss, nil))
+	if _, err := a.Authenticate(context.Background(), tok); err != nil {
+		t.Fatal(err)
+	}
+	if iss.JWKSHits() != 1 {
+		t.Fatalf("hits = %d", iss.JWKSHits())
+	}
+	_, err := a.Authenticate(context.Background(), tamper(tok))
+	wantInvalid(t, err)
+	iss.BreakKeys("status")
+	_, err = a.Authenticate(context.Background(), tamper(tok))
+	wantInvalid(t, err)
+	if iss.JWKSHits() != 1 {
+		t.Fatalf("hits = %d, want 1", iss.JWKSHits())
+	}
+}
+
+func TestWaitersShareFailure(t *testing.T) {
+	iss := oidctest.NewIssuer(t)
+	a := newWith(t, iss, clientWith(iss, 5*time.Second))
+	iss.BreakKeys("status")
+	iss.SlowBody(300 * time.Millisecond)
+	tok := iss.Sign(claims(iss, nil))
+	ca := async(context.Background(), a, tok)
+	waitHits(t, iss, 1)
+	time.Sleep(100 * time.Millisecond)
+	cb := async(context.Background(), a, tok)
+	wantUnavailable(t, recv(t, ca).err)
+	wantUnavailable(t, recv(t, cb).err)
+	if iss.JWKSHits() != 1 {
+		t.Fatalf("hits = %d, want 1", iss.JWKSHits())
+	}
+}
+
+func TestNoCrossContamination(t *testing.T) {
+	iss := oidctest.NewIssuer(t)
+	a := newWith(t, iss, clientWith(iss, 5*time.Second))
+	k1 := iss.Sign(claims(iss, nil))
+	if _, err := a.Authenticate(context.Background(), k1); err != nil {
+		t.Fatal(err)
+	}
+	iss.RotateKey()
+	iss.BreakKeys("status")
+	iss.SlowBody(300 * time.Millisecond)
+	k2 := iss.Sign(claims(iss, nil))
+	ca := async(context.Background(), a, k2)
+	waitHits(t, iss, 2)
+	_, err := a.Authenticate(context.Background(), tamper(k1))
+	wantInvalid(t, err)
+	_, err = a.Authenticate(context.Background(), iss.SignWith("RS256", claims(iss, map[string]any{"exp": now.Add(-time.Hour).Unix()})))
+	wantInvalid(t, err)
+	if _, err := a.Authenticate(context.Background(), k1); err != nil {
+		t.Fatalf("valid cached token: %v", err)
+	}
+	wantUnavailable(t, recv(t, ca).err)
+	_, err = a.Authenticate(context.Background(), tamper(k1))
+	wantInvalid(t, err)
+	if iss.JWKSHits() != 2 {
+		t.Fatalf("hits = %d, want 2", iss.JWKSHits())
+	}
+}
+
+func TestSlowBodySuccess(t *testing.T) {
+	iss := oidctest.NewIssuer(t)
+	a := newWith(t, iss, clientWith(iss, 5*time.Second))
+	iss.SlowBody(300 * time.Millisecond)
+	tok := iss.Sign(claims(iss, nil))
+	ca := async(context.Background(), a, tok)
+	waitHits(t, iss, 1)
+	time.Sleep(100 * time.Millisecond)
+	cb := async(context.Background(), a, tok)
+	if r := recv(t, ca); r.err != nil {
+		t.Fatal(r.err)
+	}
+	if r := recv(t, cb); r.err != nil {
+		t.Fatal(r.err)
+	}
+	if iss.JWKSHits() != 1 {
+		t.Fatalf("hits = %d, want 1", iss.JWKSHits())
+	}
+}
+
+func TestRedirectedJWKS(t *testing.T) {
+	iss := oidctest.NewIssuer(t)
+	iss.RedirectJWKS()
+	a := newWith(t, iss, iss.Client())
+	k1 := iss.Sign(claims(iss, nil))
+	if _, err := a.Authenticate(context.Background(), k1); err != nil {
+		t.Fatal(err)
+	}
+	_, err := a.Authenticate(context.Background(), tamper(k1))
+	wantInvalid(t, err)
+	iss.RotateKey()
+	if _, err := a.Authenticate(context.Background(), iss.Sign(claims(iss, nil))); err != nil {
+		t.Fatal(err)
+	}
+	_, err = a.Authenticate(context.Background(), k1)
+	wantInvalid(t, err)
+}
+
+func TestCallerDeadlineDuringFetch(t *testing.T) {
+	iss := oidctest.NewIssuer(t)
+	a := newWith(t, iss, clientWith(iss, 2*time.Second))
+	iss.BreakKeys("hang")
+	tok := iss.Sign(claims(iss, nil))
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	ca := async(ctx, a, tok)
+	waitHits(t, iss, 1)
+	time.Sleep(50 * time.Millisecond)
+	cb := async(context.Background(), a, tok)
+	ra := recv(t, ca)
+	if time.Since(start) > time.Second {
+		t.Fatalf("A took %v", time.Since(start))
+	}
+	wantUnavailable(t, ra.err)
+	if !errors.Is(ra.err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v, want DeadlineExceeded", ra.err)
+	}
+	time.Sleep(150 * time.Millisecond)
+	iss.FixKeys()
+	if r := recv(t, cb); r.err != nil {
+		t.Fatalf("B: %v", r.err)
+	}
+	if _, err := a.Authenticate(context.Background(), tok); err != nil {
+		t.Fatal(err)
+	}
+	if iss.JWKSHits() != 1 {
+		t.Fatalf("hits = %d, want 1", iss.JWKSHits())
+	}
+}
+
+func TestNoStickyFailure(t *testing.T) {
+	iss := oidctest.NewIssuer(t)
+	a := newWith(t, iss, clientWith(iss, 5*time.Second))
+	k1 := iss.Sign(claims(iss, nil))
+	if _, err := a.Authenticate(context.Background(), k1); err != nil {
+		t.Fatal(err)
+	}
+	iss.RotateKey()
+	iss.BreakKeys("status")
+	k2 := iss.Sign(claims(iss, nil))
+	_, err := a.Authenticate(context.Background(), k2)
+	wantUnavailable(t, err)
+	if _, err := a.Authenticate(context.Background(), k1); err != nil {
+		t.Fatalf("cached K1: %v", err)
+	}
+	iss.FixKeys()
+	if _, err := a.Authenticate(context.Background(), k2); err != nil {
+		t.Fatalf("K2: %v", err)
+	}
+	_, err = a.Authenticate(context.Background(), tamper(k2))
+	wantInvalid(t, err)
+	_, err = a.Authenticate(context.Background(), k1)
+	wantInvalid(t, err)
+}
+
+func TestUnknownKidAfterRefetch(t *testing.T) {
+	iss, a := setup(t, nil)
+	k1 := iss.Sign(claims(iss, nil))
+	iss.RotateKey()
+	if _, err := a.Authenticate(context.Background(), iss.Sign(claims(iss, nil))); err != nil {
+		t.Fatal(err)
+	}
+	if iss.JWKSHits() != 1 {
+		t.Fatalf("hits = %d, want 1", iss.JWKSHits())
+	}
+	_, err := a.Authenticate(context.Background(), k1)
+	wantInvalid(t, err)
+	if iss.JWKSHits() != 2 {
+		t.Fatalf("hits = %d, want 2", iss.JWKSHits())
+	}
+}
+
+func TestHangReleasedOnClose(t *testing.T) {
+	iss := oidctest.NewIssuer(t)
+	iss.BreakKeys("hang")
+	got := make(chan error, 1)
+	go func() {
+		resp, err := iss.Client().Get(iss.URL() + "/jwks")
+		if err == nil {
+			resp.Body.Close()
+		}
+		got <- err
+	}()
+	waitHits(t, iss, 1)
+	closed := make(chan struct{})
+	go func() { iss.Close(); close(closed) }()
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close did not return")
+	}
+	select {
+	case <-got:
+	case <-time.After(2 * time.Second):
+		t.Fatal("GET did not return")
+	}
+	iss.Close()
+}
+
+func TestConcurrentCallsRace(t *testing.T) {
+	iss := oidctest.NewIssuer(t)
+	a := newWith(t, iss, clientWith(iss, 5*time.Second))
+	tok := iss.Sign(claims(iss, nil))
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := a.Authenticate(context.Background(), tok); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
 }
