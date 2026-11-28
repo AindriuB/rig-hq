@@ -1,6 +1,7 @@
 package httpx
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -70,6 +71,32 @@ func TestJSONWithETag(t *testing.T) {
 	}
 	if do(map[string]int{"a": 2}, "").Header().Get("ETag") == tag {
 		t.Fatal("etag unchanged")
+	}
+}
+
+func TestRawJSONWithETag(t *testing.T) {
+	body := []byte("{ \"a\" : \"<&>\" }")
+	do := func(inm string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("GET", "/", nil)
+		if inm != "" {
+			r.Header.Set("If-None-Match", inm)
+		}
+		w := httptest.NewRecorder()
+		RawJSONWithETag(w, r, 200, body)
+		return w
+	}
+	first := do("")
+	tag := first.Header().Get("ETag")
+	if first.Code != 200 || !bytes.Equal(first.Body.Bytes(), body) || len(tag) != 34 ||
+		first.Header().Get("Cache-Control") != "private, no-cache" || first.Header().Get("Content-Type") != "application/json" {
+		t.Fatalf("%d %q %q", first.Code, tag, first.Body)
+	}
+	w := do(tag)
+	if w.Code != 304 || w.Body.Len() != 0 || w.Header().Get("ETag") != tag || w.Header().Get("Cache-Control") != "private, no-cache" {
+		t.Fatalf("%d %q", w.Code, w.Body)
+	}
+	if do(`"other"`).Code != 200 {
+		t.Fatal("other tag")
 	}
 }
 

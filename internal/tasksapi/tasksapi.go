@@ -3,11 +3,13 @@
 package tasksapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"log/slog"
 	"net/http"
 	"net/url"
+	"sort"
 	"time"
 
 	"github.com/AindriuB/rig-hq/internal/access"
@@ -114,9 +116,28 @@ func invalidCursor(w http.ResponseWriter) {
 	httpx.Problem(w, http.StatusBadRequest, "INVALID_CURSOR", "invalid cursor", map[string]any{"param": "cursor"})
 }
 
+// noEmpty answers 400 INVALID_PARAMETER for the first parameter sent with an
+// empty value.
+func noEmpty(w http.ResponseWriter, q url.Values) bool {
+	keys := make([]string, 0, len(q))
+	for k := range q {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		for _, v := range q[k] {
+			if v == "" {
+				httpx.InvalidParam(w, k, k+" must not be empty")
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 	q, ok := httpx.Query(w, r, "team", "developer", "repo", "state", "external", "updated_since", "limit", "cursor")
-	if !ok {
+	if !ok || !noEmpty(w, q) {
 		return
 	}
 	limit, ok := httpx.Limit(w, q, 50, 200)
@@ -195,7 +216,7 @@ func (h *handler) find(w http.ResponseWriter, r *http.Request, repo string, p au
 
 func (h *handler) detail(w http.ResponseWriter, r *http.Request) {
 	q, ok := httpx.Query(w, r, "repo")
-	if !ok {
+	if !ok || !noEmpty(w, q) {
 		return
 	}
 	p, teams, ok := h.scope(w, r)
@@ -240,7 +261,7 @@ type eventCursor struct {
 
 func (h *handler) events(w http.ResponseWriter, r *http.Request) {
 	q, ok := httpx.Query(w, r, "repo", "limit", "cursor")
-	if !ok {
+	if !ok || !noEmpty(w, q) {
 		return
 	}
 	limit, ok := httpx.Limit(w, q, 500, 1000)
@@ -282,5 +303,22 @@ func (h *handler) events(w http.ResponseWriter, r *http.Request) {
 		next = c
 		httpx.SetNextLink(w, r, "cursor", c)
 	}
-	httpx.JSONWithETag(w, r, map[string]any{"items": items, "next": next})
+	nb, err := json.Marshal(next)
+	if err != nil {
+		httpx.StoreError(w, h.d.Log, err)
+		return
+	}
+	body := append([]byte(`{"items":[`), bytes.Join(rawItems(items), []byte(","))...)
+	body = append(body, `],"next":`...)
+	body = append(body, nb...)
+	body = append(body, "}\n"...)
+	httpx.RawJSONWithETag(w, r, http.StatusOK, body)
+}
+
+func rawItems(items []json.RawMessage) [][]byte {
+	out := make([][]byte, len(items))
+	for i, it := range items {
+		out[i] = it
+	}
+	return out
 }

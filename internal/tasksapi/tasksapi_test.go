@@ -375,3 +375,40 @@ func TestScopeRequired(t *testing.T) {
 		code(t, e.get("", path), 401, "UNAUTHENTICATED")
 	}
 }
+
+func TestTaskEventsVerbatim(t *testing.T) {
+	e := newEnv(t)
+	e.seed("repo-a", "E1", nil)
+	raw := "{ \"v\" : 1,\"id\":\"E1x2\", \"seq\":2,\"actor\":\"x\",\"kind\":\"note\",\"time\":\"2026-11-28T10:00:00Z\",\n \"data\":{\"t\":\"a<b>&c\"} }"
+	ev := eventlog.Event{V: 1, ID: "E1x2", Seq: 2, Actor: "x", Kind: "note", Time: base}
+	_, _, err := e.s.AppendEvents(ctx, 1, []postgres.EventRecord{{RepoKey: "repo-a", TaskID: "E1", CloneID: "c", Developer: "d", Event: ev, Raw: json.RawMessage(raw)}})
+	must(t, err)
+	w := e.get("alice", "/v1/tasks/E1/events")
+	if w.Code != 200 || !strings.Contains(w.Body.String(), ","+raw+"]") {
+		t.Fatalf("%d not verbatim: %s", w.Code, w.Body)
+	}
+	if w2 := e.get("alice", "/v1/tasks/E1/events", "If-None-Match", w.Header().Get("ETag")); w2.Code != 304 {
+		t.Fatalf("etag %d", w2.Code)
+	}
+}
+
+func TestEmptyParams(t *testing.T) {
+	e := newEnv(t)
+	e.seed("repo-a", "E1", nil)
+	routes := map[string][]string{
+		"/v1/tasks":           {"team", "developer", "repo", "state", "external", "updated_since", "limit", "cursor"},
+		"/v1/tasks/E1":        {"repo"},
+		"/v1/tasks/E1/events": {"repo", "limit", "cursor"},
+	}
+	for path, params := range routes {
+		for _, p := range params {
+			w := e.get("alice", path+"?"+p+"=")
+			code(t, w, 400, "INVALID_PARAMETER")
+			var b struct{ Param string }
+			_ = json.Unmarshal(w.Body.Bytes(), &b)
+			if b.Param != p {
+				t.Errorf("%s %s: param %q", path, p, b.Param)
+			}
+		}
+	}
+}
