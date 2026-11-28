@@ -211,6 +211,8 @@ type Source struct {
 	mu  sync.Mutex
 	t   Tokens
 	gen atomic.Uint64
+	// dirty marks refreshed tokens not yet persisted; persist is retried until it succeeds.
+	dirty bool
 	ep  *oauth2.Endpoint
 }
 
@@ -224,6 +226,9 @@ func (s *Source) Token(ctx context.Context) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.t.Access != "" && (s.t.Expiry.IsZero() || time.Until(s.t.Expiry) > refreshWindow) {
+		if err := s.persistLocked(ctx); err != nil {
+			return "", err
+		}
 		return s.t.Access, nil
 	}
 	if err := s.refreshLocked(ctx); err != nil {
@@ -238,7 +243,7 @@ func (s *Source) Refresh(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.gen.Load() != gen {
-		return nil
+		return s.persistLocked(ctx)
 	}
 	return s.refreshLocked(ctx)
 }
@@ -272,10 +277,20 @@ func (s *Source) refreshLocked(ctx context.Context) error {
 	nt := toTokens(tr, s.t.Refresh)
 	s.t = nt
 	s.gen.Add(1)
+	s.dirty = true
+	return s.persistLocked(ctx)
+}
+
+// persistLocked persists pending refreshed tokens; on failure they stay pending.
+func (s *Source) persistLocked(ctx context.Context) error {
+	if !s.dirty {
+		return nil
+	}
 	if s.persist != nil {
-		if err := s.persist(ctx, nt); err != nil {
+		if err := s.persist(ctx, s.t); err != nil {
 			return fmt.Errorf("oidcdev: persist refreshed tokens: %w", err)
 		}
 	}
+	s.dirty = false
 	return nil
 }

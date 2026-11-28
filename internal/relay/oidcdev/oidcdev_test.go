@@ -295,3 +295,26 @@ func TestNoTokenInErrorsOrLogs(t *testing.T) {
 		t.Fatalf("err=%v", err)
 	}
 }
+
+func TestPersistRetriedAfterFailure(t *testing.T) {
+	var calls int
+	var failOnce = true
+	src := NewSource(Config{}, Tokens{Access: "A2", Refresh: "R2", Expiry: time.Now().Add(time.Hour)}, func(context.Context, Tokens) error {
+		calls++
+		if failOnce {
+			failOnce = false
+			return errors.New("disk full")
+		}
+		return nil
+	})
+	src.dirty = true
+	if _, err := src.Token(context.Background()); err == nil {
+		t.Fatal("expected persist error")
+	}
+	if tok, err := src.Token(context.Background()); err != nil || tok != "A2" {
+		t.Fatalf("got %q %v", tok, err)
+	}
+	if calls != 2 {
+		t.Fatalf("persist calls = %d, want 2", calls)
+	}
+}
