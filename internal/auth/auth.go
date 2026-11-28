@@ -4,11 +4,12 @@ package auth
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"slices"
 	"strings"
+
+	"github.com/AindriuB/rig-hq/internal/httpx"
 )
 
 const (
@@ -55,14 +56,12 @@ func writeError(w http.ResponseWriter, status int, challenge, code, message stri
 	if challenge != "" {
 		w.Header().Set("WWW-Authenticate", challenge)
 	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]string{"code": code, "message": message})
+	httpx.Problem(w, status, code, message, nil)
 }
 
 // RetryAfterSeconds is the delay-seconds value of the Retry-After header sent
 // with every 503 AUTH_UNAVAILABLE.
-const RetryAfterSeconds = "5"
+const RetryAfterSeconds = httpx.RetryAfterSeconds
 
 const challengeBase = `Bearer realm="righq"`
 

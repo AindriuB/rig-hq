@@ -38,6 +38,15 @@ commands:
   admin token create --subject S --scope X [--scope Y] [--name N] [--ttl 90d]
   admin token list
   admin token revoke ID  manage builtin tokens (all accept --config FILE)
+  admin team create NAME
+  admin team delete NAME
+  admin team list
+  admin team show NAME
+  admin member add TEAM SUBJECT
+  admin member remove TEAM SUBJECT
+  admin repo map TEAM KEY
+  admin repo unmap TEAM KEY
+                         manage teams, members and repo mapping (all accept --config FILE)
   version                print the version
   help                   show this help
 `
@@ -222,6 +231,9 @@ func (l *listFlag) String() string     { return strings.Join(*l, ",") }
 func (l *listFlag) Set(v string) error { *l = append(*l, v); return nil }
 
 func adminCmd(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) int {
+	if len(args) >= 1 && (args[0] == "team" || args[0] == "member" || args[0] == "repo") {
+		return adminOrg(ctx, args, getenv, stdout, stderr)
+	}
 	if len(args) < 2 || args[0] != "token" {
 		fmt.Fprint(stderr, usage)
 		return 2
@@ -305,4 +317,90 @@ func schemaVersion(ctx context.Context, dsn string) (int, error) {
 	var v int
 	err = conn.QueryRow(ctx, `select coalesce(max(version), 0) from schema_migrations`).Scan(&v)
 	return v, err
+}
+
+// orgArgs is the positional argument count of each `admin team|member|repo`
+// subcommand.
+var orgArgs = map[string]int{
+	"team create": 1, "team delete": 1, "team list": 0, "team show": 1,
+	"member add": 2, "member remove": 2, "repo map": 2, "repo unmap": 2,
+}
+
+func adminOrg(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) int {
+	if len(args) < 2 {
+		fmt.Fprint(stderr, usage)
+		return 2
+	}
+	name := args[0] + " " + args[1]
+	want, ok := orgArgs[name]
+	if !ok {
+		fmt.Fprintf(stderr, "righq: unknown admin %s command %q\n\n%s", args[0], args[1], usage)
+		return 2
+	}
+	cfg, pos, code := loadConfig("admin "+name, args[2:], getenv, stderr, nil)
+	if code != 0 {
+		return code
+	}
+	if len(pos) != want {
+		fmt.Fprint(stderr, usage)
+		return 2
+	}
+	fail := func(err error) int {
+		fmt.Fprintf(stderr, "righq: %s\n", redact(err.Error(), cfg.DatabaseURL))
+		return 1
+	}
+	st, _, err := openStore(ctx, cfg)
+	if err != nil {
+		return fail(err)
+	}
+	defer st.Close()
+	switch name {
+	case "team create":
+		err = admin.CreateTeam(ctx, st, pos[0])
+		if err == nil {
+			fmt.Fprintf(stdout, "created team %s\n", pos[0])
+		}
+	case "team delete":
+		err = admin.DeleteTeam(ctx, st, pos[0])
+		if err == nil {
+			fmt.Fprintf(stdout, "deleted team %s\n", pos[0])
+		}
+	case "team list":
+		var ts []postgres.Team
+		if ts, err = admin.ListTeams(ctx, st); err == nil {
+			for _, t := range ts {
+				fmt.Fprintf(stdout, "%s\tmembers=%d\trepos=%d\n", t.Name, len(t.Members), len(t.Repos))
+			}
+		}
+	case "team show":
+		var t postgres.Team
+		if t, err = admin.ShowTeam(ctx, st, pos[0]); err == nil {
+			for _, m := range t.Members {
+				fmt.Fprintf(stdout, "member\t%s\n", m)
+			}
+			for _, r := range t.Repos {
+				fmt.Fprintf(stdout, "repo\t%s\n", r)
+			}
+		}
+	case "member add":
+		if err = admin.AddMember(ctx, st, pos[0], pos[1]); err == nil {
+			fmt.Fprintf(stdout, "added %s to %s\n", pos[1], pos[0])
+		}
+	case "member remove":
+		if err = admin.RemoveMember(ctx, st, pos[0], pos[1]); err == nil {
+			fmt.Fprintf(stdout, "removed %s from %s\n", pos[1], pos[0])
+		}
+	case "repo map":
+		if err = admin.MapRepo(ctx, st, pos[0], pos[1]); err == nil {
+			fmt.Fprintf(stdout, "mapped %s to %s\n", pos[1], pos[0])
+		}
+	case "repo unmap":
+		if err = admin.UnmapRepo(ctx, st, pos[0], pos[1]); err == nil {
+			fmt.Fprintf(stdout, "unmapped %s from %s\n", pos[1], pos[0])
+		}
+	}
+	if err != nil {
+		return fail(err)
+	}
+	return 0
 }
