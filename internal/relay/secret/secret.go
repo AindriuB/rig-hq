@@ -52,6 +52,9 @@ func checkAccount(account string) error {
 	if strings.ContainsFunc(account, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
 		return fmt.Errorf("secret: account %q has a control character", account)
 	}
+	if strings.Contains(account, "#") {
+		return errors.New("secret: account contains #, which is reserved for chunk items")
+	}
 	return nil
 }
 

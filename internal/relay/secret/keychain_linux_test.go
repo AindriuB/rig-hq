@@ -71,7 +71,7 @@ func TestKeychainRefusesBadAccountBeforeSubprocess(t *testing.T) {
 	st := newStub(t, "secret-tool")
 	kc, _ := Keychain()
 	ctx := context.Background()
-	for _, acct := range []string{"", strings.Repeat("a", 257), "a\nb"} {
+	for _, acct := range []string{"", strings.Repeat("a", 257), "a\nb", "a#1"} {
 		if err := kc.Set(ctx, acct, "v"); err == nil {
 			t.Errorf("Set(%q) accepted", acct)
 		}

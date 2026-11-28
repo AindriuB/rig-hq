@@ -95,7 +95,7 @@ func TestFileRefusesOpenPermissions(t *testing.T) {
 func TestFileRefusesBadAccount(t *testing.T) {
 	ctx := context.Background()
 	st := File(filepath.Join(t.TempDir(), "c.json"))
-	for _, acct := range []string{"", strings.Repeat("a", 257), "a\x00b"} {
+	for _, acct := range []string{"", strings.Repeat("a", 257), "a\x00b", "a#1"} {
 		if err := st.Set(ctx, acct, "v"); err == nil {
 			t.Errorf("Set(%q) accepted", acct)
 		}
