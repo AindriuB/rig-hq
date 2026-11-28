@@ -1,9 +1,11 @@
 package oidc_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -670,6 +672,173 @@ func TestDiscoveryJWKSURI(t *testing.T) {
 			}
 			if err == nil || !strings.Contains(err.Error(), srv.URL) {
 				t.Fatalf("err = %v, want error naming %s", err, srv.URL)
+			}
+		})
+	}
+}
+
+// hopTransport answers host auth.example itself (any scheme) without dialing,
+// recording each request's scheme and host, and sends every other host to other.
+type hopTransport struct {
+	mu    sync.Mutex
+	seen  []string
+	serve func(*http.Request) (*http.Response, error)
+	other http.RoundTripper
+}
+
+func (h *hopTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	h.mu.Lock()
+	h.seen = append(h.seen, r.URL.Scheme+"://"+r.URL.Host)
+	h.mu.Unlock()
+	if r.URL.Host == "auth.example" {
+		return h.serve(r)
+	}
+	return h.other.RoundTrip(r)
+}
+
+func (h *hopTransport) count(host string) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	n := 0
+	for _, s := range h.seen {
+		if strings.HasSuffix(s, "://"+host) {
+			n++
+		}
+	}
+	return n
+}
+
+func TestJWKSRedirectHops(t *testing.T) {
+	cases := []struct {
+		name     string
+		location func(*oidctest.Issuer) string
+		check    func(t *testing.T, a *oidc.Authenticator, tok string, ht *hopTransport, iss *oidctest.Issuer)
+	}{
+		{"http hop refused", func(*oidctest.Issuer) string { return "http://auth.example/certs/" },
+			func(t *testing.T, a *oidc.Authenticator, tok string, ht *hopTransport, _ *oidctest.Issuer) {
+				_, err := a.Authenticate(context.Background(), tok)
+				wantUnavailable(t, err)
+				if n := ht.count("auth.example"); n != 0 {
+					t.Fatalf("%d requests to auth.example", n)
+				}
+			}},
+		{"https hop followed", func(*oidctest.Issuer) string { return "https://auth.example/certs/" },
+			func(t *testing.T, a *oidc.Authenticator, tok string, ht *hopTransport, _ *oidctest.Issuer) {
+				if _, err := a.Authenticate(context.Background(), tok); err != nil {
+					t.Fatal(err)
+				}
+				if n := ht.count("auth.example"); n != 1 {
+					t.Fatalf("%d requests to auth.example, want 1", n)
+				}
+			}},
+		{"loop stops at 10", func(i *oidctest.Issuer) string { return i.URL() + "/away" },
+			func(t *testing.T, a *oidc.Authenticator, tok string, _ *hopTransport, iss *oidctest.Issuer) {
+				ch := async(context.Background(), a, tok)
+				select {
+				case r := <-ch:
+					wantUnavailable(t, r.err)
+				case <-time.After(3 * time.Second):
+					t.Fatal("no result within 3s")
+				}
+				if n := iss.RedirectHits(); n != 10 {
+					t.Fatalf("hops = %d, want 10", n)
+				}
+			}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			iss := oidctest.NewIssuer(t)
+			iss2 := oidctest.NewIssuer(t)
+			iss.RedirectJWKSTo(tc.location(iss))
+			ht := &hopTransport{other: iss.Client().Transport}
+			if ht.other == nil {
+				ht.other = http.DefaultTransport
+			}
+			ht.serve = func(r *http.Request) (*http.Response, error) {
+				r2 := r.Clone(r.Context())
+				u, _ := r2.URL.Parse(iss2.URL() + "/jwks")
+				r2.URL, r2.Host = u, ""
+				tr := iss2.Client().Transport
+				if tr == nil {
+					tr = http.DefaultTransport
+				}
+				return tr.RoundTrip(r2)
+			}
+			client := &http.Client{Transport: ht, Timeout: time.Second}
+			a := newWith(t, iss, client)
+			signer := iss2
+			if tc.name == "loop stops at 10" {
+				signer = iss
+			}
+			tok := signer.Sign(claims(iss, nil))
+			tc.check(t, a, tok, ht, iss)
+			if client.CheckRedirect != nil {
+				t.Fatal("supplied client CheckRedirect was set")
+			}
+		})
+	}
+}
+
+func TestDiscoveryRedirectHops(t *testing.T) {
+	cases := []struct {
+		name    string
+		loc     func(base string) string
+		wantErr bool
+		hosts   int
+	}{
+		{"http hop refused", func(string) string { return "http://auth.example/.well-known/openid-configuration" }, true, 0},
+		{"https hop followed", func(string) string { return "https://auth.example/.well-known/openid-configuration" }, false, 1},
+		{"loop stops at 10", func(b string) string { return b + "/.well-known/openid-configuration" }, true, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			hits := 0
+			var srv *httptest.Server
+			srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				hits++
+				mu.Unlock()
+				http.Redirect(w, r, tc.loc(srv.URL), http.StatusFound)
+			}))
+			defer srv.Close()
+			ht := &hopTransport{other: http.DefaultTransport}
+			ht.serve = func(r *http.Request) (*http.Response, error) {
+				doc, _ := json.Marshal(map[string]any{"issuer": srv.URL, "jwks_uri": srv.URL + "/jwks"})
+				return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}},
+					Body: io.NopCloser(bytes.NewReader(doc)), Request: r}, nil
+			}
+			client := &http.Client{Transport: ht, Timeout: time.Second}
+			type res struct{ err error }
+			ch := make(chan res, 1)
+			go func() {
+				_, err := oidc.New(context.Background(), oidc.Config{Issuer: srv.URL, Audiences: []string{"rig"}, HTTPClient: client})
+				ch <- res{err}
+			}()
+			select {
+			case r := <-ch:
+				if tc.wantErr {
+					if r.err == nil || !strings.Contains(r.err.Error(), srv.URL) {
+						t.Fatalf("err = %v, want error naming %s", r.err, srv.URL)
+					}
+				} else if r.err != nil {
+					t.Fatal(r.err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("New did not return within 3s")
+			}
+			if n := ht.count("auth.example"); n != tc.hosts {
+				t.Fatalf("%d requests to auth.example, want %d", n, tc.hosts)
+			}
+			if tc.name == "loop stops at 10" {
+				mu.Lock()
+				defer mu.Unlock()
+				if hits != 10 {
+					t.Fatalf("server requests = %d, want 10", hits)
+				}
+			}
+			if client.CheckRedirect != nil {
+				t.Fatal("supplied client CheckRedirect was set")
 			}
 		})
 	}

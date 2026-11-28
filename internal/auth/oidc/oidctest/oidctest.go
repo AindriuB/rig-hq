@@ -33,6 +33,8 @@ type Issuer struct {
 	slow      time.Duration
 	hits      int
 	redirect  bool
+	awayTo    string
+	awayHits  int
 	done      chan struct{}
 	closeOnce sync.Once
 }
@@ -49,6 +51,9 @@ func NewIssuer(t testing.TB) *Issuer {
 		if i.redirect {
 			uri = i.URL() + "/certs"
 		}
+		if i.awayTo != "" {
+			uri = i.URL() + "/away"
+		}
 		i.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
@@ -61,6 +66,13 @@ func NewIssuer(t testing.TB) *Issuer {
 	})
 	mux.HandleFunc("/jwks", i.serveJWKS)
 	mux.HandleFunc("/certs/", i.serveJWKS)
+	mux.HandleFunc("/away", func(w http.ResponseWriter, r *http.Request) {
+		i.mu.Lock()
+		i.awayHits++
+		to := i.awayTo
+		i.mu.Unlock()
+		http.Redirect(w, r, to, http.StatusFound)
+	})
 	mux.HandleFunc("/certs", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/certs/", http.StatusMovedPermanently)
 	})
@@ -163,6 +175,21 @@ func (i *Issuer) RedirectJWKS() {
 	i.mu.Lock()
 	i.redirect = true
 	i.mu.Unlock()
+}
+
+// RedirectJWKSTo makes discovery's jwks_uri /away, which answers 302 with
+// Location: location. Call it before the Authenticator's New.
+func (i *Issuer) RedirectJWKSTo(location string) {
+	i.mu.Lock()
+	i.awayTo = location
+	i.mu.Unlock()
+}
+
+// RedirectHits is the number of requests /away has received.
+func (i *Issuer) RedirectHits() int {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.awayHits
 }
 
 // Close releases hanging JWKS handlers, then closes the server. It is

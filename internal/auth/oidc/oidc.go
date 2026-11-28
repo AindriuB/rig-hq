@@ -211,6 +211,23 @@ func checkJWKSURI(raw string) error {
 	return nil
 }
 
+// withRedirectRule returns a shallow copy of c whose CheckRedirect refuses a
+// hop that breaks the jwks_uri rule and stops after 10 requests. c is not
+// modified.
+func withRedirectRule(c *http.Client) *http.Client {
+	cp := *c
+	cp.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if err := checkJWKSURI(req.URL.String()); err != nil {
+			return fmt.Errorf("redirect refused: %w", err)
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	}
+	return &cp
+}
+
 // New runs discovery against cfg.Issuer once.
 func New(ctx context.Context, cfg Config) (*Authenticator, error) {
 	if slices.Contains(cfg.Audiences, "") || slices.Contains(cfg.ClientIDs, "") {
@@ -224,7 +241,7 @@ func New(ctx context.Context, cfg Config) (*Authenticator, error) {
 	if client == nil {
 		client = &http.Client{Timeout: defaultTimeout}
 	}
-	p, err := gooidc.NewProvider(gooidc.ClientContext(ctx, client), cfg.Issuer)
+	p, err := gooidc.NewProvider(gooidc.ClientContext(ctx, withRedirectRule(client)), cfg.Issuer)
 	if err != nil {
 		return nil, fmt.Errorf("oidc discovery for issuer %s: %w", cfg.Issuer, err)
 	}
@@ -237,7 +254,7 @@ func New(ctx context.Context, cfg Config) (*Authenticator, error) {
 	if err := checkJWKSURI(meta.JWKSURI); err != nil {
 		return nil, fmt.Errorf("oidc discovery for issuer %s: %w", cfg.Issuer, err)
 	}
-	ks := &keySet{client: client, uri: meta.JWKSURI}
+	ks := &keySet{client: withRedirectRule(client), uri: meta.JWKSURI}
 	v := gooidc.NewVerifier(cfg.Issuer, ks, &gooidc.Config{
 		SkipClientIDCheck:    true,
 		SupportedSigningAlgs: []string{"RS256", "ES256"},
