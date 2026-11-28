@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"time"
 )
 
 // ErrFormat marks an event line whose format is not 1.
@@ -123,6 +124,9 @@ func (r Runner) Scan(ctx context.Context, cursorFile string, fromStart bool, fn 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, r.bin(), args...)
+	// A wrapper that does not exec leaves a grandchild holding the pipes after
+	// the kill; WaitDelay makes Wait force-close them instead of hanging.
+	cmd.WaitDelay = time.Second
 	tap := &lineTap{w: r.Stderr}
 	cmd.Stderr = tap
 	out, err := cmd.StdoutPipe()

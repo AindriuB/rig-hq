@@ -139,6 +139,21 @@ func TestScanKillsRigOnFnError(t *testing.T) {
 	}
 }
 
+// A wrapper that runs the real rig without exec leaves a grandchild holding
+// the pipes after the wrapper is killed; Scan must still return promptly.
+func TestScanFnErrorNonExecWrapper(t *testing.T) {
+	d := t.TempDir()
+	bin := filepath.Join(d, "rig")
+	script := "#!/bin/sh\nyes '{\"format\":1,\"event\":{\"id\":\"a\"},\"task\":null}' | head -n 5000\nsleep 5\ntrue\n"
+	must(t, os.WriteFile(bin, []byte(script), 0o755))
+	boom := errors.New("boom")
+	start := time.Now()
+	err := Runner{Bin: bin, Repo: "/r"}.Scan(context.Background(), "c", false, func(Item) error { return boom })
+	if !errors.Is(err, boom) || time.Since(start) > 3*time.Second {
+		t.Fatalf("err=%v after %v", err, time.Since(start))
+	}
+}
+
 type syncBuf struct {
 	mu sync.Mutex
 	b  bytes.Buffer
