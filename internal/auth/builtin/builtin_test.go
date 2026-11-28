@@ -13,12 +13,14 @@ import (
 
 type fakeLookup struct {
 	calls int
+	got   string
 	tok   Token
 	err   error
 }
 
-func (f *fakeLookup) TokenByHash(_ context.Context, _ string) (Token, error) {
+func (f *fakeLookup) TokenByHash(_ context.Context, h string) (Token, error) {
 	f.calls++
+	f.got = h
 	return f.tok, f.err
 }
 
@@ -82,9 +84,13 @@ func TestAuthenticateMalformed(t *testing.T) {
 
 func TestAuthenticateNotFound(t *testing.T) {
 	l := &fakeLookup{err: ErrTokenNotFound}
-	_, err := newAuth(l).Authenticate(context.Background(), goodToken(t))
+	tok := goodToken(t)
+	_, err := newAuth(l).Authenticate(context.Background(), tok)
 	if !errors.Is(err, auth.ErrInvalidToken) || l.calls != 1 {
 		t.Fatalf("err=%v calls=%d", err, l.calls)
+	}
+	if l.got != Hash(tok) {
+		t.Fatalf("lookup got %q, want Hash(tok)", l.got)
 	}
 }
 
@@ -116,9 +122,13 @@ func TestAuthenticateOtherError(t *testing.T) {
 
 func TestAuthenticateSuccess(t *testing.T) {
 	l := &fakeLookup{tok: Token{ID: "id1", RealmID: 7, Subject: "bob", Scopes: []string{auth.ScopeRead}, ExpiresAt: t0.Add(time.Second)}}
-	p, err := newAuth(l).Authenticate(context.Background(), goodToken(t))
+	tok := goodToken(t)
+	p, err := newAuth(l).Authenticate(context.Background(), tok)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if l.got != Hash(tok) {
+		t.Fatalf("lookup got %q, want Hash(tok)", l.got)
 	}
 	if p.Subject != "bob" || p.RealmID != 7 || p.Mode != "builtin" || p.TokenID != "id1" || !p.HasScope(auth.ScopeRead) {
 		t.Fatalf("%+v", p)
