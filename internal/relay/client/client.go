@@ -145,6 +145,11 @@ func (c *Client) post(ctx context.Context, src Source, items []Item, refreshed *
 			}
 			b, err := c.post(ctx, src, items[mid:], refreshed)
 			if err != nil {
+				if be, ok := err.(*Error); ok {
+					for i := range be.Events {
+						be.Events[i].Index += mid
+					}
+				}
 				return Result{}, err
 			}
 			a.Accepted += b.Accepted

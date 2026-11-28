@@ -212,6 +212,28 @@ func TestSplitOn413(t *testing.T) {
 	}
 }
 
+func TestSplitOn413OffsetsEventIndexes(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var env struct{ Events []json.RawMessage }
+		_ = json.NewDecoder(r.Body).Decode(&env)
+		switch {
+		case len(env.Events) > 2:
+			problem(w, 413, "BODY_TOO_LARGE", nil)
+		case len(env.Events) == 2 && strings.Contains(string(env.Events[1]), "bad"):
+			problem(w, 422, "INVALID_EVENTS", map[string]any{"errors": []map[string]any{{"index": 1, "id": "E3", "field": "event", "reason": "bad"}}})
+		default:
+			_, _ = fmt.Fprintf(w, `{"accepted":%d}`, len(env.Events))
+		}
+	}))
+	defer srv.Close()
+	items := []client.Item{{Event: json.RawMessage(`{}`)}, {Event: json.RawMessage(`{}`)}, {Event: json.RawMessage(`{}`)}, {Event: json.RawMessage(`{"x":"bad"}`)}}
+	_, err := newClient(srv.URL, &tokens{"t"}).Post(ctx, src, items)
+	var e *client.Error
+	if !errors.As(err, &e) || len(e.Events) != 1 || e.Events[0].Index != 3 {
+		t.Fatalf("got %#v", err)
+	}
+}
+
 func TestSingleItem413Rejected(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		problem(w, 413, "TOO_MANY_EVENTS", nil)
