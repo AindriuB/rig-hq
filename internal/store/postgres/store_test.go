@@ -338,3 +338,157 @@ func TestEveryTableHasRealmID(t *testing.T) {
 		}
 	}
 }
+
+// fallbackBatch is the AC3 batch: three payloads jsonb refuses and one it keeps.
+func fallbackBatch(t *testing.T) ([]eventlog.Event, []postgres.EventRecord) {
+	t.Helper()
+	datas := []string{`{"x":"\ud800"}`, `{"x":1e200000}`, `{"x":"\u0000"}`, `{"x":"ok"}`}
+	var evs []eventlog.Event
+	var recs []postgres.EventRecord
+	for i, d := range datas {
+		e := ev([]string{"01A", "01B", "01C", "01D"}[i], i+1)
+		e.Data = json.RawMessage(d)
+		raw, err := json.Marshal(e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := rec(e)
+		r.Raw = raw
+		evs = append(evs, e)
+		recs = append(recs, r)
+	}
+	return evs, recs
+}
+
+func TestJSONBFallback(t *testing.T) {
+	dsn := pgtest.DSN(t)
+	s := pgtest.Open(t, dsn)
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, recs := fallbackBatch(t)
+	if n, d, err := s.AppendEvents(ctx, 1, recs); err != nil || n != 4 || d != 0 {
+		t.Fatalf("got %d %d %v", n, d, err)
+	}
+	c, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close(ctx)
+	for i, r := range recs {
+		var isNull bool
+		var raw []byte
+		if err := c.QueryRow(ctx, `select data is null, raw from events where id=$1`, r.Event.ID).Scan(&isNull, &raw); err != nil {
+			t.Fatal(err)
+		}
+		if isNull != (i < 3) {
+			t.Errorf("%s: data null=%v", r.Event.ID, isNull)
+		}
+		if string(raw) != string(r.Raw) {
+			t.Errorf("%s: raw differs", r.Event.ID)
+		}
+	}
+}
+
+func TestTaskEventsReadsFallbackRows(t *testing.T) {
+	s := pgtest.New(t)
+	evs, recs := fallbackBatch(t)
+	if _, _, err := s.AppendEvents(ctx, 1, recs); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.TaskEvents(ctx, 1, "r", "t1")
+	if err != nil || len(got) != 4 {
+		t.Fatalf("%v %v", got, err)
+	}
+	for i := range evs {
+		a, _ := json.Marshal(evs[i])
+		b, _ := json.Marshal(got[i])
+		if string(a) != string(b) {
+			t.Errorf("event %d differs:\n%s\n%s", i, a, b)
+		}
+	}
+}
+
+func TestJSONBFallbackDuplicates(t *testing.T) {
+	s := pgtest.New(t)
+	_, recs := fallbackBatch(t)
+	if n, d, err := s.AppendEvents(ctx, 1, recs); err != nil || n != 4 || d != 0 {
+		t.Fatalf("first %d %d %v", n, d, err)
+	}
+	if n, d, err := s.AppendEvents(ctx, 1, recs); err != nil || n != 0 || d != 4 {
+		t.Fatalf("second %d %d %v", n, d, err)
+	}
+	e := ev("01Z", 9)
+	e.Data = json.RawMessage(`{"x":1e200000}`)
+	if n, d, err := s.AppendEvents(ctx, 1, []postgres.EventRecord{rec(e), rec(e)}); err != nil || n != 1 || d != 1 {
+		t.Fatalf("in-batch %d %d %v", n, d, err)
+	}
+}
+
+func TestEscapedBackslashKeepsData(t *testing.T) {
+	dsn := pgtest.DSN(t)
+	s := pgtest.Open(t, dsn)
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	e := ev("01A", 1)
+	e.Data = json.RawMessage(`{"p":"C:\\u0000"}`)
+	if n, _, err := s.AppendEvents(ctx, 1, []postgres.EventRecord{rec(e)}); err != nil || n != 1 {
+		t.Fatal(n, err)
+	}
+	c, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close(ctx)
+	var isNull bool
+	if err := c.QueryRow(ctx, `select data is null from events where id='01A'`).Scan(&isNull); err != nil || isNull {
+		t.Fatalf("data null=%v err=%v", isNull, err)
+	}
+}
+
+func TestRawValidation(t *testing.T) {
+	cases := map[string]string{
+		"empty":    ``,
+		"brace":    `{`,
+		"array":    `[]`,
+		"noid":     `{"v":1,"seq":1}`,
+		"mismatch": `{"v":1,"id":"OTHER","seq":1,"time":"2026-11-28T10:00:00Z","actor":"a","kind":"note"}`,
+	}
+	for name, raw := range cases {
+		t.Run(name, func(t *testing.T) {
+			s := pgtest.New(t)
+			bad := rec(ev("01B", 2))
+			bad.Raw = json.RawMessage(raw)
+			if name == "empty" {
+				bad.Raw = json.RawMessage{}
+			}
+			n, d, err := s.AppendEvents(ctx, 1, []postgres.EventRecord{rec(ev("01A", 1)), bad})
+			if !errors.Is(err, postgres.ErrInvalidEvent) || n != 0 || d != 0 {
+				t.Fatalf("got %d %d %v", n, d, err)
+			}
+			var ie *postgres.InvalidEventsError
+			if !errors.As(err, &ie) || len(ie.Events) != 1 || ie.Events[0].Index != 1 || ie.Events[0].ID != "01B" {
+				t.Fatalf("got %#v", ie)
+			}
+			if got, _ := s.TaskEvents(ctx, 1, "r", "t1"); len(got) != 0 {
+				t.Fatalf("stored %v", got)
+			}
+		})
+	}
+}
+
+func TestRawValidationNamesEvery(t *testing.T) {
+	s := pgtest.New(t)
+	b1, b2 := rec(ev("01B", 2)), rec(ev("01C", 3))
+	b1.Raw = json.RawMessage(`{`)
+	b2.Raw = json.RawMessage(`[]`)
+	_, _, err := s.AppendEvents(ctx, 1, []postgres.EventRecord{rec(ev("01A", 1)), b1, b2})
+	var ie *postgres.InvalidEventsError
+	if !errors.As(err, &ie) || len(ie.Events) != 2 || ie.Events[0].Index != 1 || ie.Events[1].Index != 2 {
+		t.Fatalf("got %v", err)
+	}
+	if !strings.Contains(err.Error(), "01B") || !strings.Contains(err.Error(), "01C") {
+		t.Fatalf("error does not name both: %v", err)
+	}
+}
