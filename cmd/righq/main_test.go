@@ -3,13 +3,14 @@ package main
 import (
 	"bytes"
 	"context"
-	"github.com/AindriuB/rig-hq/internal/store/postgres/pgtest"
 	"io"
 	"net/http"
 	"regexp"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/AindriuB/rig-hq/internal/store/postgres/pgtest"
 )
 
 func noEnv(string) string { return "" }

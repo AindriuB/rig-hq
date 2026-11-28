@@ -3,7 +3,6 @@ package admin
 import (
 	"context"
 	"errors"
-	"strings"
 	"testing"
 	"time"
 
@@ -103,5 +102,4 @@ func TestCreateRejectsBadInputWithoutWriting(t *testing.T) {
 	if rows, _ := ListTokens(ctx, s, now); len(rows) != 0 {
 		t.Fatal(rows)
 	}
-	_ = strings.TrimSpace
 }
