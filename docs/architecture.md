@@ -50,3 +50,7 @@ Use SSH remotes instead if you push from this host.
 ## Decisions worth knowing
 
 See `docs/design.md` (all dated 2026-11-28). Notably: event-log replication was chosen over hook snapshots and over a remote Store backend.
+
+## Operations
+
+- Run righq on its own Postgres cluster, or on one that has no long-running transactions. The events feed (`GET /v1/events`) bounds its cursor by `pg_snapshot_xmin`, which is cluster-wide: an open transaction in any database on the same cluster delays feed visibility until it ends. Events are delayed, never lost. Andrew accepted this on 2026-11-28.
