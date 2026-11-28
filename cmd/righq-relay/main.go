@@ -94,15 +94,31 @@ func newFlags(name string, stderr io.Writer) *flag.FlagSet {
 }
 
 // loadConf resolves settings; a missing server is a usage error (2).
+//
+// Every config and store path is canonicalised once (see canonicalPath) and
+// only that path reaches relayconf.Load and the store, so the directory checked
+// is the directory used. The check-then-write gap is accepted: the threat is an
+// accidental commit of a credential (docs/design.md:38), not a racing attacker.
 func loadConf(c common, o relayconf.Overrides, getenv func(string) string, stderr io.Writer) (relayconf.Config, int) {
-	o.Server, o.Store, o.StoreFile = c.server, c.store, c.storeFile
-	for _, p := range []string{c.config, c.storeFile} {
-		if err := refuseInGitTree(p); err != nil {
-			fmt.Fprintf(stderr, "righq-relay: %v\n", err)
-			return relayconf.Config{}, 2
+	refuse := func(err error) (relayconf.Config, int) {
+		fmt.Fprintf(stderr, "righq-relay: %v\n", err)
+		return relayconf.Config{}, 2
+	}
+	cfgPath := c.config
+	if cfgPath == "" {
+		if d, err := relayconf.DefaultPath(); err == nil {
+			cfgPath = d
 		}
 	}
-	cfg, err := relayconf.Load(c.config, o, getenv, "")
+	cfgPath, err := canonicalPath(cfgPath)
+	if err != nil {
+		return refuse(err)
+	}
+	o.Server, o.Store = c.server, c.store
+	if o.StoreFile, err = canonicalPath(c.storeFile); err != nil {
+		return refuse(err)
+	}
+	cfg, err := relayconf.Load(cfgPath, o, getenv, "")
 	if err != nil {
 		fmt.Fprintf(stderr, "righq-relay: %v\n", err)
 		if strings.HasPrefix(err.Error(), "server: not set") {
@@ -111,53 +127,108 @@ func loadConf(c common, o relayconf.Overrides, getenv func(string) string, stder
 		return cfg, 1
 	}
 	if cfg.Store == "file" {
-		if err := refuseInGitTree(cfg.StoreFile); err != nil {
-			fmt.Fprintf(stderr, "righq-relay: %v\n", err)
-			return cfg, 2
+		// Env or config may have set the store file; hand on the canonical path.
+		if cfg.StoreFile, err = canonicalPath(cfg.StoreFile); err != nil {
+			return refuse(err)
 		}
 	}
 	return cfg, 0
 }
 
-// refuseInGitTree refuses a path whose directory chain holds a .git entry of
-// either kind (directory, or file as in linked worktrees and submodules). The
-// path is made absolute and symlinks on its deepest existing ancestor are
-// resolved first. An empty path is accepted.
-func refuseInGitTree(p string) error {
+// canonicalPath returns the path to read or write for p, computed by kernel
+// rules, and refuses it when any directory involved is inside a git working
+// tree (a .git entry of either kind at any level up to /). A relative p is
+// joined to the physical cwd as a string, never Abs'd or Cleaned first, so
+// "link/.." means the parent of link's target. The longest existing prefix is
+// resolved; the missing tail must not contain "..". A symlink at the full path
+// is followed (writes go through to its target) and both the named path's
+// directory and the target's directory are checked. An empty p is accepted.
+func canonicalPath(p string) (string, error) {
 	if p == "" {
-		return nil
+		return "", nil
 	}
-	abs, err := filepath.Abs(p)
+	cur, err := resolvePath(p)
 	if err != nil {
-		return err
+		return "", err
 	}
-	// Resolve symlinks on the deepest existing ancestor of the parent
-	// directory (where a store writes its temp file), not on the file itself.
-	base := filepath.Base(abs)
-	existing, rest := filepath.Dir(abs), ""
-	for {
-		if _, err := os.Lstat(existing); err == nil {
+	dirs := []string{filepath.Dir(cur)}
+	for hops := 0; ; hops++ {
+		fi, err := os.Lstat(cur)
+		if err != nil || fi.Mode()&os.ModeSymlink == 0 {
 			break
 		}
-		parent := filepath.Dir(existing)
-		if parent == existing {
+		if hops >= 40 {
+			return "", fmt.Errorf("%s: too many levels of symbolic links", p)
+		}
+		t, err := os.Readlink(cur)
+		if err != nil {
+			return "", err
+		}
+		if !filepath.IsAbs(t) {
+			t = filepath.Dir(cur) + "/" + t
+		}
+		if cur, err = resolvePath(t); err != nil {
+			return "", fmt.Errorf("%s: %w", p, err)
+		}
+		dirs = append(dirs, filepath.Dir(cur))
+	}
+	for _, dir := range dirs {
+		for d := dir; ; d = filepath.Dir(d) {
+			if _, err := os.Lstat(filepath.Join(d, ".git")); err == nil {
+				return "", fmt.Errorf("%s is inside a git working tree (%s); keep config and credentials outside any repository", p, d)
+			}
+			if d == filepath.Dir(d) {
+				break
+			}
+		}
+	}
+	return cur, nil
+}
+
+// resolvePath makes p absolute against the physical cwd by string join and
+// resolves its longest existing raw-component prefix.
+func resolvePath(p string) (string, error) {
+	full := p
+	if !filepath.IsAbs(p) {
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", err
+		}
+		if wd, err = filepath.EvalSymlinks(wd); err != nil {
+			return "", err
+		}
+		full = wd + "/" + p
+	}
+	comps := strings.Split(full, "/")
+	// The final component is not followed here: canonicalPath handles a symlink
+	// there itself, so it can check both directories.
+	k, resolved := len(comps), ""
+	if last := comps[k-1]; last != "" && last != "." && last != ".." {
+		k--
+	}
+	for ; k >= 1; k-- {
+		prefix := strings.Join(comps[:k], "/")
+		if prefix == "" {
+			prefix = "/"
+		}
+		if r, err := filepath.EvalSymlinks(prefix); err == nil {
+			resolved = r
 			break
 		}
-		rest = filepath.Join(filepath.Base(existing), rest)
-		existing = parent
 	}
-	if r, err := filepath.EvalSymlinks(existing); err == nil {
-		existing = r
+	if k < 1 {
+		return "", fmt.Errorf("%s: cannot resolve", p)
 	}
-	full := filepath.Join(existing, rest, base)
-	for d := filepath.Dir(full); ; d = filepath.Dir(d) {
-		if _, err := os.Lstat(filepath.Join(d, ".git")); err == nil {
-			return fmt.Errorf("%s is inside a git working tree (%s); keep config and credentials outside any repository", p, d)
-		}
-		if d == filepath.Dir(d) {
-			return nil
+	for _, c := range comps[k:] {
+		switch c {
+		case "", ".":
+		case "..":
+			return "", fmt.Errorf("%s: \"..\" after a path component that does not exist", p)
+		default:
+			resolved = filepath.Join(resolved, c)
 		}
 	}
+	return resolved, nil
 }
 
 func openStore(cfg relayconf.Config) (secret.Store, error) {

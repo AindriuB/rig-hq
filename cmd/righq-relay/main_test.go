@@ -660,20 +660,143 @@ func TestStoreFileSymlinkInsideCloneIsRefused(t *testing.T) {
 	}
 }
 
+// refusedLogin runs a file-store login for storeFile and requires exit 2 with
+// stderr naming it.
+func (e *env) refusedLogin(storeFile string) {
+	e.t.Helper()
+	code, _, errOut := e.do(context.Background(), patSentinel+"\n", "login", "--token", "--server", "http://127.0.0.1:1", "--config", e.config, "--store", "file", "--store-file", storeFile)
+	if code != 2 || !strings.Contains(errOut, storeFile) {
+		e.t.Fatalf("exit %d, stderr %q", code, errOut)
+	}
+	notContain(e.t, "stderr", errOut)
+}
+
+func TestStoreFileThroughSymlinkDotDotIsRefused(t *testing.T) {
+	e := newEnv(t)
+	sub := filepath.Join(e.repo, "sub")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	out := t.TempDir()
+	if err := os.Chmod(out, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(sub, filepath.Join(out, "link")); err != nil {
+		t.Fatal(err)
+	}
+	e.refusedLogin(out + "/link/../c.json")
+	if fileExists(filepath.Join(e.repo, "c.json")) || fileExists(filepath.Join(out, "c.json")) {
+		t.Fatal("refused login created a file")
+	}
+}
+
+func TestRelativeStoreFileThroughSymlinkCwdIsRefused(t *testing.T) {
+	e := newEnv(t)
+	sub := filepath.Join(e.repo, "sub")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	out := t.TempDir()
+	link := filepath.Join(out, "link")
+	if err := os.Symlink(sub, link); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(link)
+	e.refusedLogin("../c.json")
+	if fileExists(filepath.Join(e.repo, "c.json")) || fileExists(filepath.Join(out, "c.json")) {
+		t.Fatal("refused login created a file")
+	}
+}
+
+func TestStoreFileSymlinkToCloneFileIsRefusedUnread(t *testing.T) {
+	e := newEnv(t)
+	target := filepath.Join(e.repo, "c.json")
+	e.write(target, "CLONE-FILE-SENTINEL", 0o600)
+	link := filepath.Join(t.TempDir(), "c.json")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	code, _, errOut := e.do(context.Background(), patSentinel+"\n", "login", "--token", "--server", "http://127.0.0.1:1", "--config", e.config, "--store", "file", "--store-file", link)
+	if code != 2 || !strings.Contains(errOut, link) || strings.Contains(errOut, "CLONE-FILE-SENTINEL") {
+		t.Fatalf("exit %d, stderr %q", code, errOut)
+	}
+	if b, _ := os.ReadFile(target); string(b) != "CLONE-FILE-SENTINEL" {
+		t.Fatalf("clone file changed: %q", b)
+	}
+}
+
+func TestStoreFileDotDotAfterMissingComponentIsRefused(t *testing.T) {
+	e := newEnv(t)
+	tmp := t.TempDir()
+	if err := os.Chmod(tmp, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	e.refusedLogin(tmp + "/new/../c.json")
+	if fileExists(filepath.Join(tmp, "new")) || fileExists(filepath.Join(tmp, "c.json")) {
+		t.Fatal("refused login created a path")
+	}
+}
+
+func TestStoreFileSymlinkOutsideCloneIsWrittenThrough(t *testing.T) {
+	e := newEnv(t)
+	dir, linkDir := t.TempDir(), t.TempDir()
+	for _, d := range []string{dir, linkDir} {
+		if err := os.Chmod(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	target := filepath.Join(dir, "target.json")
+	link := filepath.Join(linkDir, "link.json")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	e.storeFile = link
+	srv := "http://127.0.0.1:1"
+	e.login(srv, patSentinel)
+	if fi, err := os.Lstat(link); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("link replaced: %v %v", fi, err)
+	}
+	raw, err := secret.File(target).Get(context.Background(), srv)
+	if err != nil || !strings.Contains(raw, patSentinel) {
+		t.Fatalf("target lacks token: %v", err)
+	}
+}
+
+func TestDefaultStoreFileInGitHomeIsRefused(t *testing.T) {
+	home := t.TempDir()
+	if err := os.Mkdir(filepath.Join(home, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", "")
+	cfg := filepath.Join(t.TempDir(), "cfg.json")
+	var stderr strings.Builder
+	_, code := loadConf(common{server: "http://127.0.0.1:1", config: cfg, store: "file"}, relayconf.Overrides{}, func(string) string { return "" }, &stderr)
+	if code != 2 || !strings.Contains(stderr.String(), "git working tree") {
+		t.Fatalf("exit %d, stderr %q", code, stderr.String())
+	}
+}
+
+func TestXDGConfigHomeInCloneRefusesDefaultConfig(t *testing.T) {
+	e := newEnv(t)
+	t.Setenv("XDG_CONFIG_HOME", e.repo)
+	var stderr strings.Builder
+	_, code := loadConf(common{server: "http://127.0.0.1:1", store: "keychain"}, relayconf.Overrides{}, func(string) string { return "" }, &stderr)
+	if code != 2 || !strings.Contains(stderr.String(), "git working tree") {
+		t.Fatalf("exit %d, stderr %q", code, stderr.String())
+	}
+}
+
 func TestKeychainStoreIgnoresDefaultStoreFileInGitHome(t *testing.T) {
 	home := t.TempDir()
 	if err := os.Mkdir(filepath.Join(home, ".git"), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", "")
 	cfg := filepath.Join(t.TempDir(), "cfg.json")
-	getenv := func(k string) string {
-		if k == "HOME" {
-			return home
-		}
-		return ""
-	}
 	var stderr strings.Builder
-	_, code := loadConf(common{server: "http://127.0.0.1:1", config: cfg, store: "keychain"}, relayconf.Overrides{}, getenv, &stderr)
+	_, code := loadConf(common{server: "http://127.0.0.1:1", config: cfg, store: "keychain"}, relayconf.Overrides{}, func(string) string { return "" }, &stderr)
 	if code != 0 {
 		t.Fatalf("keychain refused: exit %d, stderr %q", code, stderr.String())
 	}
