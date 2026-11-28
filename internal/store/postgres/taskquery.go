@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -69,6 +70,9 @@ func taskQueryTeams(teams []string) (bool, []string) {
 // ListTasks returns tasks matching f ordered by updated desc, repo, id.
 func (s *Store) ListTasks(ctx context.Context, realm int64, f TaskFilter) ([]TaskRow, error) {
 	restrict, teams := taskQueryTeams(f.Teams)
+	if restrict && f.Team != "" && !slices.Contains(teams, f.Team) {
+		return []TaskRow{}, nil
+	}
 	states := f.States
 	if states == nil {
 		states = []string{}

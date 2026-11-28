@@ -180,6 +180,15 @@ func TestListFilters(t *testing.T) {
 			t.Fatalf("got %v", ids(p))
 		}
 	})
+	t.Run("team outside scope via shared repo", func(t *testing.T) {
+		must(t, e.s.MapRepo(ctx, 1, "b", "repo-a"))
+		if p, _ := e.list("alice", "/v1/tasks?team=b"); len(p.Items) != 0 {
+			t.Fatalf("got %v", ids(p))
+		}
+		if p, _ := e.list("alice", "/v1/tasks?team=a"); len(p.Items) == 0 {
+			t.Fatal("own team empty")
+		}
+	})
 }
 
 func TestListPaging(t *testing.T) {
