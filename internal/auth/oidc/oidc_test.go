@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -65,12 +66,20 @@ func TestValid(t *testing.T) {
 
 func TestHomelabShape(t *testing.T) {
 	iss, a := setup(t, nil)
-	p, err := a.Authenticate(context.Background(), iss.Sign(claims(iss, map[string]any{"scope": "rig.read rig.events:write"})))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(p.Scopes) != 2 || p.Scopes[0] != "rig.read" || p.Scopes[1] != "rig.events:write" {
-		t.Fatalf("scopes = %v", p.Scopes)
+	for name, scope := range map[string]any{
+		"array":  []string{"rig.read", "rig.events:write"},
+		"string": "rig.read rig.events:write",
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := map[string]any{"iss": iss.URL(), "sub": "u1", "aud": "rig", "nbf": now.Unix(), "exp": now.Add(time.Hour).Unix(), "iat": now.Unix(), "scope": scope}
+			p, err := a.Authenticate(context.Background(), iss.Sign(c))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(p.Scopes, []string{"rig.read", "rig.events:write"}) {
+				t.Fatalf("scopes = %v", p.Scopes)
+			}
+		})
 	}
 }
 
@@ -132,7 +141,6 @@ func TestClientIDs(t *testing.T) {
 func TestSubAndScope(t *testing.T) {
 	iss, a := setup(t, nil)
 	rejected(t, a, iss.Sign(claims(iss, map[string]any{"sub": ""})))
-	rejected(t, a, iss.Sign(claims(iss, map[string]any{"scope": []string{"rig.read"}})))
 	rejected(t, a, iss.Sign(claims(iss, map[string]any{"scope": json.RawMessage("null")})))
 	p, err := a.Authenticate(context.Background(), iss.Sign(claims(iss, map[string]any{"scope": nil})))
 	if err != nil || len(p.Scopes) != 0 {
@@ -233,10 +241,17 @@ func TestDefaultClientTimeout(t *testing.T) {
 		t.Fatal(err)
 	}
 	iss.BreakKeys("hang")
+	ch := async(context.Background(), a, iss.Sign(claims(iss, nil)))
 	start := time.Now()
-	unavailable(t, a, iss.Sign(claims(iss, nil)))
-	if time.Since(start) > 2*time.Second {
-		t.Fatal("took too long")
+	select {
+	case r := <-ch:
+		wantUnavailable(t, r.err)
+		if time.Since(start) > 2*time.Second {
+			t.Fatal("took too long")
+		}
+	case <-time.After(3 * time.Second):
+		iss.FixKeys()
+		t.Fatal("Authenticate did not return: default client has no timeout")
 	}
 }
 
@@ -518,8 +533,11 @@ func TestHangReleasedOnClose(t *testing.T) {
 	iss := oidctest.NewIssuer(t)
 	iss.BreakKeys("hang")
 	got := make(chan error, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	go func() {
-		resp, err := iss.Client().Get(iss.URL() + "/jwks")
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, iss.URL()+"/jwks", nil)
+		resp, err := iss.Client().Do(req)
 		if err == nil {
 			resp.Body.Close()
 		}
@@ -531,11 +549,13 @@ func TestHangReleasedOnClose(t *testing.T) {
 	select {
 	case <-closed:
 	case <-time.After(2 * time.Second):
+		cancel()
 		t.Fatal("Close did not return")
 	}
 	select {
 	case <-got:
 	case <-time.After(2 * time.Second):
+		cancel()
 		t.Fatal("GET did not return")
 	}
 	iss.Close()
@@ -556,4 +576,101 @@ func TestConcurrentCallsRace(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func scopeClaims(iss *oidctest.Issuer, over map[string]any) string {
+	c := claims(iss, nil)
+	delete(c, "scope")
+	for k, v := range over {
+		c[k] = v
+	}
+	return iss.Sign(c)
+}
+
+func TestScopeClaimShapes(t *testing.T) {
+	iss, a := setup(t, nil)
+	for _, tc := range []struct {
+		name string
+		over map[string]any
+		want []string
+	}{
+		{"scp-string", map[string]any{"scp": "a b"}, []string{"a", "b"}},
+		{"scp-array", map[string]any{"scp": []string{"a", "b"}}, []string{"a", "b"}},
+		{"scope-wins-over-scp", map[string]any{"scope": "a", "scp": []string{"b"}}, []string{"a"}},
+		{"scope-wins-over-bad-scp", map[string]any{"scope": []string{"a"}, "scp": 5}, []string{"a"}},
+		{"empty-string", map[string]any{"scope": ""}, nil},
+		{"empty-array", map[string]any{"scope": []string{}}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := a.Authenticate(context.Background(), scopeClaims(iss, tc.over))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(p.Scopes, tc.want) {
+				t.Fatalf("scopes = %#v, want %#v", p.Scopes, tc.want)
+			}
+		})
+	}
+}
+
+func TestScopeRejectedShapes(t *testing.T) {
+	iss, a := setup(t, nil)
+	vals := map[string]any{
+		"null":         json.RawMessage("null"),
+		"number":       1,
+		"bool":         true,
+		"object":       map[string]string{"a": "b"},
+		"non-string":   []any{"a", 1},
+		"empty-string": []any{"a", ""},
+	}
+	for _, key := range []string{"scope", "scp"} {
+		for name, v := range vals {
+			t.Run(key+"-"+name, func(t *testing.T) {
+				_, err := a.Authenticate(context.Background(), scopeClaims(iss, map[string]any{key: v}))
+				wantInvalid(t, err)
+			})
+		}
+	}
+	t.Run("scope-null-beside-scp", func(t *testing.T) {
+		_, err := a.Authenticate(context.Background(), scopeClaims(iss, map[string]any{"scope": json.RawMessage("null"), "scp": []string{"a"}}))
+		wantInvalid(t, err)
+	})
+}
+
+func TestDiscoveryJWKSURI(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		doc  func(base string) map[string]any
+		ok   bool
+	}{
+		{"absent", func(string) map[string]any { return nil }, false},
+		{"empty", func(string) map[string]any { return map[string]any{"jwks_uri": ""} }, false},
+		{"relative", func(string) map[string]any { return map[string]any{"jwks_uri": "/jwks"} }, false},
+		{"ftp", func(string) map[string]any { return map[string]any{"jwks_uri": "ftp://127.0.0.1/jwks"} }, false},
+		{"http-non-loopback", func(string) map[string]any { return map[string]any{"jwks_uri": "http://auth.example/jwks"} }, false},
+		{"http-loopback", func(b string) map[string]any { return map[string]any{"jwks_uri": b + "/jwks"} }, true},
+		{"https", func(string) map[string]any { return map[string]any{"jwks_uri": "https://auth.example/jwks"} }, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var srv *httptest.Server
+			srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				doc := map[string]any{"issuer": srv.URL, "authorization_endpoint": srv.URL + "/a", "token_endpoint": srv.URL + "/t"}
+				for k, v := range tc.doc(srv.URL) {
+					doc[k] = v
+				}
+				_ = json.NewEncoder(w).Encode(doc)
+			}))
+			defer srv.Close()
+			_, err := oidc.New(context.Background(), oidc.Config{Issuer: srv.URL, Audiences: []string{"rig"}, HTTPClient: srv.Client()})
+			if tc.ok {
+				if err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), srv.URL) {
+				t.Fatalf("err = %v, want error naming %s", err, srv.URL)
+			}
+		})
+	}
 }

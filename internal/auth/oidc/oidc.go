@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -192,6 +193,24 @@ func (k *keySet) get() ([]jose.JSONWebKey, error) {
 	return jwks.Keys, nil
 }
 
+// checkJWKSURI requires an absolute https URL, or http on a loopback host.
+func checkJWKSURI(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("jwks_uri %q is not an absolute URL", raw)
+	}
+	switch u.Scheme {
+	case "https":
+	case "http":
+		if h := u.Hostname(); h != "localhost" && h != "127.0.0.1" && h != "::1" {
+			return fmt.Errorf("jwks_uri %q uses http on a non-loopback host", raw)
+		}
+	default:
+		return fmt.Errorf("jwks_uri %q must be http(s)", raw)
+	}
+	return nil
+}
+
 // New runs discovery against cfg.Issuer once.
 func New(ctx context.Context, cfg Config) (*Authenticator, error) {
 	if slices.Contains(cfg.Audiences, "") || slices.Contains(cfg.ClientIDs, "") {
@@ -215,6 +234,9 @@ func New(ctx context.Context, cfg Config) (*Authenticator, error) {
 	if err := p.Claims(&meta); err != nil {
 		return nil, fmt.Errorf("oidc discovery for issuer %s: %w", cfg.Issuer, err)
 	}
+	if err := checkJWKSURI(meta.JWKSURI); err != nil {
+		return nil, fmt.Errorf("oidc discovery for issuer %s: %w", cfg.Issuer, err)
+	}
 	ks := &keySet{client: client, uri: meta.JWKSURI}
 	v := gooidc.NewVerifier(cfg.Issuer, ks, &gooidc.Config{
 		SkipClientIDCheck:    true,
@@ -222,6 +244,43 @@ func New(ctx context.Context, cfg Config) (*Authenticator, error) {
 		Now:                  now,
 	})
 	return &Authenticator{cfg: cfg, verifier: v, now: now}, nil
+}
+
+// scopesOf reads the scope claim: "scope" if the key is present (even as
+// null), else "scp". Each is a space-separated string or an array of
+// non-empty strings.
+func scopesOf(claims map[string]json.RawMessage) ([]string, error) {
+	name := "scope"
+	v, ok := claims[name]
+	if !ok {
+		name = "scp"
+		if v, ok = claims[name]; !ok {
+			return nil, nil
+		}
+	}
+	switch bytes.TrimSpace(v)[0] {
+	case '"':
+		var s string
+		if err := json.Unmarshal(v, &s); err != nil {
+			return nil, invalid("%s: %v", name, err)
+		}
+		return strings.Fields(s), nil
+	case '[':
+		var arr []any
+		if err := json.Unmarshal(v, &arr); err != nil {
+			return nil, invalid("%s: %v", name, err)
+		}
+		var out []string
+		for _, e := range arr {
+			str, ok := e.(string)
+			if !ok || str == "" {
+				return nil, invalid("%s: array element is not a non-empty string", name)
+			}
+			out = append(out, str)
+		}
+		return out, nil
+	}
+	return nil, invalid("%s is not a string or array of strings", name)
 }
 
 func invalid(format string, args ...any) error {
@@ -276,12 +335,15 @@ func (a *Authenticator) Authenticate(ctx context.Context, token string) (auth.Pr
 		return auth.Principal{}, fmt.Errorf("%w: %v", auth.ErrInvalidToken, err)
 	}
 	var c struct {
-		Sub      string          `json:"sub"`
-		AZP      string          `json:"azp"`
-		ClientID string          `json:"client_id"`
-		Scope    json.RawMessage `json:"scope"`
+		Sub      string `json:"sub"`
+		AZP      string `json:"azp"`
+		ClientID string `json:"client_id"`
 	}
 	if err := t.Claims(&c); err != nil {
+		return auth.Principal{}, invalid("claims: %v", err)
+	}
+	var raw map[string]json.RawMessage
+	if err := t.Claims(&raw); err != nil {
 		return auth.Principal{}, invalid("claims: %v", err)
 	}
 	if !slices.ContainsFunc(t.Audience, func(s string) bool { return slices.Contains(a.cfg.Audiences, s) }) {
@@ -293,16 +355,9 @@ func (a *Authenticator) Authenticate(ctx context.Context, token string) (auth.Pr
 	if c.Sub == "" {
 		return auth.Principal{}, invalid("empty sub")
 	}
-	var scopes []string
-	if len(c.Scope) > 0 {
-		var s string
-		if bytes.Equal(bytes.TrimSpace(c.Scope), []byte("null")) {
-			return auth.Principal{}, invalid("scope is not a string")
-		}
-		if err := json.Unmarshal(c.Scope, &s); err != nil {
-			return auth.Principal{}, invalid("scope is not a string")
-		}
-		scopes = strings.Fields(s)
+	scopes, err := scopesOf(raw)
+	if err != nil {
+		return auth.Principal{}, err
 	}
 	return auth.Principal{Subject: c.Sub, RealmID: a.cfg.RealmID, Scopes: scopes, Mode: "oidc"}, nil
 }
