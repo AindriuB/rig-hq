@@ -122,3 +122,14 @@ func TestRequireScope(t *testing.T) {
 		t.Fatalf("got %d", allow.Code)
 	}
 }
+
+func TestUnavailableRetryAfter(t *testing.T) {
+	w := do(t, &fakeAuth{err: errors.New("store down")}, ok200, "/x", "Bearer abc")
+	if w.Code != 503 || code(t, w) != "AUTH_UNAVAILABLE" || w.Header().Get("Retry-After") != "5" {
+		t.Fatalf("%d %v", w.Code, w.Header())
+	}
+	w = do(t, &fakeAuth{err: fmt.Errorf("x: %w", ErrInvalidToken)}, ok200, "/x", "Bearer abc")
+	if w.Code != 401 || w.Header().Get("Retry-After") != "" {
+		t.Fatalf("%d %v", w.Code, w.Header())
+	}
+}
