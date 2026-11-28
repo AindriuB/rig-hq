@@ -72,14 +72,14 @@ righq is an OAuth2 resource server. Two modes sit behind one principal model (su
 
 | Mode | How it works |
 |---|---|
-| `oidc` | Validates JWTs from any standard issuer via discovery and JWKS. Accepted audiences and client IDs are configurable. Authorization comes from the standard `scope` claim only (`rig.events:write`, `rig.read`, `rig.admin`). Team membership is held in righq (admin CLI), not read from tokens. A configurable groups claim is a later option. |
+| `oidc` | Validates JWTs from any standard issuer via discovery and JWKS. Accepted audiences and client IDs are configurable. Authorization comes from the `scope` claim, falling back to `scp` when `scope` is absent (`rig.events:write`, `rig.read`, `rig.admin`). Either claim may be a space-separated string or an array of strings. Team membership is held in righq (admin CLI), not read from tokens. A configurable groups claim is a later option. |
 | `builtin` | The out-of-the-box default, because cost data will later be commercially sensitive. righq issues personal access tokens, stored hashed, scoped and expiring, managed by `righq admin token create\|list\|revoke`. |
 
 There is no anonymous access in any mode. Production guidance requires TLS.
 
 Relay auth: in builtin mode, a PAT. In oidc mode, the device-code flow where the issuer supports it, otherwise a pasted issuer token.
 
-Homelab PoC issuer: `https://auth.local/realms/home`, a custom Spring Authorization Server (RS256 JWT, JWKS at `/realms/home/oauth2/jwks`; grants authorization_code with PKCE S256, client_credentials, refresh, device_code, token-exchange). It needs only a client registration through its existing admin API, with no change to the auth project, which is parked. Unverified: its access tokens probably carry only `sub`, `aud` (the client id) and `scope`. That is enough, since authorization uses `scope` and teams live in righq, but confirm before relying on it.
+Homelab PoC issuer: `https://auth.local/realms/home`, a custom Spring Authorization Server (RS256 JWT, JWKS at `/realms/home/oauth2/jwks`; grants authorization_code with PKCE S256, client_credentials, refresh, device_code, token-exchange). It needs only a client registration through its existing admin API, with no change to the auth project, which is parked. Its access tokens carry `sub`, `aud` (the client id) and `scope`, and `scope` is a JSON array of strings rather than the space-separated string most issuers send. righq accepts both shapes (task 05, amendment 3). That is enough, since authorization uses `scope` and teams live in righq.
 
 ## Cost (aspirational, not v1)
 
