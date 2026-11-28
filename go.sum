@@ -1,5 +1,5 @@
-github.com/AindriuB/rig-eventlog v0.1.0 h1:GYkfpxVeCJXbwcSQk3zH0CeKoIbGxFX3INKNid4cPE8=
-github.com/AindriuB/rig-eventlog v0.1.0/go.mod h1:fZyhHjLkaH5jfbm2S1kq1dmK5zO/HaSz1UQBDmgLCCM=
+github.com/AindriuB/rig-eventlog v0.2.0 h1:LQPGH4G37kPLAFCmNPXu+stbNzxO5II6tvC8KrDWJJ4=
+github.com/AindriuB/rig-eventlog v0.2.0/go.mod h1:fZyhHjLkaH5jfbm2S1kq1dmK5zO/HaSz1UQBDmgLCCM=
 github.com/beorn7/perks v1.0.1 h1:VlbKKnNfV8bJzeqoa4cOKqO6bYr3WgKZxO8Z16+hsOM=
 github.com/beorn7/perks v1.0.1/go.mod h1:G2ZrVWU2WbWT9wwq4/hrbKbnv/1ERSJQ0ibhJ6rlkpw=
 github.com/cespare/xxhash/v2 v2.3.0 h1:UL815xU9SqsFlibzuggzjXhog7bL6oX9BbNZnL2UFvs=
