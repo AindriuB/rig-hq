@@ -81,6 +81,22 @@ func JSONWithETag(w http.ResponseWriter, r *http.Request, v any) {
 	_, _ = w.Write(append(b, '\n'))
 }
 
+// RawJSONWithETag is JSONWithETag for a body already encoded: the tag is over
+// body, which is written unchanged.
+func RawJSONWithETag(w http.ResponseWriter, r *http.Request, status int, body []byte) {
+	sum := sha256.Sum256(body)
+	tag := `"` + hex.EncodeToString(sum[:])[:32] + `"`
+	w.Header().Set("ETag", tag)
+	w.Header().Set("Cache-Control", "private, no-cache")
+	if matchesETag(r.Header.Values("If-None-Match"), tag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write(body)
+}
+
 func matchesETag(values []string, tag string) bool {
 	for _, v := range values {
 		for _, t := range strings.Split(v, ",") {

@@ -1,0 +1,324 @@
+// Package tasksapi serves the task read endpoints: the list, one task with
+// its children, and a task's raw events.
+package tasksapi
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"sort"
+	"time"
+
+	"github.com/AindriuB/rig-hq/internal/access"
+	"github.com/AindriuB/rig-hq/internal/api"
+	"github.com/AindriuB/rig-hq/internal/auth"
+	"github.com/AindriuB/rig-hq/internal/httpx"
+	"github.com/AindriuB/rig-hq/internal/store/postgres"
+)
+
+// Store is the part of the Postgres store the task read endpoints need.
+type Store interface {
+	TeamsOf(ctx context.Context, realm int64, subject string) ([]string, error)
+	ListTasks(ctx context.Context, realm int64, f postgres.TaskFilter) ([]postgres.TaskRow, error)
+	TasksByID(ctx context.Context, realm int64, teams []string, id, repo string) ([]postgres.TaskRow, error)
+	ChildTasks(ctx context.Context, realm int64, teams []string, repo, parent string) ([]postgres.TaskRow, error)
+	TaskEventsRaw(ctx context.Context, realm int64, repo, task string, afterSeq int, afterID string, limit int) ([]json.RawMessage, error)
+}
+
+// Deps are the handlers' dependencies.
+type Deps struct {
+	Store Store
+	Log   *slog.Logger
+}
+
+// Routes returns the task read routes.
+func Routes(d Deps) []api.Route {
+	h := &handler{d}
+	wrap := func(f http.HandlerFunc) http.Handler { return auth.RequireScope(auth.ScopeRead, f) }
+	return []api.Route{
+		{Pattern: "GET /v1/tasks", Handler: wrap(h.list)},
+		{Pattern: "GET /v1/tasks/{id}", Handler: wrap(h.detail)},
+		{Pattern: "GET /v1/tasks/{id}/events", Handler: wrap(h.events)},
+	}
+}
+
+type handler struct{ d Deps }
+
+type workflow struct {
+	Name    string `json:"name"`
+	Version int    `json:"version"`
+}
+
+type summary struct {
+	ID           string    `json:"id"`
+	Repo         string    `json:"repo"`
+	Short        string    `json:"short"`
+	Slug         string    `json:"slug"`
+	Title        string    `json:"title"`
+	State        string    `json:"state"`
+	Previous     string    `json:"previous"`
+	Workflow     workflow  `json:"workflow"`
+	Parent       *string   `json:"parent"`
+	External     *string   `json:"external"`
+	PR           *int      `json:"pr"`
+	OpenFindings int       `json:"openFindings"`
+	OpenBlocking int       `json:"openBlocking"`
+	Rounds       int       `json:"rounds"`
+	Developers   []string  `json:"developers"`
+	Created      time.Time `json:"created"`
+	Updated      time.Time `json:"updated"`
+	IngestedAt   time.Time `json:"ingestedAt"`
+	Href         string    `json:"href"`
+}
+
+func taskHref(id, repo string) string {
+	return "/v1/tasks/" + url.PathEscape(id) + "?repo=" + url.QueryEscape(repo)
+}
+
+func toSummary(r postgres.TaskRow) summary {
+	s := summary{
+		ID: r.TaskID, Repo: r.RepoKey, Short: r.Short, Slug: r.Slug, Title: r.Title, State: r.State,
+		Previous: r.Previous, Workflow: workflow{r.WorkflowName, r.WorkflowVersion},
+		OpenFindings: r.OpenFindings, OpenBlocking: r.OpenBlocking, Rounds: r.Rounds,
+		Developers: r.Developers, Created: r.Created, Updated: r.Updated, IngestedAt: r.IngestedAt,
+		Href: taskHref(r.TaskID, r.RepoKey),
+	}
+	if s.Developers == nil {
+		s.Developers = []string{}
+	}
+	if r.Parent != "" {
+		s.Parent = &r.Parent
+	}
+	if r.External != "" {
+		s.External = &r.External
+	}
+	if r.PR != 0 {
+		s.PR = &r.PR
+	}
+	return s
+}
+
+// scope resolves the caller's team filter; it answers the error itself.
+func (h *handler) scope(w http.ResponseWriter, r *http.Request) (auth.Principal, []string, bool) {
+	p, _ := auth.FromContext(r.Context())
+	sc, err := access.Resolve(r.Context(), h.d.Store.TeamsOf, p)
+	if err != nil {
+		httpx.StoreError(w, h.d.Log, err)
+		return p, nil, false
+	}
+	return p, sc.TeamFilter(), true
+}
+
+func invalidCursor(w http.ResponseWriter) {
+	httpx.Problem(w, http.StatusBadRequest, "INVALID_CURSOR", "invalid cursor", map[string]any{"param": "cursor"})
+}
+
+// noEmpty answers 400 INVALID_PARAMETER for the first parameter sent with an
+// empty value.
+func noEmpty(w http.ResponseWriter, q url.Values) bool {
+	keys := make([]string, 0, len(q))
+	for k := range q {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		for _, v := range q[k] {
+			if v == "" {
+				httpx.InvalidParam(w, k, k+" must not be empty")
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (h *handler) list(w http.ResponseWriter, r *http.Request) {
+	q, ok := httpx.Query(w, r, "team", "developer", "repo", "state", "external", "updated_since", "limit", "cursor")
+	if !ok || !noEmpty(w, q) {
+		return
+	}
+	limit, ok := httpx.Limit(w, q, 50, 200)
+	if !ok {
+		return
+	}
+	f := postgres.TaskFilter{
+		Team: q.Get("team"), Developer: q.Get("developer"), Repo: q.Get("repo"),
+		External: q.Get("external"), States: q["state"],
+	}
+	if q.Has("updated_since") {
+		t, err := time.Parse(time.RFC3339, q.Get("updated_since"))
+		if err != nil {
+			httpx.InvalidParam(w, "updated_since", "updated_since must be an RFC 3339 time")
+			return
+		}
+		f.UpdatedSince = t
+	}
+	if q.Has("cursor") {
+		var c postgres.TaskCursor
+		if err := httpx.DecodeCursor(q.Get("cursor"), &c); err != nil {
+			invalidCursor(w)
+			return
+		}
+		f.After = &c
+	}
+	p, teams, ok := h.scope(w, r)
+	if !ok {
+		return
+	}
+	f.Teams = teams
+	f.Limit = limit + 1
+	rows, err := h.d.Store.ListTasks(r.Context(), p.RealmID, f)
+	if err != nil {
+		httpx.StoreError(w, h.d.Log, err)
+		return
+	}
+	var next any
+	if len(rows) > limit {
+		rows = rows[:limit]
+		last := rows[limit-1]
+		c := httpx.EncodeCursor(postgres.TaskCursor{Updated: last.Updated, Repo: last.RepoKey, ID: last.TaskID})
+		next = c
+		httpx.SetNextLink(w, r, "cursor", c)
+	}
+	items := make([]summary, len(rows))
+	for i, row := range rows {
+		items[i] = toSummary(row)
+	}
+	httpx.JSON(w, http.StatusOK, map[string]any{"items": items, "next": next})
+}
+
+// find resolves {id} to one visible task, answering 404 or 300 itself.
+func (h *handler) find(w http.ResponseWriter, r *http.Request, repo string, p auth.Principal, teams []string) (postgres.TaskRow, bool) {
+	id := r.PathValue("id")
+	rows, err := h.d.Store.TasksByID(r.Context(), p.RealmID, teams, id, repo)
+	if err != nil {
+		httpx.StoreError(w, h.d.Log, err)
+		return postgres.TaskRow{}, false
+	}
+	switch len(rows) {
+	case 0:
+		httpx.Problem(w, http.StatusNotFound, "TASK_NOT_FOUND", "task not found", nil)
+		return postgres.TaskRow{}, false
+	case 1:
+		return rows[0], true
+	}
+	choices := make([]map[string]string, len(rows))
+	for i, row := range rows {
+		choices[i] = map[string]string{"repo": row.RepoKey, "href": taskHref(row.TaskID, row.RepoKey)}
+	}
+	httpx.Problem(w, http.StatusMultipleChoices, "AMBIGUOUS_TASK",
+		"task id exists in several repos; pass repo", map[string]any{"choices": choices})
+	return postgres.TaskRow{}, false
+}
+
+func (h *handler) detail(w http.ResponseWriter, r *http.Request) {
+	q, ok := httpx.Query(w, r, "repo")
+	if !ok || !noEmpty(w, q) {
+		return
+	}
+	p, teams, ok := h.scope(w, r)
+	if !ok {
+		return
+	}
+	row, ok := h.find(w, r, q.Get("repo"), p, teams)
+	if !ok {
+		return
+	}
+	kids, err := h.d.Store.ChildTasks(r.Context(), p.RealmID, teams, row.RepoKey, row.TaskID)
+	if err != nil {
+		httpx.StoreError(w, h.d.Log, err)
+		return
+	}
+	children := make([]summary, len(kids))
+	for i, k := range kids {
+		children[i] = toSummary(k)
+	}
+	var doc struct {
+		Task     json.RawMessage `json:"task"`
+		Findings json.RawMessage `json:"findings"`
+		Notes    json.RawMessage `json:"notes"`
+	}
+	if err := json.Unmarshal(row.Doc, &doc); err != nil {
+		httpx.StoreError(w, h.d.Log, err)
+		return
+	}
+	httpx.JSONWithETag(w, r, struct {
+		summary
+		Task     json.RawMessage `json:"task"`
+		Findings json.RawMessage `json:"findings"`
+		Notes    json.RawMessage `json:"notes"`
+		Children []summary       `json:"children"`
+	}{toSummary(row), doc.Task, doc.Findings, doc.Notes, children})
+}
+
+type eventCursor struct {
+	Seq int    `json:"s"`
+	ID  string `json:"i"`
+}
+
+func (h *handler) events(w http.ResponseWriter, r *http.Request) {
+	q, ok := httpx.Query(w, r, "repo", "limit", "cursor")
+	if !ok || !noEmpty(w, q) {
+		return
+	}
+	limit, ok := httpx.Limit(w, q, 500, 1000)
+	if !ok {
+		return
+	}
+	after := eventCursor{Seq: -1}
+	if q.Has("cursor") {
+		if err := httpx.DecodeCursor(q.Get("cursor"), &after); err != nil {
+			invalidCursor(w)
+			return
+		}
+	}
+	p, teams, ok := h.scope(w, r)
+	if !ok {
+		return
+	}
+	row, ok := h.find(w, r, q.Get("repo"), p, teams)
+	if !ok {
+		return
+	}
+	items, err := h.d.Store.TaskEventsRaw(r.Context(), p.RealmID, row.RepoKey, row.TaskID, after.Seq, after.ID, limit+1)
+	if err != nil {
+		httpx.StoreError(w, h.d.Log, err)
+		return
+	}
+	var next any
+	if len(items) > limit {
+		items = items[:limit]
+		var last struct {
+			Seq int    `json:"seq"`
+			ID  string `json:"id"`
+		}
+		if err := json.Unmarshal(items[limit-1], &last); err != nil {
+			httpx.StoreError(w, h.d.Log, err)
+			return
+		}
+		c := httpx.EncodeCursor(eventCursor{Seq: last.Seq, ID: last.ID})
+		next = c
+		httpx.SetNextLink(w, r, "cursor", c)
+	}
+	nb, err := json.Marshal(next)
+	if err != nil {
+		httpx.StoreError(w, h.d.Log, err)
+		return
+	}
+	body := append([]byte(`{"items":[`), bytes.Join(rawItems(items), []byte(","))...)
+	body = append(body, `],"next":`...)
+	body = append(body, nb...)
+	body = append(body, "}\n"...)
+	httpx.RawJSONWithETag(w, r, http.StatusOK, body)
+}
+
+func rawItems(items []json.RawMessage) [][]byte {
+	out := make([][]byte, len(items))
+	for i, it := range items {
+		out[i] = it
+	}
+	return out
+}
