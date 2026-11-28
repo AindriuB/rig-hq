@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/AindriuB/rig-hq/internal/api"
 	"github.com/AindriuB/rig-hq/internal/feedapi"
@@ -139,7 +140,16 @@ func TestV1EndToEnd(t *testing.T) {
 	if n := len(items(t, getJSON(t, v.base+"/v1/tasks/T1/events", v.read, 200))); n != 3 {
 		t.Fatalf("task events: %d", n)
 	}
-	if n := len(items(t, getJSON(t, v.base+"/v1/events", v.read, 200))); n != 3 {
+	// The feed is bounded by the cluster-wide pg_snapshot_xmin, so other
+	// packages' open transactions can delay visibility: poll until it settles.
+	n := 0
+	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		n = len(items(t, getJSON(t, v.base+"/v1/events", v.read, 200)))
+		if n == 3 || time.Now().After(deadline) {
+			break
+		}
+	}
+	if n != 3 {
 		t.Fatalf("feed: %d", n)
 	}
 	s := getJSON(t, v.base+"/v1/summary?team=a", v.read, 200)
