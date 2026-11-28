@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"github.com/AindriuB/rig-hq/internal/store/postgres/pgtest"
 	"io"
 	"net/http"
 	"regexp"
@@ -48,9 +49,13 @@ func TestServeAnswersHealthzAndStopsOnCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	logs := newSyncBuf()
+	dsn := pgtest.DSN(t)
 	env := func(k string) string {
-		if k == "RIGHQ_LISTEN" {
+		switch k {
+		case "RIGHQ_LISTEN":
 			return "127.0.0.1:0"
+		case "RIGHQ_DATABASE_URL":
+			return dsn
 		}
 		return ""
 	}
