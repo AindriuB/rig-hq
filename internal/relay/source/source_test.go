@@ -274,3 +274,31 @@ func TestRunnerRepoKeyAndCommonDir(t *testing.T) {
 		t.Fatalf("%q vs %q", a, b)
 	}
 }
+
+// A child that outlives the killed wrapper holds stderr open; Scan must return
+// within the WaitDelay once ctx is cancelled.
+func TestScanCancelWithStrayChild(t *testing.T) {
+	d := t.TempDir()
+	bin := filepath.Join(d, "rig")
+	must(t, os.WriteFile(bin, []byte("#!/bin/sh\nsleep 10\ntrue\n"), 0o755))
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() { time.Sleep(200 * time.Millisecond); cancel() }()
+	start := time.Now()
+	err := Runner{Bin: bin, Repo: "/r"}.Scan(ctx, "c", false, func(Item) error { return nil })
+	if !errors.Is(err, context.Canceled) || time.Since(start) > 3*time.Second {
+		t.Fatalf("err=%v after %v", err, time.Since(start))
+	}
+}
+
+// A clean exit whose background child keeps stderr open hits ErrWaitDelay and
+// is still a success.
+func TestScanSuccessWithStrayChildIsNotAnError(t *testing.T) {
+	d := t.TempDir()
+	bin := filepath.Join(d, "rig")
+	must(t, os.WriteFile(bin, []byte("#!/bin/sh\nsleep 10 >/dev/null &\nexit 0\n"), 0o755))
+	start := time.Now()
+	err := Runner{Bin: bin, Repo: "/r"}.Scan(context.Background(), "c", false, func(Item) error { return nil })
+	if err != nil || time.Since(start) > 4*time.Second {
+		t.Fatalf("err=%v after %v", err, time.Since(start))
+	}
+}

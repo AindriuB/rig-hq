@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -208,7 +207,8 @@ type Source struct {
 	cfg     Config
 	persist func(context.Context, Tokens) error
 
-	mu  sync.Mutex
+	// sem is a one-slot lock that a waiter can abandon when its ctx ends.
+	sem chan struct{}
 	t   Tokens
 	gen atomic.Uint64
 	// dirty marks refreshed tokens not yet persisted; persist is retried until it succeeds.
@@ -218,13 +218,27 @@ type Source struct {
 
 // NewSource wraps t. persist receives every refreshed token set before it is used.
 func NewSource(cfg Config, t Tokens, persist func(context.Context, Tokens) error) *Source {
-	return &Source{cfg: cfg, t: t, persist: persist}
+	return &Source{cfg: cfg, t: t, persist: persist, sem: make(chan struct{}, 1)}
 }
+
+// lock takes the source lock, or gives up when ctx ends first.
+func (s *Source) lock(ctx context.Context) error {
+	select {
+	case s.sem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *Source) unlock() { <-s.sem }
 
 // Token returns the access token, refreshing first when under 30 s remain.
 func (s *Source) Token(ctx context.Context) (string, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	if err := s.lock(ctx); err != nil {
+		return "", err
+	}
+	defer s.unlock()
 	if s.t.Access != "" && (s.t.Expiry.IsZero() || time.Until(s.t.Expiry) > refreshWindow) {
 		if err := s.persistLocked(ctx); err != nil {
 			return "", err
@@ -240,8 +254,10 @@ func (s *Source) Token(ctx context.Context) (string, error) {
 // Refresh always refreshes, unless another caller's refresh finished while waiting.
 func (s *Source) Refresh(ctx context.Context) error {
 	gen := s.gen.Load()
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	if err := s.lock(ctx); err != nil {
+		return err
+	}
+	defer s.unlock()
 	if s.gen.Load() != gen {
 		return s.persistLocked(ctx)
 	}

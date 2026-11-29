@@ -8,6 +8,7 @@ import (
 	"encoding/base32"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -66,10 +67,14 @@ func (d *Dir) CloneID() (string, error) {
 			return "", err
 		}
 		_, werr := tmp.WriteString(id)
+		var serr error
+		if werr == nil {
+			serr = tmp.Sync()
+		}
 		cerr := tmp.Close()
-		if werr != nil || cerr != nil {
+		if werr != nil || serr != nil || cerr != nil {
 			os.Remove(tmp.Name())
-			return "", errors.Join(werr, cerr)
+			return "", errors.Join(werr, serr, cerr)
 		}
 		// Hard link fails if another process created it first: no overwrite.
 		lerr := os.Link(tmp.Name(), p)
@@ -77,8 +82,13 @@ func (d *Dir) CloneID() (string, error) {
 		if lerr != nil && !errors.Is(lerr, os.ErrExist) {
 			return "", lerr
 		}
+		if lerr == nil {
+			if err := syncDir(d.root); err != nil {
+				return "", err
+			}
+		}
 	}
-	return "", errors.New("relay state: cannot create clone id")
+	return "", fmt.Errorf("relay state: cannot create clone id: %s is empty; delete it and retry", p)
 }
 
 func (d *Dir) cursor() string { return filepath.Join(d.dir, "cursor") }

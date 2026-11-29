@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -119,6 +120,17 @@ type Client struct {
 
 const maxResponse = 1 << 20
 
+// maxRetryAfter caps a server-supplied Retry-After.
+const maxRetryAfter = 5 * time.Minute
+
+// redact hides tok in msg; an empty token has nothing to hide.
+func redact(msg, tok string) string {
+	if tok == "" {
+		return msg
+	}
+	return strings.ReplaceAll(msg, tok, "[redacted]")
+}
+
 // Post sends items as one batch, splitting on 413 and refreshing once on 401.
 func (c *Client) Post(ctx context.Context, src Source, items []Item) (Result, error) {
 	refreshed := false
@@ -192,7 +204,7 @@ func (c *Client) once(ctx context.Context, src Source, items []Item) (Result, er
 	}
 	resp, err := hc.Do(req)
 	if err != nil {
-		return Result{}, &Error{Class: Retryable, Detail: "transport error: " + strings.ReplaceAll(err.Error(), tok, "[redacted]")}
+		return Result{}, &Error{Class: Retryable, Detail: "transport error: " + redact(err.Error(), tok)}
 	}
 	defer resp.Body.Close()
 	body, rerr := io.ReadAll(io.LimitReader(resp.Body, maxResponse))
@@ -235,9 +247,16 @@ func (c *Client) once(ctx context.Context, src Source, items []Item) (Result, er
 
 // retryAfter parses a delta-seconds value; an HTTP-date or junk gives zero.
 func retryAfter(v string) time.Duration {
-	n, err := strconv.Atoi(strings.TrimSpace(v))
+	v = strings.TrimSpace(v)
+	n, err := strconv.Atoi(v)
+	if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(v, "-") {
+		return maxRetryAfter
+	}
 	if err != nil || n < 0 {
 		return 0
+	}
+	if n > int(maxRetryAfter/time.Second) {
+		return maxRetryAfter
 	}
 	return time.Duration(n) * time.Second
 }

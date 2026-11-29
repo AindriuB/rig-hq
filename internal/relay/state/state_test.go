@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"testing"
 )
 
@@ -248,5 +249,18 @@ func TestNothingOutsideCommonDir(t *testing.T) {
 	ents, _ := os.ReadDir(parent)
 	if len(ents) != 1 {
 		t.Fatalf("parent has %d entries", len(ents))
+	}
+}
+
+func TestCloneIDEmptyFileNamed(t *testing.T) {
+	c := t.TempDir()
+	d := open(t, c, url)
+	p := filepath.Join(c, "rig-relay", "clone-id")
+	if err := os.WriteFile(p, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := d.CloneID()
+	if err == nil || !strings.Contains(err.Error(), p) {
+		t.Fatalf("err=%v, want it to name %s", err, p)
 	}
 }
