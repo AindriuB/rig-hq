@@ -14,12 +14,10 @@ import (
 	"github.com/AindriuB/rig-hq/internal/access"
 	"github.com/AindriuB/rig-hq/internal/api"
 	"github.com/AindriuB/rig-hq/internal/auth"
+	"github.com/AindriuB/rig-hq/internal/config"
 	"github.com/AindriuB/rig-hq/internal/httpx"
 	"github.com/AindriuB/rig-hq/internal/store/postgres"
 )
-
-// Summary rules (D1): constants matching kit-loop and rig's basic preset.
-var FinalStates = []string{"merged", "done"}
 
 const (
 	// StoppedState is a terminal state that is not a completion.
@@ -47,6 +45,8 @@ type Deps struct {
 	Store Store
 	Log   *slog.Logger
 	Now   func() time.Time
+	// FinalStates says which states count as finished; the zero value is merged, done.
+	FinalStates config.FinalStates
 }
 
 // Routes returns the four read routes.
@@ -149,7 +149,7 @@ func (h *handler) summary(w http.ResponseWriter, r *http.Request) {
 	stale.asc = true
 	for _, t := range tasks {
 		byState[t.State]++
-		if slices.Contains(FinalStates, t.State) || t.State == StoppedState {
+		if h.d.FinalStates.IsFinal(t.WorkflowName, t.State) || t.State == StoppedState {
 			continue
 		}
 		inFlight++

@@ -27,6 +27,7 @@ import (
 	"github.com/AindriuB/rig-hq/internal/httpx"
 	"github.com/AindriuB/rig-hq/internal/ingest"
 	"github.com/AindriuB/rig-hq/internal/orgapi"
+	"github.com/AindriuB/rig-hq/internal/projection"
 	"github.com/AindriuB/rig-hq/internal/store/postgres"
 	"github.com/AindriuB/rig-hq/internal/tasksapi"
 	"github.com/jackc/pgx/v5"
@@ -52,6 +53,8 @@ commands:
   admin repo map TEAM KEY
   admin repo unmap TEAM KEY
                          manage teams, members and repo mapping (all accept --config FILE)
+  admin reproject [--repo KEY]
+                         refold every task log (accepts --config FILE)
   version                print the version
   help                   show this help
 `
@@ -178,9 +181,9 @@ func serve(ctx context.Context, args []string, getenv func(string) string, stder
 	defer stopListen()
 	listener := st.Listen(lctx, log)
 	var routes []api.Route
-	routes = append(routes, ingest.Routes(ingest.Deps{Store: st, Log: log})...)
+	routes = append(routes, ingest.Routes(ingest.Deps{Store: st, Log: log, Fold: projection.Folder(cfg.FinalStates)})...)
 	routes = append(routes, tasksapi.Routes(tasksapi.Deps{Store: st, Log: log})...)
-	routes = append(routes, orgapi.Routes(orgapi.Deps{Store: st, Log: log, Now: time.Now})...)
+	routes = append(routes, orgapi.Routes(orgapi.Deps{Store: st, Log: log, Now: time.Now, FinalStates: cfg.FinalStates})...)
 	routes = append(routes, feedapi.Routes(feedapi.Deps{Store: st, Log: log})...)
 	routes = append(routes, feedapi.StreamRoutes(feedapi.StreamDeps{Store: st, Wake: listener, Log: log})...)
 	for i := range routes {
@@ -247,6 +250,9 @@ func (l *listFlag) Set(v string) error { *l = append(*l, v); return nil }
 func adminCmd(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) int {
 	if len(args) >= 1 && (args[0] == "team" || args[0] == "member" || args[0] == "repo") {
 		return adminOrg(ctx, args, getenv, stdout, stderr)
+	}
+	if len(args) >= 1 && args[0] == "reproject" {
+		return adminReproject(ctx, args[1:], getenv, stdout, stderr)
 	}
 	if len(args) < 2 || args[0] != "token" {
 		fmt.Fprint(stderr, usage)
@@ -331,6 +337,40 @@ func schemaVersion(ctx context.Context, dsn string) (int, error) {
 	var v int
 	err = conn.QueryRow(ctx, `select coalesce(max(version), 0) from schema_migrations`).Scan(&v)
 	return v, err
+}
+
+// adminReproject refolds every task log, or those of --repo.
+func adminReproject(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) int {
+	var repo string
+	repoSet := false
+	cfg, pos, code := loadConfig("admin reproject", args, getenv, stderr, func(fs *flag.FlagSet) {
+		fs.Func("repo", "only the task logs of this repo key", func(v string) error {
+			repo, repoSet = v, true
+			return nil
+		})
+	})
+	if code != 0 {
+		return code
+	}
+	if len(pos) != 0 || (repoSet && repo == "") {
+		fmt.Fprint(stderr, usage)
+		return 2
+	}
+	fail := func(err error) int {
+		fmt.Fprintf(stderr, "rig-hq: %s\n", redact(err.Error(), cfg.DatabaseURL))
+		return 1
+	}
+	st, _, err := openStore(ctx, cfg)
+	if err != nil {
+		return fail(err)
+	}
+	defer st.Close()
+	n, err := admin.Reproject(ctx, st, projection.Folder(cfg.FinalStates), repo)
+	if err != nil {
+		return fail(err)
+	}
+	fmt.Fprintf(stdout, "reprojected %d tasks\n", n)
+	return 0
 }
 
 // orgArgs is the positional argument count of each `admin team|member|repo`

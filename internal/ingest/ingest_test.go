@@ -14,8 +14,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/AindriuB/rig-eventlog"
 	"github.com/AindriuB/rig-hq/internal/auth"
 	"github.com/AindriuB/rig-hq/internal/ingest"
+	"github.com/AindriuB/rig-hq/internal/projection"
 	"github.com/AindriuB/rig-hq/internal/store/postgres"
 	"github.com/AindriuB/rig-hq/internal/store/postgres/pgtest"
 	"github.com/jackc/pgx/v5"
@@ -148,6 +150,31 @@ func TestIngestAccepts(t *testing.T) {
 		if err := pool.QueryRow(ctx, q).Scan(&n); err != nil || n != 1 {
 			t.Fatalf("%s: %d %v", q, n, err)
 		}
+	}
+}
+
+func TestIngestFoldOncePerTask(t *testing.T) {
+	s := newStore(t)
+	var mu sync.Mutex
+	calls := 0
+	fold := func(e []eventlog.Event, d []string) (postgres.TaskRow, bool) {
+		mu.Lock()
+		calls++
+		mu.Unlock()
+		return projection.Fold(e, d)
+	}
+	srv := newServer(t, ingest.Deps{Store: s, Fold: fold}, writer)
+	r := post(t, srv, batch(
+		item("T1", ev(1, "T1", "created", created)),
+		item("T1", ev(2, "E2", "transition", `{"from":"new","to":"doing"}`)),
+		item("T2", ev(1, "T2", "created", created)),
+		item("", ev(1, "N1", "note", `{"text":"hi"}`)),
+	), nil)
+	if r.Status != 200 {
+		t.Fatalf("%d %s", r.Status, r.Body)
+	}
+	if calls != 2 {
+		t.Fatalf("fold calls %d, want 2", calls)
 	}
 }
 

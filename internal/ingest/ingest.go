@@ -47,12 +47,17 @@ type Deps struct {
 	Log       *slog.Logger
 	MaxBytes  int64
 	MaxEvents int
+	// Fold refolds a touched task log; nil means projection.Fold.
+	Fold postgres.FoldFunc
 }
 
 // Routes returns POST /v1/events behind the rig.events:write scope.
 func Routes(d Deps) []api.Route {
 	if d.Log == nil {
 		d.Log = slog.New(slog.DiscardHandler)
+	}
+	if d.Fold == nil {
+		d.Fold = projection.Fold
 	}
 	if d.MaxBytes <= 0 {
 		d.MaxBytes = defaultMaxBytes
@@ -235,7 +240,7 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	for _, t := range tasks {
-		if err := h.Store.RefreshTask(ctx, p.RealmID, src.Repo, t, projection.Fold); err != nil {
+		if err := h.Store.RefreshTask(ctx, p.RealmID, src.Repo, t, h.Fold); err != nil {
 			httpx.StoreError(w, h.Log, err)
 			return
 		}
