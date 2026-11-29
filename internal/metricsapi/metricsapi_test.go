@@ -583,3 +583,27 @@ func TestCachingAndScope(t *testing.T) {
 		})
 	}
 }
+
+// f-2638: ages are computed from a clock that moves within the second; the ETag must not.
+func TestStatesETagStableWithinSecond(t *testing.T) {
+	s := pgtest.New(t)
+	fold = projection.Folder(config.FinalStates{})
+	addTask(t, s, "r", "W", st("planned", day(1), "ann"), st("implementing", day(2), "ann"))
+	ticks := []time.Time{now.Add(100 * time.Millisecond), now.Add(900 * time.Millisecond)}
+	i := 0
+	mux := http.NewServeMux()
+	for _, r := range metricsapi.Routes(metricsapi.Deps{Store: s, Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Now: func() time.Time { c := ticks[i%len(ticks)]; i++; return c }}) {
+		mux.Handle(r.Pattern, r.Handler)
+	}
+	h := auth.Middleware(authn{})(mux)
+	rec, _ := do(t, h, "admin", "/v1/metrics/flow/states")
+	etag := rec.Header().Get("ETag")
+	if rec.Code != 200 || etag == "" {
+		t.Fatalf("%d %v", rec.Code, rec.Header())
+	}
+	again, _ := do(t, h, "admin", "/v1/metrics/flow/states", "If-None-Match", etag)
+	if again.Code != http.StatusNotModified {
+		t.Fatalf("revalidate %d", again.Code)
+	}
+}
