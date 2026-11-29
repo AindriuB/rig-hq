@@ -516,3 +516,146 @@ func projAppendB(b *testing.B, s *postgres.Store, evs ...eventlog.Event) {
 		b.Fatal(err)
 	}
 }
+
+func projCounters(t *testing.T, c *pgx.Conn) map[string]int64 {
+	t.Helper()
+	rows, err := c.Query(ctx, `select name, value from task_counters where realm_id=1 and repo_key='r' and task_id='T1'`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	out := map[string]int64{}
+	for rows.Next() {
+		var n string
+		var v int64
+		if err := rows.Scan(&n, &v); err != nil {
+			t.Fatal(err)
+		}
+		out[n] = v
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func TestCountersSchema(t *testing.T) {
+	s, c := projDB(t)
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := c.QueryRow(ctx, `select count(*) from pg_indexes where tablename='task_counters'
+		and indexname='task_counters_name_idx' and indexdef like '%(realm_id, name)%'`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("index %d %v", n, err)
+	}
+	if err := c.QueryRow(ctx, `select count(*) from information_schema.columns where table_name='task_counters'`).
+		Scan(&n); err != nil || n != 5 {
+		t.Fatalf("columns %d %v", n, err)
+	}
+}
+
+func TestCountersRows(t *testing.T) {
+	s, c := projDB(t)
+	projAppend(t, s, "d", projEv(1, "T1", "created", projCreated),
+		projEv(2, "C1", "count", `{"counter":"rounds","by":1}`),
+		projEv(3, "C2", "count", `{"counter":"rounds","by":1}`),
+		projEv(4, "C3", "count", `{"counter":"usage.claude-code.tokens.input","by":1200}`))
+	for i := 0; i < 2; i++ {
+		if err := s.RefreshTask(ctx, 1, "r", "T1", projection.Fold); err != nil {
+			t.Fatal(err)
+		}
+		want := map[string]int64{"rounds": 2, "usage.claude-code.tokens.input": 1200}
+		if got := projCounters(t, c); !reflect.DeepEqual(got, want) {
+			t.Fatalf("refresh %d: %v", i, got)
+		}
+	}
+	projAppend(t, s, "d", projEv(5, "C4", "count", `{"counter":"rounds","by":3}`))
+	if err := s.RefreshTask(ctx, 1, "r", "T1", projection.Fold); err != nil {
+		t.Fatal(err)
+	}
+	if got := projCounters(t, c); got["rounds"] != 5 || len(got) != 2 {
+		t.Fatalf("after append %v", got)
+	}
+}
+
+func TestCountersSkipped(t *testing.T) {
+	s, c := projDB(t)
+	projAppend(t, s, "d", projEv(5, "T1", "created", projCreated),
+		projEv(6, "C1", "count", `{"counter":"","by":1}`),
+		projEv(2, "C2", "count", `{"counter":"early","by":1}`),
+		projEv(7, "C3", "count", `"x"`),
+		projEv(8, "C4", "count", `{"counter":"ok","by":4}`))
+	if err := s.RefreshTask(ctx, 1, "r", "T1", projection.Fold); err != nil {
+		t.Fatal(err)
+	}
+	var evs []eventlog.Event
+	for _, e := range []eventlog.Event{projEv(5, "T1", "created", projCreated),
+		projEv(6, "C1", "count", `{"counter":"","by":1}`), projEv(2, "C2", "count", `{"counter":"early","by":1}`),
+		projEv(7, "C3", "count", `"x"`), projEv(8, "C4", "count", `{"counter":"ok","by":4}`)} {
+		evs = append(evs, e)
+	}
+	task, _, _, _ := eventlog.Fold(evs)
+	want := map[string]int64{}
+	for n, v := range task.Counters {
+		want[n] = int64(v)
+	}
+	if got := projCounters(t, c); !reflect.DeepEqual(got, want) || len(got) != 1 || got["ok"] != 4 {
+		t.Fatalf("rows %v fold %v", got, want)
+	}
+}
+
+func TestCountersNotATaskAndConcurrent(t *testing.T) {
+	s, c := projDB(t)
+	projAppend(t, s, "d", projEv(1, "T1", "created", projCreated),
+		projEv(2, "C1", "count", `{"counter":"rounds","by":1}`))
+	errs := make(chan error, 8)
+	for i := 0; i < 8; i++ {
+		go func() { errs <- s.RefreshTask(ctx, 1, "r", "T1", projection.Fold) }()
+	}
+	for i := 0; i < 8; i++ {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := projCounters(t, c); !reflect.DeepEqual(got, map[string]int64{"rounds": 1}) {
+		t.Fatalf("rows %v", got)
+	}
+	none := func([]eventlog.Event, []string) (postgres.TaskRow, bool) { return postgres.TaskRow{}, false }
+	if err := s.RefreshTask(ctx, 1, "r", "T1", none); err != nil {
+		t.Fatal(err)
+	}
+	if got := projCounters(t, c); len(got) != 0 {
+		t.Fatalf("rows after not-a-task %v", got)
+	}
+}
+
+func TestCountersShareTransaction(t *testing.T) {
+	s, c := projDB(t)
+	projAppend(t, s, "d", projEv(1, "T1", "created", projCreatedKit),
+		projEv(2, "C1", "count", `{"counter":"rounds","by":1}`))
+	if err := s.RefreshTask(ctx, 1, "r", "T1", projection.Fold); err != nil {
+		t.Fatal(err)
+	}
+	before := projTrans(t, c)
+	if _, err := c.Exec(ctx, `create function task_counters_fail() returns trigger language plpgsql as
+		$$ begin raise exception 'forced'; end $$`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Exec(ctx, `drop function if exists task_counters_fail() cascade`) })
+	if _, err := c.Exec(ctx, `create trigger task_counters_fail before insert or update on task_counters
+		for each row execute function task_counters_fail()`); err != nil {
+		t.Fatal(err)
+	}
+	projAppend(t, s, "d", projEv(3, "E3", "transition", projTr("planned", "implementing")),
+		projEv(4, "C2", "count", `{"counter":"rounds","by":1}`))
+	if err := s.RefreshTask(ctx, 1, "r", "T1", projection.Fold); err == nil {
+		t.Fatal("want error")
+	}
+	if got := projTrans(t, c); !reflect.DeepEqual(got, before) {
+		t.Fatalf("transitions changed %+v", got)
+	}
+	if got := projCounters(t, c); !reflect.DeepEqual(got, map[string]int64{"rounds": 1}) {
+		t.Fatalf("counters changed %v", got)
+	}
+}
