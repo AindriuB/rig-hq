@@ -50,11 +50,13 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version: '1.27.x'
+      - uses: sigstore/cosign-installer@v3
       - name: Build
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
@@ -69,18 +71,42 @@ jobs:
             done
           done
           (cd dist && sha256sum rig-hq-* rig-relay-* > SHA256SUMS)
+      - name: Sign SHA256SUMS
+        run: |
+          cosign sign-blob --yes --bundle dist/SHA256SUMS.sigstore.json dist/SHA256SUMS
+          cosign verify-blob \
+            --bundle dist/SHA256SUMS.sigstore.json \
+            --certificate-identity-regexp '^https://github.com/AindriuB/rig-hq/.github/workflows/release.yml@refs/tags/v' \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            dist/SHA256SUMS
       - name: Draft release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --draft --generate-notes
+          TAG: ${{ github.ref_name }}
+        run: |
+          if out=$(gh release view "$TAG" --json isDraft 2>&1); then
+            if [ "$(printf '%s' "$out" | jq -r .isDraft)" = true ]; then
+              gh release upload "$TAG" dist/* --clobber
+            else
+              echo "release $TAG is already published; refusing to edit it" >&2
+              exit 1
+            fi
+          elif printf '%s' "$out" | grep -qi 'not found'; then
+            gh release create "$TAG" dist/* --draft --generate-notes
+          else
+            echo "$out" >&2
+            exit 1
+          fi
   image:
     needs: [check-tag, test]
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
+      id-token: write
     steps:
       - uses: actions/checkout@v4
+      - uses: sigstore/cosign-installer@v3
       - name: Compute version
         id: v
         run: |
@@ -95,6 +121,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - uses: docker/build-push-action@v6
+        id: push
         with:
           context: .
           platforms: linux/amd64,linux/arm64
@@ -105,3 +132,11 @@ jobs:
             ghcr.io/aindriub/rig-hq:latest
           build-args: |
             VERSION=${{ steps.v.outputs.version }}
+      - name: Sign image
+        run: |
+          ref="ghcr.io/aindriub/rig-hq@${{ steps.push.outputs.digest }}"
+          cosign sign --yes "$ref"
+          cosign verify \
+            --certificate-identity-regexp '^https://github.com/AindriuB/rig-hq/.github/workflows/release.yml@refs/tags/v' \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            "$ref"
