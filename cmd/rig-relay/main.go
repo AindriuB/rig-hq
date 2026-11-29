@@ -12,14 +12,17 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/AindriuB/rig-hq/internal/relay"
 	"github.com/AindriuB/rig-hq/internal/relay/client"
+	"github.com/AindriuB/rig-hq/internal/relay/install"
 	"github.com/AindriuB/rig-hq/internal/relay/oidcdev"
 	"github.com/AindriuB/rig-hq/internal/relay/relayconf"
 	"github.com/AindriuB/rig-hq/internal/relay/secret"
@@ -40,6 +43,10 @@ commands:
                          store a credential; --token reads one line from stdin
   logout [--server URL] [--config FILE] [--store keychain|file] [--store-file PATH]
                          delete the stored credential
+  install --repo DIR [--interval D | --timer D] [--rig PATH] [--server URL]
+      [--config FILE] [--store keychain|file] [--store-file PATH]
+                         keep the relay running for DIR as a service (systemd user unit)
+  uninstall --repo DIR   remove that service; credentials and cursors stay
   version                print the version
 `
 
@@ -69,6 +76,10 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdin i
 		return loginCmd(ctx, args[1:], getenv, stdin, stderr)
 	case "logout":
 		return logoutCmd(ctx, args[1:], getenv, stdout, stderr)
+	case "install":
+		return installCmd(ctx, args[1:], getenv, stdout, stderr)
+	case "uninstall":
+		return uninstallCmd(ctx, args[1:], getenv, stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "rig-relay: unknown command %q\n\n%s", args[0], usage)
 		return 2
@@ -497,5 +508,155 @@ func logoutCmd(ctx context.Context, args []string, getenv func(string) string, s
 		return 1
 	}
 	fmt.Fprintf(stdout, "logged out of %s\n", cfg.Server)
+	return 0
+}
+
+// installGOOS and lingerDir are variables so tests can stand in for another
+// platform and keep the real /var/lib/systemd/linger out of the result.
+var (
+	installGOOS = runtime.GOOS
+	lingerDir   = "/var/lib/systemd/linger"
+)
+
+func installCmd(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) int {
+	fs := newFlags("install", stderr)
+	var c common
+	c.register(fs)
+	repo := fs.String("repo", "", "the clone to relay")
+	rigBin := fs.String("rig", "", "path to the rig binary")
+	interval := fs.String("interval", "", "time between scans (loop mode)")
+	timer := fs.String("timer", "", "run once every D with a timer instead of a loop")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	usageErr := func(format string, a ...any) int {
+		fmt.Fprintf(stderr, "rig-relay: install: "+format+"\n", a...)
+		return 2
+	}
+	fail := func(format string, a ...any) int {
+		fmt.Fprintf(stderr, "rig-relay: "+format+"\n", a...)
+		return 1
+	}
+	switch {
+	case fs.NArg() > 0:
+		return usageErr("unexpected argument %q", fs.Arg(0))
+	case *repo == "":
+		return usageErr("--repo is required")
+	case *timer != "" && *interval != "":
+		return usageErr("give --timer or --interval, not both")
+	}
+	var timerD time.Duration
+	if *timer != "" {
+		d, err := time.ParseDuration(*timer)
+		if err != nil {
+			return usageErr("--timer: %v", err)
+		}
+		if d < time.Minute {
+			return usageErr("--timer must be at least 1m")
+		}
+		timerD = d
+	}
+	plat, err := install.For(installGOOS)
+	if err != nil {
+		return fail("%v", err)
+	}
+	absRepo, err := install.CanonicalRepo(*repo)
+	if err != nil {
+		return fail("install: --repo: %v", err)
+	}
+	cfg, code := loadConf(c, relayconf.Overrides{Rig: *rigBin, Interval: *interval}, getenv, stderr)
+	if code != 0 {
+		return code
+	}
+	st, err := openStore(cfg)
+	if err != nil {
+		if cfg.Store != "file" {
+			return fail("install: open credential store: %v; use --store file", err)
+		}
+		return fail("install: open credential store: %v", err)
+	}
+	if _, err := st.Get(ctx, cfg.Server); errors.Is(err, secret.ErrNotFound) {
+		return fail("install: not logged in to %s; run rig-relay login first", cfg.Server)
+	} else if err != nil {
+		if cfg.Store != "file" {
+			return fail("install: read credential for %s: %v; use --store file", cfg.Server, err)
+		}
+		return fail("install: read credential for %s: %v", cfg.Server, err)
+	}
+	// The unit carries the resolved configuration as explicit flags, so it never
+	// depends on this shell's environment or XDG directories.
+	var rigPath string
+	if *rigBin != "" {
+		rigPath, err = filepath.Abs(*rigBin)
+		if err != nil {
+			return fail("install: --rig: %v", err)
+		}
+	} else if rigPath, err = exec.LookPath(cfg.Rig); err != nil {
+		return fail("rig not found in PATH; pass --rig")
+	} else if rigPath, err = filepath.Abs(rigPath); err != nil {
+		return fail("install: %v", err)
+	}
+	self, err := os.Executable()
+	if err == nil {
+		self, err = filepath.EvalSymlinks(self)
+	}
+	if err != nil {
+		return fail("install: locate rig-relay: %v", err)
+	}
+	cfgPath := c.config
+	if cfgPath == "" {
+		if d, derr := relayconf.DefaultPath(); derr == nil {
+			cfgPath = d
+		}
+	}
+	if cfgPath, err = canonicalPath(cfgPath); err != nil {
+		return fail("install: --config: %v", err)
+	}
+	spec := install.Spec{
+		Repo: absRepo, RigRelay: self, Rig: rigPath, Path: getenv("PATH"),
+		Timer: timerD, Server: cfg.Server, Config: cfgPath, Store: cfg.Store,
+	}
+	if timerD == 0 {
+		spec.Interval = cfg.Interval.String()
+	}
+	if cfg.Store == "file" {
+		spec.StoreFile = cfg.StoreFile
+	}
+	env := install.Env{Getenv: getenv, Stdout: stdout, Stderr: stderr, LingerDir: lingerDir}
+	if err := plat.Install(ctx, spec, env); err != nil {
+		return fail("install: %v", err)
+	}
+	return 0
+}
+
+func uninstallCmd(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) int {
+	fs := newFlags("uninstall", stderr)
+	repo := fs.String("repo", "", "the clone to stop relaying")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "rig-relay: uninstall: unexpected argument %q\n", fs.Arg(0))
+		return 2
+	}
+	if *repo == "" {
+		fmt.Fprintln(stderr, "rig-relay: uninstall: --repo is required")
+		return 2
+	}
+	plat, err := install.For(installGOOS)
+	if err != nil {
+		fmt.Fprintf(stderr, "rig-relay: %v\n", err)
+		return 1
+	}
+	absRepo, err := install.AbsRepo(*repo)
+	if err != nil {
+		fmt.Fprintf(stderr, "rig-relay: uninstall: --repo: %v\n", err)
+		return 1
+	}
+	env := install.Env{Getenv: getenv, Stdout: stdout, Stderr: stderr, LingerDir: lingerDir}
+	if err := plat.Uninstall(ctx, absRepo, env); err != nil {
+		fmt.Fprintf(stderr, "rig-relay: uninstall: %v\n", err)
+		return 1
+	}
 	return 0
 }
