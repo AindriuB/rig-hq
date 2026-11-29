@@ -21,9 +21,20 @@ func TestParseTTL(t *testing.T) {
 			t.Errorf("%q: %v %v", in, got, err)
 		}
 	}
-	for _, in := range []string{"x", "d", "1.5d", "-"} {
+	for _, in := range []string{"x", "d", "1.5d", "-", "400d"} {
 		if _, err := ParseTTL(in); err == nil {
 			t.Errorf("%q accepted", in)
+		}
+	}
+}
+
+func TestParseTTLBoundsDays(t *testing.T) {
+	if got, err := ParseTTL("366d"); err != nil || got != builtin.MaxTTL {
+		t.Fatalf("366d: %v %v", got, err)
+	}
+	for _, in := range []string{"367d", "213505d", "2147483647d"} {
+		if d, err := ParseTTL(in); err == nil {
+			t.Errorf("%q accepted as %v", in, d)
 		}
 	}
 }

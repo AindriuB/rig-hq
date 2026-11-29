@@ -90,7 +90,7 @@ func ShowTeam(ctx context.Context, s OrgStore, name string) (postgres.Team, erro
 }
 
 // orgChange runs op, turning a missing team into a message that names it.
-func orgChange(ctx context.Context, s OrgStore, team string, op func() error) error {
+func orgChange(ctx context.Context, s OrgStore, team, what string, op func() error) error {
 	err := op()
 	if !errors.Is(err, postgres.ErrNotFound) {
 		return err
@@ -98,7 +98,10 @@ func orgChange(ctx context.Context, s OrgStore, team string, op func() error) er
 	if _, serr := ShowTeam(ctx, s, team); serr != nil {
 		return serr
 	}
-	return errors.New("not a member or not mapped: nothing to remove")
+	if what == "" {
+		return err
+	}
+	return fmt.Errorf("%s: nothing to remove", what)
 }
 
 // AddMember adds subject to team.
@@ -106,12 +109,12 @@ func AddMember(ctx context.Context, s OrgStore, team, subject string) error {
 	if err := ValidSubject(subject); err != nil {
 		return err
 	}
-	return orgChange(ctx, s, team, func() error { return s.AddMember(ctx, auth.DefaultRealmID, team, subject) })
+	return orgChange(ctx, s, team, "", func() error { return s.AddMember(ctx, auth.DefaultRealmID, team, subject) })
 }
 
 // RemoveMember removes subject from team.
 func RemoveMember(ctx context.Context, s OrgStore, team, subject string) error {
-	return orgChange(ctx, s, team, func() error { return s.RemoveMember(ctx, auth.DefaultRealmID, team, subject) })
+	return orgChange(ctx, s, team, fmt.Sprintf("%q is not a member of team %s", subject, team), func() error { return s.RemoveMember(ctx, auth.DefaultRealmID, team, subject) })
 }
 
 // MapRepo maps a repo key to team.
@@ -119,7 +122,7 @@ func MapRepo(ctx context.Context, s OrgStore, team, key string) error {
 	if err := repokey.Valid(key); err != nil {
 		return err
 	}
-	return orgChange(ctx, s, team, func() error { return s.MapRepo(ctx, auth.DefaultRealmID, team, key) })
+	return orgChange(ctx, s, team, "", func() error { return s.MapRepo(ctx, auth.DefaultRealmID, team, key) })
 }
 
 // UnmapRepo removes a repo mapping from team.
@@ -127,5 +130,5 @@ func UnmapRepo(ctx context.Context, s OrgStore, team, key string) error {
 	if err := repokey.Valid(key); err != nil {
 		return err
 	}
-	return orgChange(ctx, s, team, func() error { return s.UnmapRepo(ctx, auth.DefaultRealmID, team, key) })
+	return orgChange(ctx, s, team, fmt.Sprintf("repo %q is not mapped to team %s", key, team), func() error { return s.UnmapRepo(ctx, auth.DefaultRealmID, team, key) })
 }

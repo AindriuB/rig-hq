@@ -4,6 +4,8 @@ import (
 	"context"
 	"strings"
 	"testing"
+
+	"github.com/AindriuB/rig-hq/internal/store/postgres/pgtest"
 )
 
 func TestTeamNameRule(t *testing.T) {
@@ -32,5 +34,21 @@ func TestValidSubject(t *testing.T) {
 		if err := ValidSubject(s); err == nil {
 			t.Errorf("%q accepted", s)
 		}
+	}
+}
+
+func TestRemovalMessagesNameSubjectRepoAndTeam(t *testing.T) {
+	s := pgtest.New(t)
+	ctx := context.Background()
+	if err := CreateTeam(ctx, s, "core"); err != nil {
+		t.Fatal(err)
+	}
+	err := RemoveMember(ctx, s, "core", "ann@example.com")
+	if err == nil || err.Error() != `"ann@example.com" is not a member of team core: nothing to remove` {
+		t.Fatalf("member: %v", err)
+	}
+	err = UnmapRepo(ctx, s, "core", "example.com/x")
+	if err == nil || err.Error() != `repo "example.com/x" is not mapped to team core: nothing to remove` {
+		t.Fatalf("repo: %v", err)
 	}
 }

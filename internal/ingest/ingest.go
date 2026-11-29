@@ -315,6 +315,9 @@ func checkEvent(i int, task taskField, raw json.RawMessage, ev *eventlog.Event) 
 		errs = append(errs, eventError{Index: i, ID: clip(ev.ID), Field: field, Reason: reason})
 	}
 	if err := json.Unmarshal(raw, ev); err != nil {
+		if task.Null {
+			add("task", "must not be null")
+		}
 		field := "event"
 		var ute *json.UnmarshalTypeError
 		if errors.As(err, &ute) && ute.Field != "" {
@@ -322,6 +325,9 @@ func checkEvent(i int, task taskField, raw json.RawMessage, ev *eventlog.Event) 
 		}
 		add(field, "does not decode as a rig event")
 		return errs
+	}
+	if task.Null {
+		add("task", "must not be null")
 	}
 	text := func(field, s string, min, max int) {
 		switch {
@@ -336,9 +342,6 @@ func checkEvent(i int, task taskField, raw json.RawMessage, ev *eventlog.Event) 
 	text("id", ev.ID, 1, 128)
 	text("kind", ev.Kind, 1, 128)
 	text("actor", ev.Actor, 0, 1024)
-	if task.Null {
-		add("task", "must not be null")
-	}
 	text("task", task.V, 0, 128)
 	if ev.Seq < 1 || ev.Seq > maxInt4 {
 		add("seq", "is outside 1..2147483647")

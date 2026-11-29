@@ -118,3 +118,17 @@ func TestMissingFile(t *testing.T) {
 		t.Fatal("expected error")
 	}
 }
+
+func TestTrailingData(t *testing.T) {
+	for _, body := range []string{`{"listen":":1"}{"bogus":1}`, `{"listen":":1"} garbage`} {
+		p := write(t, body)
+		_, err := Load(p, env(nil))
+		if err == nil || !strings.Contains(err.Error(), p) {
+			t.Errorf("%q: %v", body, err)
+		}
+	}
+	c, err := Load(write(t, "{\"listen\":\":1\"}\n \t\n"), env(nil))
+	if err != nil || c.Listen != ":1" {
+		t.Fatalf("%+v %v", c, err)
+	}
+}

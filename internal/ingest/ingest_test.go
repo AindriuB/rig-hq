@@ -549,7 +549,7 @@ func TestIngestNullTask(t *testing.T) {
 		t.Fatalf("errors %v", errs)
 	}
 	e := errs[0].(map[string]any)
-	if e["index"] != float64(1) || e["field"] != "task" {
+	if e["index"] != float64(1) || e["id"] != "E2" || e["field"] != "task" {
 		t.Fatalf("error %v", e)
 	}
 	if n := count(t, s); n != 0 {
@@ -569,5 +569,23 @@ func TestIngestAbsentTask(t *testing.T) {
 	notes, err := s.TaskEvents(ctx, 1, repo, "")
 	if err != nil || len(notes) != 1 {
 		t.Fatalf("notes %v err %v", notes, err)
+	}
+}
+
+func TestIngestNullTaskAndBadEvent(t *testing.T) {
+	s := newStore(t)
+	srv := newServer(t, ingest.Deps{Store: s}, writer)
+	r := post(t, srv, batch(`{"task":null,"event":{"seq":"x"}}`), nil)
+	assertProblem(t, r, 422, "INVALID_EVENTS")
+	errs := r.json(t)["errors"].([]any)
+	fields := map[any]bool{}
+	for _, e := range errs {
+		fields[e.(map[string]any)["field"]] = true
+	}
+	if len(errs) != 2 || !fields["task"] || !fields["seq"] {
+		t.Fatalf("errors %v", errs)
+	}
+	if n := count(t, s); n != 0 {
+		t.Fatalf("%d events written", n)
 	}
 }
