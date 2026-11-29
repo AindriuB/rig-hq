@@ -48,13 +48,13 @@ type fileConfig struct {
 	MaxBytes  *int    `json:"maxBytes"`
 }
 
-// DefaultPath is <UserConfigDir>/righq-relay/config.json.
+// DefaultPath is <UserConfigDir>/rig-relay/config.json.
 func DefaultPath() (string, error) {
 	d, err := os.UserConfigDir()
 	if err != nil {
 		return "", fmt.Errorf("locate user config dir: %w", err)
 	}
-	return filepath.Join(d, "righq-relay", "config.json"), nil
+	return filepath.Join(d, "rig-relay", "config.json"), nil
 }
 
 // Load resolves the configuration: o, then environment, then the file at path,

@@ -225,7 +225,7 @@ func TestUnauthorizedAbortsWithLoginHint(t *testing.T) {
 	if r.loop.Run(context.Background()) != 1 || r.st.commits != 0 || r.st.aborts != 1 {
 		t.Fatalf("commits %d aborts %d", r.st.commits, r.st.aborts)
 	}
-	if !strings.Contains(r.logs.String(), "token refused; run righq-relay login") {
+	if !strings.Contains(r.logs.String(), "token refused; run rig-relay login") {
 		t.Fatal(r.logs.String())
 	}
 }

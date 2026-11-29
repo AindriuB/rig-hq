@@ -35,7 +35,7 @@ func TestOpenDirs(t *testing.T) {
 	if m := mode(t, a.Path()); m != 0o700 {
 		t.Fatalf("dir mode %o", m)
 	}
-	if m := mode(t, filepath.Join(c, "righq-relay")); m != 0o700 {
+	if m := mode(t, filepath.Join(c, "rig-relay")); m != 0o700 {
 		t.Fatalf("root mode %o", m)
 	}
 	if b, _ := os.ReadFile(filepath.Join(a.Path(), "server")); string(b) != url {
@@ -69,7 +69,7 @@ func TestCloneID(t *testing.T) {
 			t.Fatalf("id changed: %q vs %q", got, id)
 		}
 	}
-	if m := mode(t, filepath.Join(c, "righq-relay", "clone-id")); m != 0o600 {
+	if m := mode(t, filepath.Join(c, "rig-relay", "clone-id")); m != 0o600 {
 		t.Fatalf("mode %o", m)
 	}
 }

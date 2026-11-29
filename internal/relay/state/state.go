@@ -19,13 +19,13 @@ var ErrLocked = errors.New("relay state: locked by another process")
 
 // Dir is the state directory for one server URL within one clone.
 type Dir struct {
-	root string // <commonDir>/righq-relay
+	root string // <commonDir>/rig-relay
 	dir  string // <root>/<hash>
 }
 
 // Open creates the state directories (mode 0700) and records the server URL.
 func Open(commonDir, serverURL string) (*Dir, error) {
-	root := filepath.Join(commonDir, "righq-relay")
+	root := filepath.Join(commonDir, "rig-relay")
 	sum := sha256.Sum256([]byte(serverURL))
 	dir := filepath.Join(root, hex.EncodeToString(sum[:])[:16])
 	for _, p := range []string{root, dir} {

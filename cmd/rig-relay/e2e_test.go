@@ -122,21 +122,21 @@ func TestRelayEndToEnd(t *testing.T) {
 
 	bin := t.TempDir()
 	home := t.TempDir()
-	for name, pkg := range map[string]string{"righq": "github.com/AindriuB/rig-hq/cmd/righq", "righq-relay": "github.com/AindriuB/rig-hq/cmd/righq-relay"} {
+	for name, pkg := range map[string]string{"rig-hq": "github.com/AindriuB/rig-hq/cmd/rig-hq", "rig-relay": "github.com/AindriuB/rig-hq/cmd/rig-relay"} {
 		e2eRun(t, os.Environ(), "", "", "go", "build", "-o", filepath.Join(bin, name), pkg)
 	}
-	righq, relay := filepath.Join(bin, "righq"), filepath.Join(bin, "righq-relay")
+	hq, relay := filepath.Join(bin, "rig-hq"), filepath.Join(bin, "rig-relay")
 
 	base := append(os.Environ(), "HOME="+home, "XDG_CONFIG_HOME="+filepath.Join(home, "cfg"),
 		"GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null", "RIG_WORKFLOW=basic")
 	srvEnv := append(append([]string{}, base...), "RIGHQ_DATABASE_URL="+dsn)
 
-	e2eRun(t, srvEnv, "", "", righq, "migrate")
-	e2eRun(t, srvEnv, "", "", righq, "admin", "team", "create", "demo")
-	e2eRun(t, srvEnv, "", "", righq, "admin", "repo", "map", "demo", e2eRepo)
-	e2eRun(t, srvEnv, "", "", righq, "admin", "member", "add", "demo", "dev")
+	e2eRun(t, srvEnv, "", "", hq, "migrate")
+	e2eRun(t, srvEnv, "", "", hq, "admin", "team", "create", "demo")
+	e2eRun(t, srvEnv, "", "", hq, "admin", "repo", "map", "demo", e2eRepo)
+	e2eRun(t, srvEnv, "", "", hq, "admin", "member", "add", "demo", "dev")
 	tokenOf := func(scope string) string {
-		return strings.SplitN(e2eRun(t, srvEnv, "", "", righq, "admin", "token", "create", "--subject", "dev", "--scope", scope), "\n", 2)[0]
+		return strings.SplitN(e2eRun(t, srvEnv, "", "", hq, "admin", "token", "create", "--subject", "dev", "--scope", scope), "\n", 2)[0]
 	}
 	write, read := tokenOf("rig.events:write"), tokenOf("rig.read")
 
@@ -147,7 +147,7 @@ func TestRelayEndToEnd(t *testing.T) {
 	addr := l.Addr().String()
 	l.Close()
 	var logs bytes.Buffer
-	srv := exec.Command(righq, "serve")
+	srv := exec.Command(hq, "serve")
 	srv.Env = append(append([]string{}, srvEnv...), "RIGHQ_LISTEN="+addr)
 	srv.Stdout, srv.Stderr = &logs, &logs
 	if err := srv.Start(); err != nil {
@@ -170,7 +170,7 @@ func TestRelayEndToEnd(t *testing.T) {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("righq never served: %s", logs.String())
+			t.Fatalf("rig-hq never served: %s", logs.String())
 		}
 	}
 
@@ -244,7 +244,7 @@ func TestRelayEndToEnd(t *testing.T) {
 	feed(len(all) + 1)
 
 	// AC5: forgetting the cursor replays everything; every event is a duplicate.
-	cursors, _ := filepath.Glob(filepath.Join(clone, ".git", "righq-relay", "*", "cursor"))
+	cursors, _ := filepath.Glob(filepath.Join(clone, ".git", "rig-relay", "*", "cursor"))
 	if len(cursors) != 1 {
 		t.Fatalf("want one committed cursor, found %v", cursors)
 	}

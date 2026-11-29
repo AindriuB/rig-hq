@@ -1,7 +1,7 @@
-# Overlay: a second righq node on the same database.
+# Overlay: a second rig-hq node on the same database.
 #   docker compose -f compose.yaml -f compose.multinode.yaml up -d
 services:
-  righq-b:
+  rig-hq-b:
     image: ghcr.io/aindriub/rig-hq:${RIGHQ_VERSION:-dev}
     build:
       context: .

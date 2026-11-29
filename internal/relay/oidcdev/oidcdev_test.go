@@ -230,7 +230,7 @@ func TestInvalidGrantSaysLoginAgain(t *testing.T) {
 	}
 	s := NewSource(f.cfg(), Tokens{Access: "A0", Refresh: "R0"}, nil)
 	err := s.Refresh(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "righq-relay login") {
+	if err == nil || !strings.Contains(err.Error(), "rig-relay login") {
 		t.Fatalf("err=%v", err)
 	}
 }

@@ -224,7 +224,7 @@ func TestComposeStack(t *testing.T) {
 	waitReady(t, b)
 
 	// AC3
-	for _, svc := range []string{"righq", "righq-b"} {
+	for _, svc := range []string{"rig-hq", "rig-hq-b"} {
 		if out := strings.TrimSpace(dc("port", svc, "8080")); !strings.HasPrefix(out, "127.0.0.1:") {
 			t.Errorf("%s published on %q, want 127.0.0.1:", svc, out)
 		}
@@ -232,7 +232,7 @@ func TestComposeStack(t *testing.T) {
 
 	// AC4
 	admin := func(args ...string) string {
-		return dc(append([]string{"exec", "-T", "righq", "/righq", "admin"}, args...)...)
+		return dc(append([]string{"exec", "-T", "rig-hq", "/rig-hq", "admin"}, args...)...)
 	}
 	admin("team", "create", "a")
 	admin("repo", "map", "a", repoKey)

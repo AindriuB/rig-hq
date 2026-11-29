@@ -250,7 +250,7 @@ func (s *Source) Refresh(ctx context.Context) error {
 
 func (s *Source) refreshLocked(ctx context.Context) error {
 	if s.t.Refresh == "" {
-		return errors.New("oidcdev: no refresh token; run `righq-relay login` again")
+		return errors.New("oidcdev: no refresh token; run `rig-relay login` again")
 	}
 	if s.ep == nil {
 		ep, err := discover(ctx, s.cfg)
@@ -270,7 +270,7 @@ func (s *Source) refreshLocked(ctx context.Context) error {
 	switch tr.Error {
 	case "":
 	case "invalid_grant":
-		return errors.New("oidcdev: refresh token rejected (invalid_grant); run `righq-relay login` again")
+		return errors.New("oidcdev: refresh token rejected (invalid_grant); run `rig-relay login` again")
 	default:
 		return fmt.Errorf("oidcdev: refresh failed: %s", tr.Error)
 	}

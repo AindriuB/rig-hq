@@ -225,7 +225,7 @@ func (l *Loop) flush(ctx context.Context, p *pending) outcome {
 				backoff = maxBackoff
 			}
 		case client.Unauthorized:
-			l.Log.Error("token refused; run righq-relay login", "err", ce)
+			l.Log.Error("token refused; run rig-relay login", "err", ce)
 			return fatal
 		default:
 			l.logRejected(ce, p.ids)

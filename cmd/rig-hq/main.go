@@ -1,4 +1,4 @@
-// Command righq is the rig-hq server.
+// Command rig-hq is the rig-hq server.
 package main
 
 import (
@@ -34,7 +34,7 @@ import (
 
 var version = "dev"
 
-const usage = `usage: righq <command>
+const usage = `usage: rig-hq <command>
 
 commands:
   serve [--config FILE]  run the server
@@ -83,7 +83,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 	case "admin":
 		return adminCmd(ctx, args[1:], getenv, stdout, stderr)
 	default:
-		fmt.Fprintf(stderr, "righq: unknown command %q\n\n%s", args[0], usage)
+		fmt.Fprintf(stderr, "rig-hq: unknown command %q\n\n%s", args[0], usage)
 		return 2
 	}
 }
@@ -102,11 +102,11 @@ func loadConfig(name string, args []string, getenv func(string) string, stderr i
 	}
 	cfg, err := config.Load(*path, getenv)
 	if err != nil {
-		fmt.Fprintf(stderr, "righq: %v\n", err)
+		fmt.Fprintf(stderr, "rig-hq: %v\n", err)
 		return config.Config{}, nil, 1
 	}
 	if cfg.DatabaseURL == "" {
-		fmt.Fprintln(stderr, "righq: database_url is required: set RIGHQ_DATABASE_URL")
+		fmt.Fprintln(stderr, "rig-hq: database_url is required: set RIGHQ_DATABASE_URL")
 		return config.Config{}, nil, 2
 	}
 	return cfg, fs.Args(), 0
@@ -226,13 +226,13 @@ func migrate(ctx context.Context, args []string, getenv func(string) string, std
 	}
 	st, code, err := openStore(ctx, cfg)
 	if err != nil {
-		fmt.Fprintf(stderr, "righq: %v\n", err)
+		fmt.Fprintf(stderr, "rig-hq: %v\n", err)
 		return code
 	}
 	defer st.Close()
 	v, err := schemaVersion(ctx, cfg.DatabaseURL)
 	if err != nil {
-		fmt.Fprintf(stderr, "righq: %s\n", redact(err.Error(), cfg.DatabaseURL))
+		fmt.Fprintf(stderr, "rig-hq: %s\n", redact(err.Error(), cfg.DatabaseURL))
 		return 1
 	}
 	fmt.Fprintf(stdout, "migrations up to date (version %d)\n", v)
@@ -260,7 +260,7 @@ func adminCmd(ctx context.Context, args []string, getenv func(string) string, st
 	switch sub {
 	case "create", "list", "revoke":
 	default:
-		fmt.Fprintf(stderr, "righq: unknown admin token command %q\n\n%s", sub, usage)
+		fmt.Fprintf(stderr, "rig-hq: unknown admin token command %q\n\n%s", sub, usage)
 		return 2
 	}
 	cfg, pos, code := loadConfig("admin token "+sub, rest, getenv, stderr, func(fs *flag.FlagSet) {
@@ -275,7 +275,7 @@ func adminCmd(ctx context.Context, args []string, getenv func(string) string, st
 		return code
 	}
 	fail := func(err error) int {
-		fmt.Fprintf(stderr, "righq: %s\n", redact(err.Error(), cfg.DatabaseURL))
+		fmt.Fprintf(stderr, "rig-hq: %s\n", redact(err.Error(), cfg.DatabaseURL))
 		return 1
 	}
 	if (sub == "revoke" && len(pos) != 1) || (sub != "revoke" && len(pos) != 0) {
@@ -348,7 +348,7 @@ func adminOrg(ctx context.Context, args []string, getenv func(string) string, st
 	name := args[0] + " " + args[1]
 	want, ok := orgArgs[name]
 	if !ok {
-		fmt.Fprintf(stderr, "righq: unknown admin %s command %q\n\n%s", args[0], args[1], usage)
+		fmt.Fprintf(stderr, "rig-hq: unknown admin %s command %q\n\n%s", args[0], args[1], usage)
 		return 2
 	}
 	cfg, pos, code := loadConfig("admin "+name, args[2:], getenv, stderr, nil)
@@ -360,7 +360,7 @@ func adminOrg(ctx context.Context, args []string, getenv func(string) string, st
 		return 2
 	}
 	fail := func(err error) int {
-		fmt.Fprintf(stderr, "righq: %s\n", redact(err.Error(), cfg.DatabaseURL))
+		fmt.Fprintf(stderr, "rig-hq: %s\n", redact(err.Error(), cfg.DatabaseURL))
 		return 1
 	}
 	st, _, err := openStore(ctx, cfg)

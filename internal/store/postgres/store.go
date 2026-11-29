@@ -1,4 +1,4 @@
-// Package postgres is righq's Postgres layer: embedded migrations, rig events
+// Package postgres is rig-hq's Postgres layer: embedded migrations, rig events
 // stored verbatim, and builtin token records.
 package postgres
 

@@ -1,4 +1,4 @@
-// Package builtin implements righq's builtin auth mode: random, scoped,
+// Package builtin implements rig-hq's builtin auth mode: random, scoped,
 // expiring personal access tokens stored only as a hash.
 package builtin
 
