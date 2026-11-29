@@ -1251,7 +1251,8 @@
     "securitySchemes": {
       "bearer": {
         "type": "http",
-        "scheme": "bearer"
+        "scheme": "bearer",
+        "description": "Bearer token with one or more scopes. rig.events:write posts events. rig.read reads every GET route, limited to the caller's teams. rig.read:org grants nothing alone; together with rig.read it widens reads to all teams. rig.admin reads all teams. rig.cost:read is reserved for future cost endpoints, is never implied by a read scope, and no route uses it yet."
       }
     },
     "schemas": {

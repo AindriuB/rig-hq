@@ -140,3 +140,9 @@ func TestUnavailableRetryAfter(t *testing.T) {
 		t.Fatalf("%d %v", w.Code, w.Header())
 	}
 }
+
+func TestScopeNamesOrgCost(t *testing.T) {
+	if ScopeReadOrg != "rig.read:org" || ScopeCostRead != "rig.cost:read" {
+		t.Fatal(ScopeReadOrg, ScopeCostRead)
+	}
+}
