@@ -445,9 +445,8 @@ func TestTransitionsConcurrent(t *testing.T) {
 	}
 }
 
-// BenchmarkRefreshTask refreshes one log of 1 created, 200 transitions and 299
-// field events.
-func BenchmarkRefreshTask(b *testing.B) {
+// benchLog appends a log of 1 created, 200 transitions and 299 field events.
+func benchLog(b *testing.B) *postgres.Store {
 	s := pgtest.New(b)
 	evs := []eventlog.Event{projEv(1, "T1", "created", projCreated)}
 	for i := 0; i < 200; i++ {
@@ -469,10 +468,51 @@ func BenchmarkRefreshTask(b *testing.B) {
 	if _, _, err := s.AppendEvents(ctx, 1, recs); err != nil {
 		b.Fatal(err)
 	}
+	return s
+}
+
+// BenchmarkRefreshTask refreshes one log of 1 created, 200 transitions and 299
+// field events.
+func BenchmarkRefreshTask(b *testing.B) {
+	s := benchLog(b)
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		if err := s.RefreshTask(ctx, 1, "r", "T1", projection.Fold); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+// BenchmarkRefreshTaskAppend appends one transition and one count event
+// (untimed) before each timed refresh, so every refresh also writes new rows.
+func BenchmarkRefreshTaskAppend(b *testing.B) {
+	s := benchLog(b)
+	if err := s.RefreshTask(ctx, 1, "r", "T1", projection.Fold); err != nil {
+		b.Fatal(err)
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		from, to := "new", "doing"
+		if i%2 == 1 {
+			from, to = to, from
+		}
+		projAppendB(b, s,
+			projEv(600+2*i, fmt.Sprintf("A%06d", 2*i), "transition", fmt.Sprintf(`{"from":%q,"to":%q}`, from, to)),
+			projEv(601+2*i, fmt.Sprintf("A%06d", 2*i+1), "count", fmt.Sprintf(`{"counter":"c%d","by":1}`, i%5)))
+		b.StartTimer()
+		if err := s.RefreshTask(ctx, 1, "r", "T1", projection.Fold); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func projAppendB(b *testing.B, s *postgres.Store, evs ...eventlog.Event) {
+	var recs []postgres.EventRecord
+	for _, e := range evs {
+		recs = append(recs, postgres.EventRecord{RepoKey: "r", TaskID: "T1", CloneID: "c", Developer: "d", Event: e})
+	}
+	if _, _, err := s.AppendEvents(ctx, 1, recs); err != nil {
+		b.Fatal(err)
 	}
 }
