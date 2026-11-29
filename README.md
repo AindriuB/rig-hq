@@ -83,3 +83,15 @@ JSON `null` task in an ingest item is a 422 `INVALID_EVENTS`.
 server-sent events, starting live at the feed head. Each frame's `id` is the feed
 cursor; reconnect with `Last-Event-ID` to resume without gaps, on any node. A
 stream ends after at most 15 minutes and on server shutdown.
+
+## Install / releases
+
+Releases come from annotated `vX.Y.Z` tags on `main`. A tag push runs the
+tests, then builds and publishes the artefacts below.
+
+- Binaries: the draft GitHub release for the tag (published by hand) carries
+  `rig-hq-<os>-<arch>` and `rig-relay-<os>-<arch>` for linux/amd64,
+  linux/arm64, darwin/amd64, darwin/arm64 and windows/amd64 (`.exe` on
+  Windows), plus `SHA256SUMS`. Verify with `sha256sum -c SHA256SUMS`.
+- Image: `ghcr.io/aindriub/rig-hq:<version>` (also `:<major>.<minor>` and
+  `:latest`), for linux/amd64 and linux/arm64.
