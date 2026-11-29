@@ -87,11 +87,28 @@ stream ends after at most 15 minutes and on server shutdown.
 ## Install / releases
 
 Releases come from annotated `vX.Y.Z` tags on `main`. A tag push runs the
-tests, then builds and publishes the artefacts below.
+tests, then builds the artefacts below: the binaries and `SHA256SUMS` go to a
+draft GitHub release (published by hand), and the image is pushed to ghcr.io.
+Re-running a failed job updates the draft; a published release is never edited.
 
 - Binaries: the draft GitHub release for the tag (published by hand) carries
   `rig-hq-<os>-<arch>` and `rig-relay-<os>-<arch>` for linux/amd64,
   linux/arm64, darwin/amd64, darwin/arm64 and windows/amd64 (`.exe` on
   Windows), plus `SHA256SUMS`. Verify with `sha256sum -c SHA256SUMS`.
+  `SHA256SUMS.sigstore.json` is its cosign keyless bundle:
+
+  ```
+  cosign verify-blob --bundle SHA256SUMS.sigstore.json \
+    --certificate-identity-regexp '^https://github.com/AindriuB/rig-hq/.github/workflows/release.yml@refs/tags/v' \
+    --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+    SHA256SUMS
+  ```
 - Image: `ghcr.io/aindriub/rig-hq:<version>` (also `:<major>.<minor>` and
-  `:latest`), for linux/amd64 and linux/arm64.
+  `:latest`), for linux/amd64 and linux/arm64, signed by digest:
+
+  ```
+  cosign verify \
+    --certificate-identity-regexp '^https://github.com/AindriuB/rig-hq/.github/workflows/release.yml@refs/tags/v' \
+    --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+    ghcr.io/aindriub/rig-hq:<version>
+  ```
