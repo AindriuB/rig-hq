@@ -338,6 +338,16 @@ func TestStreamErrors(t *testing.T) {
 			t.Errorf("%s %q: %d %s %s", c.target, c.lei, w.Code, w.Header().Get("Content-Type"), w.Body)
 		}
 	}
+	e.s.err = errors.New("boom")
+	w := get(e.feed, "admin", "/v1/events/stream")
+	if w.Code < 500 || strings.Contains(w.Header().Get("Content-Type"), "text/event-stream") ||
+		!strings.Contains(w.Header().Get("Content-Type"), "problem+json") {
+		t.Fatalf("FeedHead error: %d %s %s", w.Code, w.Header().Get("Content-Type"), w.Body)
+	}
+}
+
+func TestStreamCursorErrorNames(t *testing.T) {
+	e := streamSetup(t, nil)
 	for _, c := range []struct{ target, lei, want, not string }{
 		{"/v1/events/stream", "%%", "Last-Event-ID", "since"},
 		{"/v1/events/stream?since=%25%25", "", "since", "Last-Event-ID"},
@@ -352,12 +362,6 @@ func TestStreamErrors(t *testing.T) {
 		if b := w.Body.String(); w.Code != 400 || !strings.Contains(b, c.want) || strings.Contains(b, c.not) {
 			t.Errorf("%s: %d %s", c.target, w.Code, b)
 		}
-	}
-	e.s.err = errors.New("boom")
-	w := get(e.feed, "admin", "/v1/events/stream")
-	if w.Code < 500 || strings.Contains(w.Header().Get("Content-Type"), "text/event-stream") ||
-		!strings.Contains(w.Header().Get("Content-Type"), "problem+json") {
-		t.Fatalf("FeedHead error: %d %s %s", w.Code, w.Header().Get("Content-Type"), w.Body)
 	}
 }
 
