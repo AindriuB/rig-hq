@@ -1,4 +1,4 @@
-// Package admin implements the builtin-token management behind `righq admin
+// Package admin implements the builtin-token management behind `rig-hq admin
 // token` and the adapter that lets the builtin authenticator read tokens from
 // Postgres.
 package admin

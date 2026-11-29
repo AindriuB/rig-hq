@@ -1,10 +1,10 @@
-# rig-hq: righq plus Postgres.
+# rig-hq: rig-hq plus Postgres.
 #
 #   export RIGHQ_DB_PASSWORD=$(openssl rand -hex 24)
 #   docker compose up -d
 #
 # The password goes into the database URL, so it must be URL-safe (for
-# example `openssl rand -hex 24`). righq listens on loopback by default;
+# example `openssl rand -hex 24`). rig-hq listens on loopback by default;
 # put TLS in front before exposing it (RIGHQ_BIND, RIGHQ_PORT).
 # Add a second node on the same database with
 #   docker compose -f compose.yaml -f compose.multinode.yaml up -d
@@ -23,7 +23,7 @@ services:
       timeout: 5s
       retries: 30
 
-  righq:
+  rig-hq:
     image: ghcr.io/aindriub/rig-hq:${RIGHQ_VERSION:-dev}
     build:
       context: .

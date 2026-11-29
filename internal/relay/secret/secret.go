@@ -17,7 +17,7 @@ import (
 )
 
 // Service is the keychain service name every entry is stored under.
-const Service = "righq-relay"
+const Service = "rig-relay"
 
 // ErrNotFound reports that no secret is stored for the account.
 var ErrNotFound = errors.New("secret not found")

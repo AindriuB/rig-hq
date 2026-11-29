@@ -1,4 +1,4 @@
-// Package config loads righq settings from an optional JSON file and the environment.
+// Package config loads rig-hq settings from an optional JSON file and the environment.
 package config
 
 import (

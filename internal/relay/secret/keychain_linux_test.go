@@ -20,7 +20,7 @@ func TestSecretToolValueOnlyOnStdin(t *testing.T) {
 	}
 	argv := st.read(t, "argv")
 	noToken(t, "argv", argv)
-	if want := "store\n--label=righq-relay\nservice\nrighq-relay\naccount\nhttps://hq.example.com\n"; argv != want {
+	if want := "store\n--label=rig-relay\nservice\nrig-relay\naccount\nhttps://hq.example.com\n"; argv != want {
 		t.Errorf("argv = %q, want %q", argv, want)
 	}
 	if in := st.read(t, "stdin"); in != testToken {
@@ -38,7 +38,7 @@ func TestSecretToolGetDeleteNotFound(t *testing.T) {
 	if err != nil || got != testToken {
 		t.Fatalf("Get = %q, %v", got, err)
 	}
-	if want := "lookup\nservice\nrighq-relay\naccount\na\n"; st.read(t, "argv") != want {
+	if want := "lookup\nservice\nrig-relay\naccount\na\n"; st.read(t, "argv") != want {
 		t.Errorf("argv = %q", st.read(t, "argv"))
 	}
 
@@ -51,7 +51,7 @@ func TestSecretToolGetDeleteNotFound(t *testing.T) {
 	if err := kc.Delete(ctx, "a"); err != nil {
 		t.Errorf("Delete = %v", err)
 	}
-	if want := "clear\nservice\nrighq-relay\naccount\na\n"; st.read(t, "argv") != want {
+	if want := "clear\nservice\nrig-relay\naccount\na\n"; st.read(t, "argv") != want {
 		t.Errorf("argv = %q", st.read(t, "argv"))
 	}
 }

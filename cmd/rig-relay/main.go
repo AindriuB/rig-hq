@@ -1,4 +1,4 @@
-// Command righq-relay forwards one clone's rig events to a righq server.
+// Command rig-relay forwards one clone's rig events to a rig-hq server.
 package main
 
 import (
@@ -29,12 +29,12 @@ import (
 
 var version = "dev"
 
-const usage = `usage: righq-relay <command>
+const usage = `usage: rig-relay <command>
 
 commands:
   run [--repo DIR] [--server URL] [--rig PATH] [--interval D] [--once] [--from-start]
       [--config FILE] [--store keychain|file] [--store-file PATH]
-                         forward this clone's rig events to righq
+                         forward this clone's rig events to rig-hq
   login [--server URL] (--token | --device --issuer URL --client-id ID [--scope S]...)
       [--config FILE] [--store keychain|file] [--store-file PATH]
                          store a credential; --token reads one line from stdin
@@ -58,7 +58,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdin i
 	}
 	switch args[0] {
 	case "version":
-		fmt.Fprintf(stdout, "righq-relay %s\n", version)
+		fmt.Fprintf(stdout, "rig-relay %s\n", version)
 		return 0
 	case "help", "-h", "--help":
 		fmt.Fprint(stdout, usage)
@@ -70,7 +70,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdin i
 	case "logout":
 		return logoutCmd(ctx, args[1:], getenv, stdout, stderr)
 	default:
-		fmt.Fprintf(stderr, "righq-relay: unknown command %q\n\n%s", args[0], usage)
+		fmt.Fprintf(stderr, "rig-relay: unknown command %q\n\n%s", args[0], usage)
 		return 2
 	}
 }
@@ -81,14 +81,14 @@ type common struct {
 }
 
 func (c *common) register(fs *flag.FlagSet) {
-	fs.StringVar(&c.server, "server", "", "righq server URL")
+	fs.StringVar(&c.server, "server", "", "rig-hq server URL")
 	fs.StringVar(&c.config, "config", "", "config file")
 	fs.StringVar(&c.store, "store", "", "credential store: keychain or file")
 	fs.StringVar(&c.storeFile, "store-file", "", "credential file for --store file")
 }
 
 func newFlags(name string, stderr io.Writer) *flag.FlagSet {
-	fs := flag.NewFlagSet("righq-relay "+name, flag.ContinueOnError)
+	fs := flag.NewFlagSet("rig-relay "+name, flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	return fs
 }
@@ -101,7 +101,7 @@ func newFlags(name string, stderr io.Writer) *flag.FlagSet {
 // accidental commit of a credential (docs/design.md:38), not a racing attacker.
 func loadConf(c common, o relayconf.Overrides, getenv func(string) string, stderr io.Writer) (relayconf.Config, int) {
 	refuse := func(err error) (relayconf.Config, int) {
-		fmt.Fprintf(stderr, "righq-relay: %v\n", err)
+		fmt.Fprintf(stderr, "rig-relay: %v\n", err)
 		return relayconf.Config{}, 2
 	}
 	cfgPath := c.config
@@ -120,7 +120,7 @@ func loadConf(c common, o relayconf.Overrides, getenv func(string) string, stder
 	}
 	cfg, err := relayconf.Load(cfgPath, o, getenv, "")
 	if err != nil {
-		fmt.Fprintf(stderr, "righq-relay: %v\n", err)
+		fmt.Fprintf(stderr, "rig-relay: %v\n", err)
 		if strings.HasPrefix(err.Error(), "server: not set") {
 			return cfg, 2
 		}
@@ -267,12 +267,12 @@ func runCmd(ctx context.Context, args []string, getenv func(string) string, stde
 		return 2
 	}
 	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "righq-relay run: unexpected argument %q\n", fs.Arg(0))
+		fmt.Fprintf(stderr, "rig-relay run: unexpected argument %q\n", fs.Arg(0))
 		return 2
 	}
 	absRepo, err := filepath.Abs(*repo)
 	if err != nil {
-		fmt.Fprintf(stderr, "righq-relay: %v\n", err)
+		fmt.Fprintf(stderr, "rig-relay: %v\n", err)
 		return 1
 	}
 	cfg, code := loadConf(c, relayconf.Overrides{Rig: *rigBin, Interval: *interval}, getenv, stderr)
@@ -281,7 +281,7 @@ func runCmd(ctx context.Context, args []string, getenv func(string) string, stde
 	}
 	log := slog.New(slog.NewTextHandler(stderr, nil))
 	fail := func(format string, a ...any) int {
-		fmt.Fprintf(stderr, "righq-relay: "+format+"\n", a...)
+		fmt.Fprintf(stderr, "rig-relay: "+format+"\n", a...)
 		return 1
 	}
 
@@ -291,14 +291,14 @@ func runCmd(ctx context.Context, args []string, getenv func(string) string, stde
 	}
 	raw, err := st.Get(ctx, cfg.Server)
 	if errors.Is(err, secret.ErrNotFound) {
-		return fail("not logged in to %s; run righq-relay login", cfg.Server)
+		return fail("not logged in to %s; run rig-relay login", cfg.Server)
 	}
 	if err != nil {
 		return fail("read credential: %v", err)
 	}
 	var cred credential
 	if json.Unmarshal([]byte(raw), &cred) != nil {
-		return fail("stored credential for %s is unreadable; run righq-relay login", cfg.Server)
+		return fail("stored credential for %s is unreadable; run rig-relay login", cfg.Server)
 	}
 	var tokens client.TokenSource
 	switch cred.Kind {
@@ -318,7 +318,7 @@ func runCmd(ctx context.Context, args []string, getenv func(string) string, stde
 				return st.Set(ctx, cfg.Server, string(b))
 			})
 	default:
-		return fail("stored credential for %s has unknown kind; run righq-relay login", cfg.Server)
+		return fail("stored credential for %s has unknown kind; run rig-relay login", cfg.Server)
 	}
 
 	runner := source.Runner{Bin: cfg.Rig, Repo: absRepo, Stderr: stderr}
@@ -365,7 +365,7 @@ func runCmd(ctx context.Context, args []string, getenv func(string) string, stde
 			BaseURL:   cfg.Server,
 			HTTP:      &http.Client{Timeout: 2 * time.Minute},
 			Tokens:    tokens,
-			UserAgent: "righq-relay/" + version,
+			UserAgent: "rig-relay/" + version,
 		},
 		Source:    client.Source{Repo: repoKey, Clone: cloneID, WorkflowName: wfName, WorkflowVersion: wfVersion},
 		MaxEvents: cfg.MaxEvents,
@@ -395,11 +395,11 @@ func loginCmd(ctx context.Context, args []string, getenv func(string) string, st
 	fs.Var(&scopes, "scope", "OIDC scope (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		// The flag package would echo the offending value, which may be a token.
-		fmt.Fprintln(stderr, "righq-relay login: invalid arguments; a token is read from stdin (--token takes no value), never given as an argument")
+		fmt.Fprintln(stderr, "rig-relay login: invalid arguments; a token is read from stdin (--token takes no value), never given as an argument")
 		return 2
 	}
 	usageErr := func(msg string) int {
-		fmt.Fprintf(stderr, "righq-relay login: %s\n", msg)
+		fmt.Fprintf(stderr, "rig-relay login: %s\n", msg)
 		return 2
 	}
 	switch {
@@ -418,7 +418,7 @@ func loginCmd(ctx context.Context, args []string, getenv func(string) string, st
 	if *tok {
 		line, err := bufio.NewReader(io.LimitReader(stdin, 1<<20)).ReadString('\n')
 		if err != nil && err != io.EOF {
-			fmt.Fprintf(stderr, "righq-relay login: read token: %v\n", err)
+			fmt.Fprintf(stderr, "rig-relay login: read token: %v\n", err)
 			return 1
 		}
 		t := strings.TrimSpace(line)
@@ -435,7 +435,7 @@ func loginCmd(ctx context.Context, args []string, getenv func(string) string, st
 				}
 			})
 		if err != nil {
-			fmt.Fprintf(stderr, "righq-relay login: %v\n", err)
+			fmt.Fprintf(stderr, "rig-relay login: %v\n", err)
 			return 1
 		}
 		cred = credential{Kind: "oidc", Issuer: *issuer, ClientID: *clientID, Scopes: scopes,
@@ -449,10 +449,10 @@ func loginCmd(ctx context.Context, args []string, getenv func(string) string, st
 		}
 	}
 	if err != nil {
-		fmt.Fprintf(stderr, "righq-relay login: store credential: %v\n", err)
+		fmt.Fprintf(stderr, "rig-relay login: store credential: %v\n", err)
 		return 1
 	}
-	fmt.Fprintf(stderr, "righq-relay: logged in to %s\n", cfg.Server)
+	fmt.Fprintf(stderr, "rig-relay: logged in to %s\n", cfg.Server)
 	return 0
 }
 
@@ -464,7 +464,7 @@ func logoutCmd(ctx context.Context, args []string, getenv func(string) string, s
 		return 2
 	}
 	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "righq-relay logout: unexpected argument %q\n", fs.Arg(0))
+		fmt.Fprintf(stderr, "rig-relay logout: unexpected argument %q\n", fs.Arg(0))
 		return 2
 	}
 	cfg, code := loadConf(c, relayconf.Overrides{}, getenv, stderr)
@@ -476,7 +476,7 @@ func logoutCmd(ctx context.Context, args []string, getenv func(string) string, s
 		err = st.Delete(ctx, cfg.Server)
 	}
 	if err != nil {
-		fmt.Fprintf(stderr, "righq-relay logout: %v\n", err)
+		fmt.Fprintf(stderr, "rig-relay logout: %v\n", err)
 		return 1
 	}
 	fmt.Fprintf(stdout, "logged out of %s\n", cfg.Server)

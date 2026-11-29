@@ -9,7 +9,7 @@ import (
 	"github.com/AindriuB/rig-hq/internal/store/postgres/pgtest"
 )
 
-// orgRun runs `righq admin …` against dsn and returns exit code, stdout, stderr.
+// orgRun runs `rig-hq admin …` against dsn and returns exit code, stdout, stderr.
 func orgRun(t *testing.T, dsn string, args ...string) (int, string, string) {
 	t.Helper()
 	env := func(k string) string {

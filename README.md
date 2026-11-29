@@ -1,16 +1,16 @@
 # rig-hq
 
-`righq` is the server side of rig. It serves the operational endpoints,
+`rig-hq` is the server side of rig. It serves the operational endpoints,
 migrates Postgres, authenticates `/v1/` and serves the `/v1` API: ingest of
 rig event batches and read endpoints for tasks, the org feed, the summary and
-the org model, plus a live SSE event stream that works across several `righq`
-nodes sharing one Postgres. The relay is `righq-relay` (see `docs/design.md`).
+the org model, plus a live SSE event stream that works across several `rig-hq`
+nodes sharing one Postgres. The relay is `rig-relay` (see `docs/design.md`).
 
 ## Running
 
-    righq serve   [--config FILE]
-    righq migrate [--config FILE]
-    righq version
+    rig-hq serve   [--config FILE]
+    rig-hq migrate [--config FILE]
+    rig-hq version
 
 `serve` needs a Postgres database. It applies the migrations, then listens.
 `/healthz`, `/readyz` (which pings the database), `/metrics` and
@@ -45,9 +45,9 @@ is 503 `AUTH_UNAVAILABLE` with `Retry-After: 5`.
 **builtin** mode checks personal access tokens stored (hashed) in Postgres.
 Manage them with:
 
-    righq admin token create --subject S --scope rig.read [--scope ...] [--name N] [--ttl 90d]
-    righq admin token list
-    righq admin token revoke ID
+    rig-hq admin token create --subject S --scope rig.read [--scope ...] [--name N] [--ttl 90d]
+    rig-hq admin token list
+    rig-hq admin token revoke ID
 
 Scopes are `rig.events:write`, `rig.read` and `rig.admin`. `--ttl` takes
 `<n>d` or a Go duration; the default is 90 days and the maximum 366 days.

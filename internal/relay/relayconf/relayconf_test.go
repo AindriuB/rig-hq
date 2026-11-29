@@ -45,7 +45,7 @@ func TestPrecedencePerField(t *testing.T) {
 	if uerr != nil {
 		t.Fatal(uerr)
 	}
-	if want := filepath.Join(ucd, "righq-relay", "credentials.json"); c.StoreFile != want {
+	if want := filepath.Join(ucd, "rig-relay", "credentials.json"); c.StoreFile != want {
 		t.Fatalf("default StoreFile = %q, want %q", c.StoreFile, want)
 	}
 }
@@ -176,7 +176,7 @@ func TestOutOfRangeNamesField(t *testing.T) {
 
 func TestDefaultPath(t *testing.T) {
 	p, err := DefaultPath()
-	if err != nil || !strings.HasSuffix(p, filepath.Join("righq-relay", "config.json")) {
+	if err != nil || !strings.HasSuffix(p, filepath.Join("rig-relay", "config.json")) {
 		t.Fatalf("%q %v", p, err)
 	}
 }

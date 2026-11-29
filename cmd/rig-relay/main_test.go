@@ -27,7 +27,7 @@ const (
 	refreshSentinel = "REFRESH-SENTINEL-55cc"
 )
 
-// ingest is a fake righq /v1/events.
+// ingest is a fake rig-hq /v1/events.
 type ingest struct {
 	srv   *httptest.Server
 	mu    sync.Mutex
@@ -193,7 +193,7 @@ func (e *env) do(ctx context.Context, stdin string, args ...string) (int, string
 
 // cursor returns the committed cursor of the one state directory, or "".
 func (e *env) cursor() string {
-	m, _ := filepath.Glob(filepath.Join(e.repo, ".git", "righq-relay", "*", "cursor"))
+	m, _ := filepath.Glob(filepath.Join(e.repo, ".git", "rig-relay", "*", "cursor"))
 	if len(m) != 1 {
 		return ""
 	}
@@ -234,7 +234,7 @@ func TestSourceCarriesRepoCloneAndWorkflow(t *testing.T) {
 	if code, _, errOut := e.do(context.Background(), "", e.runArgs(in.srv.URL, "--once")...); code != 0 {
 		t.Fatal(errOut)
 	}
-	cloneID, err := os.ReadFile(filepath.Join(e.repo, ".git", "righq-relay", "clone-id"))
+	cloneID, err := os.ReadFile(filepath.Join(e.repo, ".git", "rig-relay", "clone-id"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -327,7 +327,7 @@ func TestUnauthorizedExitsOneWithLoginHint(t *testing.T) {
 	e.login(in.srv.URL, patSentinel)
 	in.reply = func(n int, w http.ResponseWriter) { w.WriteHeader(http.StatusUnauthorized) }
 	code, _, errOut := e.do(context.Background(), "", e.runArgs(in.srv.URL, "--once")...)
-	if code != 1 || e.cursor() != "" || !strings.Contains(errOut, "token refused; run righq-relay login") {
+	if code != 1 || e.cursor() != "" || !strings.Contains(errOut, "token refused; run rig-relay login") {
 		t.Fatalf("exit %d cursor %q: %s", code, e.cursor(), errOut)
 	}
 	notContain(t, "stderr", errOut)
@@ -581,7 +581,7 @@ func TestUsageErrors(t *testing.T) {
 
 func TestVersion(t *testing.T) {
 	code, out, _ := newEnv(t).do(context.Background(), "", "version")
-	if code != 0 || out != "righq-relay "+version+"\n" {
+	if code != 0 || out != "rig-relay "+version+"\n" {
 		t.Fatalf("exit %d out %q", code, out)
 	}
 }
@@ -777,9 +777,17 @@ func TestDefaultStoreFileInGitHomeIsRefused(t *testing.T) {
 	}
 }
 
-func TestXDGConfigHomeInCloneRefusesDefaultConfig(t *testing.T) {
+func TestUserConfigDirInCloneRefusesDefaultConfig(t *testing.T) {
 	e := newEnv(t)
+	t.Setenv("HOME", e.repo)
 	t.Setenv("XDG_CONFIG_HOME", e.repo)
+	ucd, err := os.UserConfigDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rel, err := filepath.Rel(e.repo, ucd); err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		t.Fatalf("os.UserConfigDir() = %q, not inside clone %q", ucd, e.repo)
+	}
 	var stderr strings.Builder
 	_, code := loadConf(common{server: "http://127.0.0.1:1", store: "keychain"}, relayconf.Overrides{}, func(string) string { return "" }, &stderr)
 	if code != 2 || !strings.Contains(stderr.String(), "git working tree") {
