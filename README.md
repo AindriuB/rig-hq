@@ -208,9 +208,10 @@ loop and cannot be combined with `--interval`.
   `~/Library/Logs/rig-relay/<id>.log`, which is not rotated. Check with
   `launchctl print gui/$(id -u)/io.github.aindriub.rig-relay.<id>`. With
   `--store keychain` it asks you to run `rig-relay run --once --repo DIR` once
-  in a terminal to approve keychain access. The macOS install has been tested
-  against a fake `launchctl`; the run on a real Mac is the remaining check
-  before the 0.2.0 tag.
+  in a terminal to approve keychain access. The macOS install was verified on a
+  real Mac running macOS 27. macOS shows a "background activity" notice on
+  install, and rig-relay must stay allowed under System Settings → General →
+  Login Items & Extensions or launchd will not run it.
 
 Installing again for the same clone replaces the service with the new settings
 and restarts it, and switching between loop and timer mode removes the other
