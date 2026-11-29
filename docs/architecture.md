@@ -7,9 +7,10 @@ rig-hq is an optional, read-only team view over rig's per-task event logs. The f
 | Component | Directory | Port | Owns |
 |---|---|---|---|
 | rig-hq (API server) | `cmd/rig-hq`, `internal/api` | not yet fixed | The `/v1` REST API, ops endpoints, SSE stream, `rig-hq admin` CLI. Stateless. |
-| rig-relay | `cmd/rig-relay` | none | Per-developer forwarder: runs one `rig events --json --cursor-file` scan at a time on a scratch cursor copy (no `--follow`), POSTs batches, promotes the copy only after every batch is acked. |
+| rig-relay | `cmd/rig-relay` | none | Per-developer forwarder: runs one `rig events --json --cursor-file` scan at a time on a scratch cursor copy (no `--follow`), POSTs batches, promotes the copy only after every batch is acked. `rig-relay install` keeps it running per clone (`internal/relay/install`: systemd user unit or macOS LaunchAgent). |
+| flow metrics | `internal/metricsapi` | n/a | `GET /v1/metrics/flow` and `/flow/states`, read from the `task_transitions` projection. |
 | auth | `internal/auth` | n/a | `oidc` and `builtin` modes behind one principal model. |
-| ingest and projection | `internal/ingest`, `internal/projection` | n/a | Verbatim idempotent event store and folded task state. |
+| ingest and projection | `internal/ingest`, `internal/projection` | n/a | Verbatim idempotent event store and folded task state, including `task_transitions` (with `started_at`, `closed_at`) and `task_counters`. |
 | Postgres store | `internal/store/postgres` | 5432 | The only database; events in jsonb plus typed projection tables. |
 | admin | `internal/admin` | n/a | Teams, membership, repo-to-team mapping, builtin tokens. |
 
@@ -46,6 +47,7 @@ Use SSH remotes instead if you push from this host.
 - No anonymous access in any mode, except the ops endpoints.
 - The server URL and tokens never come from a repo-tracked file, following rig's trust rule.
 - Every row carries `realm_id`.
+- `rig.cost:read` is never implied by a read scope, and money never appears in a response guarded only by `rig.read`.
 
 ## Decisions worth knowing
 
@@ -54,3 +56,5 @@ See `docs/design.md` (all dated 2026-11-28). Notably: event-log replication was 
 ## Operations
 
 - Run rig-hq on its own Postgres cluster, or on one that has no long-running transactions. The events feed (`GET /v1/events`) bounds its cursor by `pg_snapshot_xmin`, which is cluster-wide: an open transaction in any database on the same cluster delays feed visibility until it ends. Events are delayed, never lost. Andrew accepted this on 2026-11-28.
+- After a release that changes the projection, or a change to `final_states`, run `rig-hq admin reproject [--repo KEY]` by hand; it is safe while `serve` runs and is not automatic. 0.2.0 needs it once, to backfill `task_transitions`, `started_at`, `closed_at` and `task_counters` for tasks ingested before the upgrade. It sets `ingested_at` to the time it ran.
+- `rig-relay install --repo DIR` creates one service per clone, named from a hash of the clone's resolved path. Uninstall removes the service but leaves credentials and cursors.

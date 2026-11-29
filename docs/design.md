@@ -56,9 +56,11 @@ Versioned under `/v1`, described by OpenAPI, served at `/openapi.json`.
 | `GET /v1/tasks/{id}/events` | That task's event log. | `rig.read` |
 | `GET /v1/summary?team=` | Counts by state, in-flight per developer, blocked by open P1/P2 findings, stale, review rounds near the limit. | `rig.read` |
 | `GET /v1/teams`, `/v1/developers`, `/v1/repos` | Org model listings. | `rig.read` |
+| `GET /v1/metrics/flow` | Flow metrics of tasks closed in a half-open window (default 30 days, at most 366): throughput, cycle time, lead time, time in state; `group_by` team, repo or developer; `bucket` day or week. | `rig.read` |
+| `GET /v1/metrics/flow/states` | Snapshot of open work: per non-final state, count and age percentiles. | `rig.read` |
 | `/healthz`, `/readyz`, `/metrics`, `/openapi.json` | Ops. Unauthenticated. `/metrics` is Prometheus. | none |
 
-Decided: the ingest path is `/v1/events`, not `/v1/ingest`. Read results are scoped to the caller's teams unless the caller holds org-wide read. Admin is CLI only in v1 (`rig-hq admin`: teams, membership, repo-to-team mapping, builtin tokens); there is no admin HTTP.
+Decided: the ingest path is `/v1/events`, not `/v1/ingest`. Read results are scoped to the caller's teams unless the caller holds org-wide read. Org-wide read is `rig.read` together with `rig.read:org` (or `rig.admin`); `rig.read:org` alone grants nothing. Admin is CLI only in v1 (`rig-hq admin`: teams, membership, repo-to-team mapping, builtin tokens); there is no admin HTTP.
 
 ## Org model
 
@@ -75,15 +77,23 @@ rig-hq is an OAuth2 resource server. Two modes sit behind one principal model (s
 | `oidc` | Validates JWTs from any standard issuer via discovery and JWKS. Accepted audiences and client IDs are configurable. Authorization comes from the `scope` claim, falling back to `scp` when `scope` is absent (`rig.events:write`, `rig.read`, `rig.admin`). Either claim may be a space-separated string or an array of strings. Team membership is held in rig-hq (admin CLI), not read from tokens. A configurable groups claim is a later option. |
 | `builtin` | The out-of-the-box default, because cost data will later be commercially sensitive. rig-hq issues personal access tokens, stored hashed, scoped and expiring, managed by `rig-hq admin token create\|list\|revoke`. |
 
+Scopes: `rig.events:write`, `rig.read`, `rig.read:org`, `rig.cost:read`, `rig.admin`. `rig.cost:read` guards money and is never implied by a read scope; token counts are not money and stay visible under `rig.read`. No route uses it yet (decided for 0.2.0, DECISIONS.md, 2026-11-29).
+
 There is no anonymous access in any mode. Production guidance requires TLS.
 
 Relay auth: in builtin mode, a PAT. In oidc mode, the device-code flow where the issuer supports it, otherwise a pasted issuer token.
 
 Homelab PoC issuer: `https://auth.local/realms/home`, a custom Spring Authorization Server (RS256 JWT, JWKS at `/realms/home/oauth2/jwks`; grants authorization_code with PKCE S256, client_credentials, refresh, device_code, token-exchange). It needs only a client registration through its existing admin API, with no change to the auth project, which is parked. Its access tokens carry `sub`, `aud` (the client id) and `scope`, and `scope` is a JSON array of strings rather than the space-separated string most issuers send. rig-hq accepts both shapes (task 05, amendment 3). That is enough, since authorization uses `scope` and teams live in rig-hq.
 
+## Flow metrics (0.2.0)
+
+Flow metrics are computed from `task_transitions`, a projection of each task's created and transition events (migration 0005), plus `started_at` and `closed_at` on the task. A task starts at the first transition that leaves its initial state and closes at the first created or transition event that enters a final state. Final states are the `final_states` setting: `{"default": [...], "workflows": {"<name>": [...]}}`, default `merged` and `done`; a workflow entry replaces the default for that workflow, and `RIGHQ_FINAL_STATES` replaces only the default list. Cycle time is closed minus started, lead time is closed minus created, time in state sums the intervals before closing, and throughput counts closures. Windows are half-open on `closed_at`, buckets are UTC days or Monday-based ISO weeks, percentiles are 50, 85 and 95 (linear interpolation), and responses carry an ETag with `Cache-Control: private, no-cache`. `README.md` has the reading guide.
+
+The projection changes with `final_states` or a release, so `rig-hq admin reproject [--repo KEY]` refolds every task log (or one repo's). It is manual: there is no automatic reprojection, so after upgrading to 0.2.0 an operator runs it once to backfill `task_transitions`, `started_at`, `closed_at` and `task_counters`.
+
 ## Cost (aspirational, not v1)
 
-The model must leave room for it. rig is LLM- and harness-agnostic, so cost is a generic `usage` event attached to a task:
+The model must leave room for it. rig is LLM- and harness-agnostic, so cost is a generic `usage` event attached to a task. As built in 0.2.0, usage is not a new event kind: rig records `count` events named `usage.<source>.<metric>` (for example `usage.claude-code.tokens.input`), the model as a `field` event, and money, if ever, as integer minor units named `cost.<currency>.<source>`. The prefixes are reserved. Each task's counters are projected into `task_counters` (migration 0006), and `internal/pricing` defines the pricing file (`currency` and, per model and metric, `amount_minor` per `per` units). **There are no usage or cost endpoints yet**, nothing reads `task_counters`, and no setting loads the pricing file. The aspirational shape below stays the guide:
 
 - source (for example `claude-code`, `codex`, `human`)
 - metric (`tokens.input`, `tokens.output`, `time.active`, and so on)
@@ -120,8 +130,7 @@ Token spend and developer time are the same shape from different sources. Pricin
 
 ## Later (not v1)
 
-- Flow metrics: cycle time, time in state, throughput (cf. rig phase 5, `docs/design.md` near line 602).
-- Usage and cost endpoints.
+- Usage and cost endpoints (the counters, the reserved names, the pricing file shape and the `rig.cost:read` scope exist; see "Cost").
 - Realms.
 - OIDC groups claim.
 - The dashboard UI, as a separate project.
@@ -134,4 +143,4 @@ Token spend and developer time are the same shape from different sources. Pricin
 2. The exact rig-eventlog API surface. Decide while extracting in phase 1.
 3. Whether `rig-relay` later folds into rig as `rig sync`.
 4. How rig's own `docs/plan`, kept untracked on whichever machine maintains rig, records the rig-side change.
-5. How the relay is deployed per developer: manual, a systemd/launchd unit, or a rig queued hook.
+5. How the relay is deployed per developer: manual, a systemd/launchd unit, or a rig queued hook. Partly answered in 0.2.0: `rig-relay install` writes a systemd user unit (Linux) or a LaunchAgent (macOS) per clone; a rig queued hook is still open.

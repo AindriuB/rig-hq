@@ -56,7 +56,18 @@ Manage them with:
     rig-hq admin token list
     rig-hq admin token revoke ID
 
-Scopes are `rig.events:write`, `rig.read` and `rig.admin`. `--ttl` takes
+Scopes are `rig.events:write`, `rig.read`, `rig.read:org`, `rig.cost:read` and
+`rig.admin`:
+
+- `rig.read` reads every `GET` route, limited to the caller's teams.
+- `rig.read:org` widens that to every team, but only together with `rig.read`;
+  alone it grants nothing. `rig.admin` also reads every team.
+- `rig.cost:read` guards money. It is never implied by `rig.read`, `rig.read:org`
+  or any other scope. No route uses it yet, because there are no cost endpoints
+  (see Usage and cost). Token counts are not money and stay visible under
+  `rig.read`.
+
+`--ttl` takes
 `<n>d` or a Go duration; the default is 90 days and the maximum 366 days.
 `create` prints the token once; it cannot be shown again. `list` shows id,
 subject, name, scopes, created, expires and a status of `active`, `expired` or
@@ -80,6 +91,7 @@ are `application/problem+json` with a stable `code`.
 | `GET /v1/events/stream` | `rig.read` |
 | `GET /v1/tasks`, `/v1/tasks/{id}`, `/v1/tasks/{id}/events` | `rig.read` |
 | `GET /v1/summary` | `rig.read` |
+| `GET /v1/metrics/flow`, `/v1/metrics/flow/states` | `rig.read` |
 | `GET /v1/teams`, `/v1/developers`, `/v1/repos` | `rig.read` |
 
 Reads are limited to the caller's teams; a task outside them answers 404. A
@@ -90,6 +102,136 @@ JSON `null` task in an ingest item is a 422 `INVALID_EVENTS`.
 server-sent events, starting live at the feed head. Each frame's `id` is the feed
 cursor; reconnect with `Last-Event-ID` to resume without gaps, on any node. A
 stream ends after at most 15 minutes and on server shutdown.
+
+## Flow metrics
+
+`GET /v1/metrics/flow` and `GET /v1/metrics/flow/states` need `rig.read` and
+are scoped to the caller's teams like every other read. Parameters, responses
+and errors are in `docs/openapi.json`. All durations are seconds. Both routes
+accept `team`, `repo` and `developer` filters; a present but empty parameter is
+a 400 `INVALID_PARAMETER`, and a `team` the caller cannot see is a 404
+`TEAM_NOT_FOUND`.
+
+**Definitions.** A task is *started* at the first transition that leaves its
+initial state, and *closed* at the first created or transition event that
+enters a final state (see `final_states`). `started_at` and `closed_at` are
+stored on the task. A task that never started has no cycle time.
+
+- Cycle time is `closed_at` minus `started_at`.
+- Lead time is `closed_at` minus the task's created event.
+- Time in state sums the time a task spent in each state before it closed.
+- Throughput is the number of tasks closed in the window.
+
+**`/v1/metrics/flow`** measures the tasks closed in a window. It returns the
+window, a `total`, `groups` (with `group_by=team|repo|developer`) and `buckets`
+(with `bucket=day|week`). Each carries `throughput`, `cycleTime` and `leadTime`
+as `{count, p50, p85, p95, mean}` (the rest are null when `count` is 0); the
+total and each group also carry `timeInState`, per state `{p50, total}`. A task
+in several visible teams counts once in each team group and once in `total`.
+Cycle, lead and time in state are attributed to the developer of the created
+event, throughput to the developer of the closing event, and the `developer`
+filter follows the same split. Percentiles are linear-interpolated
+(`percentile_cont`).
+
+**Windows** are half-open, `[from, to)`, on `closed_at`, and are given as RFC
+3339 times with the `Z` offset. With neither, the window is the last 30 days;
+with only `from`, it ends now; with only `to`, it starts 30 days before `to`.
+`from` must be before `to`, and a window is at most 366 days. Buckets are UTC
+days, or ISO weeks starting on Monday; the first and last are clipped to the
+window.
+
+**`/v1/metrics/flow/states`** is a snapshot of work in progress now: for each
+non-final state, the count of tasks in it and their age in that state
+(`p50`, `p85`, `p95`, `max`), plus `generatedAt`.
+
+Both answers carry an `ETag` and `Cache-Control: private, no-cache`, so a
+client can revalidate with `If-None-Match` and get a 304. The ages in
+`/states` move with the clock, so its `ETag` rarely repeats.
+
+## Usage and cost
+
+There are no cost endpoints in 0.2.0. What exists is the groundwork:
+
+- rig is to record usage as `count` events named `usage.<source>.<metric>`
+  (for example `usage.claude-code.tokens.input`) and the model as a `field`
+  event. Money, if ever recorded, is `cost.<currency>.<source>` in integer
+  minor units. The prefixes `usage.` and `cost.` are reserved. No new event
+  kind is involved, and producing these events is rig's job, not this
+  repository's.
+- Every task's counters are projected into `task_counters` (migration 0006),
+  one row per counter name. Nothing reads the table yet, and the flow metrics
+  never include usage counters.
+- `internal/pricing` defines the pricing file: `{"currency": "EUR", "models":
+  {"<model>": {"<metric>": {"amount_minor": 1500, "per": 1000000}}}}`, meaning
+  `amount_minor` minor units per `per` units of the metric. It is validated
+  when loaded, but no setting points at it and nothing applies it.
+
+## Relay
+
+`rig-relay` runs beside each developer's clone and forwards its rig events to
+`rig-hq` (`docs/design.md`, "Ingestion"). Run `rig-relay` without arguments for
+the full usage. Store a credential once with `rig-relay login`, then either run
+`rig-relay run --repo DIR` in a terminal or install it as a service.
+
+An error from `rig-relay` starts with `rig-relay: ` and, for a subcommand, the
+command name, for example `rig-relay: install: --repo is required`. A usage
+error exits 2 and any other failure exits 1.
+
+**Install.** `rig-relay install --repo DIR [--interval D | --timer D]
+[--rig PATH] [--server URL] [--config FILE] [--store keychain|file]
+[--store-file PATH]` keeps the relay running for one clone. It needs a stored
+credential for the server (`rig-relay login` first) and a `rig` binary on `PATH`
+or given with `--rig`. The service is named from the first 12 hex characters of
+the SHA-256 of the clone's resolved path, so each clone has its own, and the
+service is written with the resolved settings as explicit flags
+(`--repo`, `--rig`, `--server`, `--config`, `--store`, `--store-file`, and
+`--interval` in loop mode), so it does not depend on your shell environment.
+`--timer D` (at least `1m`) runs one scan every D instead of a long-running
+loop and cannot be combined with `--interval`.
+
+- Linux writes systemd user units under `~/.config/systemd/user` (or
+  `$XDG_CONFIG_HOME/systemd/user`): `rig-relay-<id>.service`, with
+  `Restart=on-failure` and a 30-second restart delay in loop mode, and in
+  `--timer` mode a oneshot service plus `rig-relay-<id>.timer` (first run one
+  minute after boot, then every D). It enables and starts the unit. If the
+  user manager does not outlive your login, it prints the
+  `loginctl enable-linger` command to run; it never runs it. Check with
+  `systemctl --user status rig-relay-<id>.service` (or the `.timer`) and read
+  logs with `journalctl --user -u rig-relay-<id>.service`. With
+  `--store keychain` after a reboot, the keyring may be locked until you log
+  in; use `--store file` for an unattended service.
+- macOS writes a LaunchAgent,
+  `~/Library/LaunchAgents/io.github.aindriub.rig-relay.<id>.plist`, with
+  `RunAtLoad` and `KeepAlive` on unsuccessful exit in loop mode, or
+  `StartInterval` in `--timer` mode. Output goes to
+  `~/Library/Logs/rig-relay/<id>.log`, which is not rotated. Check with
+  `launchctl print gui/$(id -u)/io.github.aindriub.rig-relay.<id>`. With
+  `--store keychain` it asks you to run `rig-relay run --once --repo DIR` once
+  in a terminal to approve keychain access. The macOS install has been tested
+  against a fake `launchctl`; the run on a real Mac is the remaining check
+  before the 0.2.0 tag.
+
+Installing again for the same clone replaces the service with the new settings
+and restarts it, and switching between loop and timer mode removes the other
+mode's files. `rig-relay uninstall --repo DIR` stops and removes the service
+(`not installed` if there is none). Credentials and cursors stay, so a later
+install resumes where the relay stopped.
+
+## Upgrading to 0.2.0
+
+0.2.0 adds migrations 0005 (`task_transitions`, `started_at`, `closed_at`) and
+0006 (`task_counters`); `serve` and `migrate` apply them. They add tables and
+columns but do not fill them from events already stored, so after deploying run
+once:
+
+    rig-hq admin reproject
+
+Until then existing tasks have null `started_at` and `closed_at`, and the flow
+metrics see nothing for them. `reproject` also sets `ingested_at` to the time it ran on every task it
+refolds, so the task API's `ingestedAt` shows that time afterwards. New events are projected as they arrive.
+
+Counter names and the created or transition states of an ingested event are now
+limited to 256 bytes; a longer one is rejected with 422 `INVALID_EVENTS`.
 
 ## Install / releases
 
