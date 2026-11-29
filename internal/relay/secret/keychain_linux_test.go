@@ -86,3 +86,24 @@ func TestKeychainRefusesBadAccountBeforeSubprocess(t *testing.T) {
 		t.Error("secret-tool ran for a refused account")
 	}
 }
+
+func TestSecretToolRefusesEmptyValueAndOptionAccount(t *testing.T) {
+	st := newStub(t, "secret-tool")
+	kc, _ := Keychain()
+	ctx := context.Background()
+	if err := kc.Set(ctx, "a", ""); !errors.Is(err, ErrEmptyValue) {
+		t.Errorf("Set empty = %v, want ErrEmptyValue", err)
+	}
+	if _, err := kc.Get(ctx, "--help"); err == nil {
+		t.Error("Get(--help) accepted")
+	}
+	if err := kc.Set(ctx, "-x", "v"); err == nil {
+		t.Error("Set(-x) accepted")
+	}
+	if err := kc.Delete(ctx, "-x"); err == nil {
+		t.Error("Delete(-x) accepted")
+	}
+	if argv := st.read(t, "argv"); argv != "" {
+		t.Errorf("secret-tool ran: %q", argv)
+	}
+}

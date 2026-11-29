@@ -16,17 +16,6 @@ import (
 // securityNotFound is the exit code security uses for a missing item.
 const securityNotFound = 44
 
-// maxCommandLine is the longest security -i command line Set will send;
-// security -i reads a line buffer of about 4095 bytes and runs the overflow as
-// a separate command, so stay well under it.
-const maxCommandLine = 2048
-
-// chunkSize is the most base64 characters one chunk item holds.
-const chunkSize = 1024
-
-// maxChunks bounds a value and every sweep over chunk items.
-const maxChunks = 64
-
 const headPrefix = "righq-chunks/1 "
 
 // Keychain returns the macOS Keychain store, reached through security(1).
@@ -48,7 +37,7 @@ func chunkName(account string, i int) string { return account + "#" + strconv.It
 
 // add writes one item with one security -i invocation.
 func add(ctx context.Context, account, value string) error {
-	line := "add-generic-password -U -s " + Service + " -a " + quote(account) + " -w " + quote(value) + "\n"
+	line := addPrefix + quote(account) + addMid + quote(value) + "\n"
 	if len(line) > maxCommandLine {
 		return fmt.Errorf("secret: keychain set: command line over %d bytes", maxCommandLine)
 	}
@@ -75,8 +64,11 @@ func (keychain) Set(ctx context.Context, account, value string) error {
 	if err := checkAccount(account); err != nil {
 		return err
 	}
+	if err := checkValue(value); err != nil {
+		return err
+	}
 	text := base64.StdEncoding.EncodeToString([]byte(value))
-	n := (len(text) + chunkSize - 1) / chunkSize
+	n := chunkCount(len(value))
 	if n > maxChunks {
 		return fmt.Errorf("secret: keychain set: value needs %d chunks, over the limit of %d", n, maxChunks)
 	}

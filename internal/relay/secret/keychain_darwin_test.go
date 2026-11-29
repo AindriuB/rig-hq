@@ -5,6 +5,7 @@ package secret
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -225,7 +226,7 @@ func TestSecuritySmallRoundTrip(t *testing.T) {
 	newSecurity(t)
 	kc, _ := Keychain()
 	ctx := context.Background()
-	for _, v := range []string{testToken, "", "quote\"back\\slash é"} {
+	for _, v := range []string{testToken, "quote\"back\\slash é"} {
 		if err := kc.Set(ctx, "a", v); err != nil {
 			t.Fatal(err)
 		}
@@ -262,8 +263,9 @@ func TestSecurityDeleteRemovesAll(t *testing.T) {
 	if err := kc.Set(ctx, "a", strings.Repeat("x", 16*1024)); err != nil {
 		t.Fatal(err)
 	}
-	st.put(t, "a#23", "orphan") // beyond the head's count (22 chunks)
-	st.put(t, "a#24", "orphan")
+	last := chunkCount(16 * 1024)
+	st.put(t, chunkName("a", last+1), "orphan") // just past the last chunk
+	st.put(t, chunkName("a", last+2), "orphan")
 	if err := kc.Delete(ctx, "a"); err != nil {
 		t.Fatal(err)
 	}
@@ -283,7 +285,7 @@ func TestSecurityDeleteRemovesAll(t *testing.T) {
 func TestSecurityGetDetectsDamage(t *testing.T) {
 	cases := map[string]func(t *testing.T, st *secStub){
 		"missing chunk": func(t *testing.T, st *secStub) { os.Remove(itemFile(st.dir, Service, "a#2")) },
-		"altered chunk": func(t *testing.T, st *secStub) { st.put(t, "a#2", strings.Repeat("A", 1024)) },
+		"altered chunk": func(t *testing.T, st *secStub) { st.put(t, "a#2", strings.Repeat("A", chunkSize)) },
 		"short chunk":   func(t *testing.T, st *secStub) { st.put(t, "a#2", "AAAA") },
 	}
 	for name, damage := range cases {
@@ -314,10 +316,39 @@ func TestSecurityGetNotFound(t *testing.T) {
 func TestSecurityTooLarge(t *testing.T) {
 	st := newSecurity(t)
 	kc, _ := Keychain()
-	if err := kc.Set(context.Background(), "a", strings.Repeat("z", 64*1024)); err == nil {
+	if err := kc.Set(context.Background(), "a", strings.Repeat("z", 100*1024)); err == nil {
 		t.Error("Set of an over-limit value succeeded")
 	}
 	if strings.Contains(st.calls(t), "ARGV") {
 		t.Error("security ran for a refused value")
+	}
+}
+
+func TestSecurityEmptyValueRefused(t *testing.T) {
+	st := newSecurity(t)
+	kc, _ := Keychain()
+	if err := kc.Set(context.Background(), "a", ""); !errors.Is(err, ErrEmptyValue) {
+		t.Errorf("Set empty = %v, want ErrEmptyValue", err)
+	}
+	if strings.Contains(st.calls(t), "ARGV") {
+		t.Error("security ran for an empty value")
+	}
+}
+
+// A value stored with 1024-character chunks, before chunkSize grew, still reads.
+func TestSecurityGetReadsOldChunkLayout(t *testing.T) {
+	st := newSecurity(t)
+	kc, _ := Keychain()
+	raw := strings.Repeat("tok.", 500)
+	text := base64.StdEncoding.EncodeToString([]byte(raw))
+	n := 0
+	for i := 0; i < len(text); i += 1024 {
+		n++
+		st.put(t, chunkName("a", n), text[i:min(i+1024, len(text))])
+	}
+	sum := sha256.Sum256([]byte(text))
+	st.put(t, "a", fmt.Sprintf("%sn=%d len=%d sha256=%s", headPrefix, n, len(text), hex.EncodeToString(sum[:])))
+	if got, err := kc.Get(context.Background(), "a"); err != nil || got != raw {
+		t.Errorf("Get = %d bytes, %v", len(got), err)
 	}
 }
