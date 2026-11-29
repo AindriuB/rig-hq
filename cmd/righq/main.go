@@ -174,11 +174,15 @@ func serve(ctx context.Context, args []string, getenv func(string) string, stder
 		log.Error("listen failed", "err", err)
 		return 1
 	}
+	lctx, stopListen := context.WithCancel(context.Background())
+	defer stopListen()
+	listener := st.Listen(lctx, log)
 	var routes []api.Route
 	routes = append(routes, ingest.Routes(ingest.Deps{Store: st, Log: log})...)
 	routes = append(routes, tasksapi.Routes(tasksapi.Deps{Store: st, Log: log})...)
 	routes = append(routes, orgapi.Routes(orgapi.Deps{Store: st, Log: log, Now: time.Now})...)
 	routes = append(routes, feedapi.Routes(feedapi.Deps{Store: st, Log: log})...)
+	routes = append(routes, feedapi.StreamRoutes(feedapi.StreamDeps{Store: st, Wake: listener, Log: log})...)
 	for i := range routes {
 		routes[i].Handler = auth.Middleware(a)(routes[i].Handler)
 	}
@@ -201,6 +205,7 @@ func serve(ctx context.Context, args []string, getenv func(string) string, stder
 	case <-ctx.Done():
 	}
 	srvAPI.Drain()
+	stopListen()
 	sctx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 	defer cancel()
 	if err := srv.Shutdown(sctx); err != nil {

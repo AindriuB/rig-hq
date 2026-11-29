@@ -236,6 +236,7 @@ func routePatterns() []string {
 	for _, rs := range [][]string{
 		patterns(ingest.Routes(ingest.Deps{})), patterns(tasksapi.Routes(tasksapi.Deps{})),
 		patterns(orgapi.Routes(orgapi.Deps{})), patterns(feedapi.Routes(feedapi.Deps{})),
+		patterns(feedapi.StreamRoutes(feedapi.StreamDeps{})),
 	} {
 		out = append(out, rs...)
 	}
@@ -296,6 +297,12 @@ func TestOpenAPIDecisions(t *testing.T) {
 		if s, _ := resp(p, "get", "400")["description"].(string); !strings.Contains(s, "INVALID_PARAMETER") {
 			t.Errorf("GET %s 400: %q", p, s)
 		}
+	}
+	if s, _ := resp("/v1/events/stream", "get", "400")["description"].(string); !strings.Contains(s, "INVALID_PARAMETER") {
+		t.Errorf("GET /v1/events/stream 400: %q", s)
+	}
+	if _, ok := resp("/v1/events/stream", "get", "200")["content"].(map[string]any)["text/event-stream"]; !ok {
+		t.Errorf("GET /v1/events/stream 200 lacks text/event-stream")
 	}
 	s, _ := resp("/v1/events", "post", "422")["description"].(string)
 	if !strings.Contains(s, "INVALID_EVENTS") || !strings.Contains(s, "null") {
