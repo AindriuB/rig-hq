@@ -263,8 +263,9 @@ func TestSecurityDeleteRemovesAll(t *testing.T) {
 	if err := kc.Set(ctx, "a", strings.Repeat("x", 16*1024)); err != nil {
 		t.Fatal(err)
 	}
-	st.put(t, "a#23", "orphan") // beyond the head's count (15 chunks)
-	st.put(t, "a#24", "orphan")
+	last := chunkCount(16 * 1024)
+	st.put(t, chunkName("a", last+1), "orphan") // just past the last chunk
+	st.put(t, chunkName("a", last+2), "orphan")
 	if err := kc.Delete(ctx, "a"); err != nil {
 		t.Fatal(err)
 	}
