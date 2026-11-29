@@ -153,6 +153,9 @@ func (r Runner) Scan(ctx context.Context, cursorFile string, fromStart bool, fn 
 				return nil
 			}
 			if rerr != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
 				return fmt.Errorf("read rig events: %w", rerr)
 			}
 		}
@@ -162,7 +165,8 @@ func (r Runner) Scan(ctx context.Context, cursorFile string, fromStart bool, fn 
 		_ = cmd.Wait()
 		return loopErr
 	}
-	if werr := cmd.Wait(); werr != nil {
+	if werr := cmd.Wait(); werr != nil &&
+		!(errors.Is(werr, exec.ErrWaitDelay) && cmd.ProcessState != nil && cmd.ProcessState.Success()) {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}

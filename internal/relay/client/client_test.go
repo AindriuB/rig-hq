@@ -409,3 +409,29 @@ func TestRealIngestHandler(t *testing.T) {
 		t.Fatalf("second: %+v %v", res, err)
 	}
 }
+
+func TestRetryAfterClampedToMax(t *testing.T) {
+	for _, v := range []string{"10000000000", "99999999999999999999999", "301"} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Retry-After", v)
+			problem(w, 503, "UNAVAILABLE", nil)
+		}))
+		_, err := newClient(srv.URL, &tokens{"t"}).Post(ctx, src, nil)
+		srv.Close()
+		var e *client.Error
+		if !errors.As(err, &e) || e.RetryAfter != 5*time.Minute {
+			t.Fatalf("%s: got %#v", v, err)
+		}
+	}
+}
+
+func TestEmptyTokenNotRedactedInTransportError(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	url := srv.URL
+	srv.Close()
+	_, err := newClient(url, &tokens{""}).Post(ctx, src, nil)
+	var e *client.Error
+	if !errors.As(err, &e) || e.Class != client.Retryable || strings.Contains(e.Detail, "[redacted]") || !strings.Contains(e.Detail, "connection refused") {
+		t.Fatalf("got %#v", err)
+	}
+}

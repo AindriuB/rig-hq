@@ -279,8 +279,9 @@ func TestConcurrentRefreshSingleFlight(t *testing.T) {
 func TestNoTokenInErrorsOrLogs(t *testing.T) {
 	const sentinel = "SENTINEL-SECRET-TOKEN"
 	var buf bytes.Buffer
+	prev := log.Writer()
 	log.SetOutput(&buf)
-	t.Cleanup(func() { log.SetOutput(nil) })
+	t.Cleanup(func() { log.SetOutput(prev) })
 	f := newFake(t)
 	f.refreshFn = func(map[string][]string) (int, map[string]any) {
 		return 400, map[string]any{"error": "invalid_request", "access_token": sentinel, "refresh_token": sentinel, "error_description": sentinel}
@@ -316,5 +317,66 @@ func TestPersistRetriedAfterFailure(t *testing.T) {
 	}
 	if calls != 2 {
 		t.Fatalf("persist calls = %d, want 2", calls)
+	}
+}
+
+func TestTokenWaiterHonoursCtx(t *testing.T) {
+	f := newFake(t)
+	started, release := make(chan struct{}), make(chan struct{})
+	f.refreshFn = func(m map[string][]string) (int, map[string]any) {
+		close(started)
+		<-release
+		return okRefresh(m)
+	}
+	s := NewSource(f.cfg(), Tokens{Access: "A0", Refresh: "R0", Expiry: time.Now().Add(time.Second)}, nil)
+	first := make(chan error, 1)
+	go func() { _, err := s.Token(context.Background()); first <- err }()
+	<-started
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if _, err := s.Token(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("waiter err=%v", err)
+	}
+	if err := s.Refresh(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("refresh waiter err=%v", err)
+	}
+	close(release)
+	if err := <-first; err != nil {
+		t.Fatalf("in-flight refresh: %v", err)
+	}
+	if n := f.refreshes.Load(); n != 1 {
+		t.Fatalf("refreshes=%d", n)
+	}
+}
+
+// A Refresh that queued behind a refresh whose persist failed must retry the
+// persist and report its error rather than claim success.
+func TestRefreshWaiterRetriesFailedPersist(t *testing.T) {
+	f := newFake(t)
+	started, release := make(chan struct{}), make(chan struct{})
+	f.refreshFn = func(m map[string][]string) (int, map[string]any) {
+		close(started)
+		<-release
+		return okRefresh(m)
+	}
+	var calls atomic.Int32
+	s := NewSource(f.cfg(), Tokens{Access: "A0", Refresh: "R0", Expiry: time.Now().Add(time.Second)},
+		func(context.Context, Tokens) error { calls.Add(1); return errors.New("disk full") })
+	errs := make(chan error, 2)
+	go func() { errs <- s.Refresh(context.Background()) }()
+	<-started
+	go func() { errs <- s.Refresh(context.Background()) }()
+	time.Sleep(100 * time.Millisecond) // let the second caller queue on the lock
+	close(release)
+	for i := 0; i < 2; i++ {
+		if err := <-errs; err == nil || !strings.Contains(err.Error(), "disk full") {
+			t.Fatalf("err=%v", err)
+		}
+	}
+	if n := calls.Load(); n != 2 {
+		t.Fatalf("persist calls=%d, want 2", n)
+	}
+	if n := f.refreshes.Load(); n != 1 {
+		t.Fatalf("refreshes=%d", n)
 	}
 }
