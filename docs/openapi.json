@@ -1137,6 +1137,114 @@
           }
         }
       }
+    },
+    "/v1/events/stream": {
+      "get": {
+        "summary": "Event stream",
+        "description": "Requires scope `rig.read`. Server-sent events: the same visible events as `GET /v1/events`, in commit order, pushed as they commit on any node. Each frame has `id` (the feed cursor) and `data` (one `GET /v1/events` item as JSON); `: keepalive` comments are sent while idle. The stream ends after at most 15 minutes and on server shutdown; reconnect with `Last-Event-ID` set to the last `id` received to resume without gaps.",
+        "tags": [
+          "feed"
+        ],
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "since",
+            "in": "query",
+            "required": false,
+            "description": "Opaque cursor from a previous `next`; absent (with no `Last-Event-ID` header) starts live at the current feed head. Use GET /v1/events for history.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "kind",
+            "in": "query",
+            "required": false,
+            "description": "Event kind; repeatable, any of.",
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "style": "form",
+            "explode": true
+          },
+          {
+            "name": "Last-Event-ID",
+            "in": "header",
+            "required": false,
+            "description": "Cursor of the last frame received; wins over `since` when present.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A `text/event-stream` of frames: `id: <feed cursor>`, `data: <GET /v1/events item>`, blank line. `: keepalive` comments are interleaved. The stream ends after at most 15 minutes and on shutdown; resume with `Last-Event-ID`.",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Present-but-empty value (`x=`) or bad value: `INVALID_PARAMETER`. Unknown parameter: `UNKNOWN_PARAMETER`. A bad `since` or `Last-Event-ID` is `INVALID_CURSOR`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "`UNAUTHENTICATED` (no token) or `INVALID_TOKEN`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`INSUFFICIENT_SCOPE`: the token lacks `rig.read`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`STORE_UNAVAILABLE`; retry after the `Retry-After` delay.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
