@@ -6,8 +6,8 @@ rig-hq is an optional, read-only team view over rig's per-task event logs. The f
 
 | Component | Directory | Port | Owns |
 |---|---|---|---|
-| righq (API server) | `cmd/righq`, `internal/api` | not yet fixed | The `/v1` REST API, ops endpoints, SSE stream, `righq admin` CLI. Stateless. |
-| righq-relay | `cmd/righq-relay` | none | Per-developer forwarder: runs one `rig events --json --cursor-file` scan at a time on a scratch cursor copy (no `--follow`), POSTs batches, promotes the copy only after every batch is acked. |
+| rig-hq (API server) | `cmd/rig-hq`, `internal/api` | not yet fixed | The `/v1` REST API, ops endpoints, SSE stream, `rig-hq admin` CLI. Stateless. |
+| rig-relay | `cmd/rig-relay` | none | Per-developer forwarder: runs one `rig events --json --cursor-file` scan at a time on a scratch cursor copy (no `--follow`), POSTs batches, promotes the copy only after every batch is acked. |
 | auth | `internal/auth` | n/a | `oidc` and `builtin` modes behind one principal model. |
 | ingest and projection | `internal/ingest`, `internal/projection` | n/a | Verbatim idempotent event store and folded task state. |
 | Postgres store | `internal/store/postgres` | 5432 | The only database; events in jsonb plus typed projection tables. |
@@ -33,8 +33,8 @@ Use SSH remotes instead if you push from this host.
 
 ## How they talk
 
-- rig writes events locally (git refs). The relay, run by each developer, reads them through the `rig events` CLI and POSTs to `righq` over HTTPS (`POST /v1/events`). The relay calls the server; the server never calls out to developers.
-- righq nodes share only Postgres; cross-node SSE fan-out uses LISTEN/NOTIFY.
+- rig writes events locally (git refs). The relay, run by each developer, reads them through the `rig events` CLI and POSTs to `rig-hq` over HTTPS (`POST /v1/events`). The relay calls the server; the server never calls out to developers.
+- rig-hq nodes share only Postgres; cross-node SSE fan-out uses LISTEN/NOTIFY.
 - The contract is the OpenAPI spec in `docs/`, and the event format owned by rig-eventlog.
 - Consumers (a later dashboard, rig-crew roles) call the read endpoints.
 
@@ -53,4 +53,4 @@ See `docs/design.md` (all dated 2026-11-28). Notably: event-log replication was 
 
 ## Operations
 
-- Run righq on its own Postgres cluster, or on one that has no long-running transactions. The events feed (`GET /v1/events`) bounds its cursor by `pg_snapshot_xmin`, which is cluster-wide: an open transaction in any database on the same cluster delays feed visibility until it ends. Events are delayed, never lost. Andrew accepted this on 2026-11-28.
+- Run rig-hq on its own Postgres cluster, or on one that has no long-running transactions. The events feed (`GET /v1/events`) bounds its cursor by `pg_snapshot_xmin`, which is cluster-wide: an open transaction in any database on the same cluster delays feed visibility until it ends. Events are delayed, never lost. Andrew accepted this on 2026-11-28.

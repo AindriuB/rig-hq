@@ -23,7 +23,7 @@ All public, Apache-2.0, under `github.com/AindriuB`. Public so GitHub Actions CI
 |---|---|---|
 | rig-eventlog | new | Go module `github.com/AindriuB/rig-eventlog`, package `eventlog`: event and payload types, fold of events into task state (task, findings, notes, counters), merge/dedupe, feed cursor. Stdlib only. Versioned independently. |
 | rig | existing | Imports rig-eventlog for its event model. Keeps its git-refs Store backend. |
-| rig-hq | new | `cmd/righq` (API server), `cmd/righq-relay` (forwarder), `internal/{api,auth,ingest,projection,store/postgres,admin}`, `docs/` with the OpenAPI spec. |
+| rig-hq | new | `cmd/rig-hq` (API server), `cmd/rig-relay` (forwarder), `internal/{api,auth,ingest,projection,store/postgres,admin}`, `docs/` with the OpenAPI spec. |
 
 rig-eventlog is extracted from rig's `internal/store` (`store.go:151-186` Store port, `event.go:42-75` Event, `feed.go` Cursor, `merge.go`), because `internal/` cannot be imported across modules. Its event format is part of a compatibility promise: a change that alters how existing events fold is a breaking change. rig's existing conformance tests (`internal/store/storetest`) must pass unchanged; they are the proof that extraction changed no behaviour.
 
@@ -34,7 +34,7 @@ Decided: approach A, event-log replication.
 - The server stores rig events verbatim, append-only, idempotent on the event ULID. They are keyed by (realm, repo key `host/path`, task id).
 - Projections (current task state and so on) are folded with rig-eventlog, so rig-hq can never disagree with `rig task show`.
 - Gaps are detected on the per-log `seq`.
-- `righq-relay` runs one `rig events --json --cursor-file` scan at a time against a scratch copy of its cursor, POSTs batches, and promotes the copy to the real cursor only after every batch is acknowledged. It does not use `--follow`: rig rewrites its cursor file after every scan, so a follow run would advance the cursor before the server acks.
+- `rig-relay` runs one `rig events --json --cursor-file` scan at a time against a scratch copy of its cursor, POSTs batches, and promotes the copy to the real cursor only after every batch is acknowledged. It does not use `--follow`: rig rewrites its cursor file after every scan, so a follow run would advance the cursor before the server acks.
 - The relay's token lives in rig's secret store or the OS keychain, never in a repo file. The server URL follows rig's trust rule (as `tracker.url` does, see `internal/config/trust.go`): it is not read from a repo-tracked file.
 
 Rejected alternatives:
@@ -58,28 +58,28 @@ Versioned under `/v1`, described by OpenAPI, served at `/openapi.json`.
 | `GET /v1/teams`, `/v1/developers`, `/v1/repos` | Org model listings. | `rig.read` |
 | `/healthz`, `/readyz`, `/metrics`, `/openapi.json` | Ops. Unauthenticated. `/metrics` is Prometheus. | none |
 
-Decided: the ingest path is `/v1/events`, not `/v1/ingest`. Read results are scoped to the caller's teams unless the caller holds org-wide read. Admin is CLI only in v1 (`righq admin`: teams, membership, repo-to-team mapping, builtin tokens); there is no admin HTTP.
+Decided: the ingest path is `/v1/events`, not `/v1/ingest`. Read results are scoped to the caller's teams unless the caller holds org-wide read. Admin is CLI only in v1 (`rig-hq admin`: teams, membership, repo-to-team mapping, builtin tokens); there is no admin HTTP.
 
 ## Org model
 
-One deployment is one organisation (for example a department), containing teams, which contain developers and repos. A repo may map to several teams. The server scales horizontally: N stateless `righq` nodes behind a load balancer, one Postgres.
+One deployment is one organisation (for example a department), containing teams, which contain developers and repos. A repo may map to several teams. The server scales horizontally: N stateless `rig-hq` nodes behind a load balancer, one Postgres.
 
 Realms are not in v1. Every row carries `realm_id` with a single default realm, so subdividing later needs no data migration. A realm will map to an issuer plus audience.
 
 ## Auth
 
-righq is an OAuth2 resource server. Two modes sit behind one principal model (subject, realm, scopes, teams).
+rig-hq is an OAuth2 resource server. Two modes sit behind one principal model (subject, realm, scopes, teams).
 
 | Mode | How it works |
 |---|---|
-| `oidc` | Validates JWTs from any standard issuer via discovery and JWKS. Accepted audiences and client IDs are configurable. Authorization comes from the `scope` claim, falling back to `scp` when `scope` is absent (`rig.events:write`, `rig.read`, `rig.admin`). Either claim may be a space-separated string or an array of strings. Team membership is held in righq (admin CLI), not read from tokens. A configurable groups claim is a later option. |
-| `builtin` | The out-of-the-box default, because cost data will later be commercially sensitive. righq issues personal access tokens, stored hashed, scoped and expiring, managed by `righq admin token create\|list\|revoke`. |
+| `oidc` | Validates JWTs from any standard issuer via discovery and JWKS. Accepted audiences and client IDs are configurable. Authorization comes from the `scope` claim, falling back to `scp` when `scope` is absent (`rig.events:write`, `rig.read`, `rig.admin`). Either claim may be a space-separated string or an array of strings. Team membership is held in rig-hq (admin CLI), not read from tokens. A configurable groups claim is a later option. |
+| `builtin` | The out-of-the-box default, because cost data will later be commercially sensitive. rig-hq issues personal access tokens, stored hashed, scoped and expiring, managed by `rig-hq admin token create\|list\|revoke`. |
 
 There is no anonymous access in any mode. Production guidance requires TLS.
 
 Relay auth: in builtin mode, a PAT. In oidc mode, the device-code flow where the issuer supports it, otherwise a pasted issuer token.
 
-Homelab PoC issuer: `https://auth.local/realms/home`, a custom Spring Authorization Server (RS256 JWT, JWKS at `/realms/home/oauth2/jwks`; grants authorization_code with PKCE S256, client_credentials, refresh, device_code, token-exchange). It needs only a client registration through its existing admin API, with no change to the auth project, which is parked. Its access tokens carry `sub`, `aud` (the client id) and `scope`, and `scope` is a JSON array of strings rather than the space-separated string most issuers send. righq accepts both shapes (task 05, amendment 3). That is enough, since authorization uses `scope` and teams live in righq.
+Homelab PoC issuer: `https://auth.local/realms/home`, a custom Spring Authorization Server (RS256 JWT, JWKS at `/realms/home/oauth2/jwks`; grants authorization_code with PKCE S256, client_credentials, refresh, device_code, token-exchange). It needs only a client registration through its existing admin API, with no change to the auth project, which is parked. Its access tokens carry `sub`, `aud` (the client id) and `scope`, and `scope` is a JSON array of strings rather than the space-separated string most issuers send. rig-hq accepts both shapes (task 05, amendment 3). That is enough, since authorization uses `scope` and teams live in rig-hq.
 
 ## Cost (aspirational, not v1)
 
@@ -102,7 +102,7 @@ Token spend and developer time are the same shape from different sources. Pricin
 ## Shipping
 
 - Distroless multi-arch (amd64, arm64) image `ghcr.io/aindriub/rig-hq`.
-- `compose.yaml` with righq and Postgres for one-command setup. Multi-node means several righq against one Postgres.
+- `compose.yaml` with rig-hq and Postgres for one-command setup. Multi-node means several rig-hq against one Postgres.
 - Signed releases following rig's `docs/release.md` habits, with manual publish.
 - Homelab PoC: `rig.local` behind Caddy, `auth.local` as issuer.
 - CI on GitHub Actions.
@@ -114,7 +114,7 @@ Token spend and developer time are the same shape from different sources. Pricin
 | 1 | Extract rig-eventlog and move rig onto it. |
 | 2 | rig-hq skeleton, auth (both modes), event store. |
 | 3 | Ingest, projections, read endpoints. |
-| 4 | `righq-relay`. |
+| 4 | `rig-relay`. |
 | 5 | SSE stream and multi-node. |
 | 6 | Image, compose, homelab PoC. |
 
@@ -132,6 +132,6 @@ Token spend and developer time are the same shape from different sources. Pricin
 
 1. OIDC library: go-oidc or lestrrat-go/jwx.
 2. The exact rig-eventlog API surface. Decide while extracting in phase 1.
-3. Whether `righq-relay` later folds into rig as `rig sync`.
+3. Whether `rig-relay` later folds into rig as `rig sync`.
 4. How rig's own `docs/plan`, kept untracked on whichever machine maintains rig, records the rig-side change.
 5. How the relay is deployed per developer: manual, a systemd/launchd unit, or a rig queued hook.
