@@ -464,7 +464,7 @@
     "/v1/summary": {
       "get": {
         "summary": "Summary",
-        "description": "Requires scope `rig.read`. Counts of visible tasks. In flight excludes `merged`, `done` and `stopped`; blocked is in flight with open blocking findings; stale is in flight with no update for 72h; near round limit is 3 or more rounds.",
+        "description": "Requires scope `rig.read`. Counts of visible tasks. In flight excludes the configured final states (default `merged` and `done`) and `stopped`; blocked is in flight with open blocking findings; stale is in flight with no update for 72h; near round limit is 3 or more rounds.",
         "tags": [
           "summary"
         ],
@@ -1245,6 +1245,321 @@
           }
         }
       }
+    },
+    "/v1/metrics/flow": {
+      "get": {
+        "summary": "Flow metrics",
+        "description": "Requires scope `rig.read`; visibility is as for `/v1/tasks`. Throughput, cycle time, lead time and time in state of visible tasks whose `closed_at` falls in the half-open window `[from, to)`. Durations are seconds. Cycle time is closed minus started for members that started; lead time is closed minus the created row; time in state sums each member's intervals before it closed. Cycle, lead and time in state are attributed to the developer of the created row, throughput to the developer of the row that closed the task, and the `developer` filter follows the same split. With `group_by=team` a task in several visible teams counts in each group and once in `total`. `to` defaults to now and `from` to `to` minus 30 days; the window is at most 366 days. Usage counters are never part of the response.",
+        "tags": [
+          "metrics"
+        ],
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "from",
+            "in": "query",
+            "required": false,
+            "description": "Window start, inclusive: RFC 3339 with the `Z` offset.",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "required": false,
+            "description": "Window end, exclusive: RFC 3339 with the `Z` offset.",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "group_by",
+            "in": "query",
+            "required": false,
+            "description": "One of `team`, `repo`, `developer`. Absent: `groups` is empty.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "team",
+                "repo",
+                "developer"
+              ]
+            }
+          },
+          {
+            "name": "team",
+            "in": "query",
+            "required": false,
+            "description": "Restrict to tasks whose repo is mapped to this team. Unknown or out-of-scope: 404 `TEAM_NOT_FOUND`.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "description": "Restrict to this repo key. An unknown repo gives an empty result.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "developer",
+            "in": "query",
+            "required": false,
+            "description": "Restrict to this developer. An unknown developer gives an empty result.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "bucket",
+            "in": "query",
+            "required": false,
+            "description": "`day` (UTC) or `week` (Monday 00:00 UTC): list every bucket in the window, clipped to it. Absent: `buckets` is empty.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "day",
+                "week"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The flow metrics.",
+            "headers": {
+              "ETag": {
+                "description": "Strong validator; send it back as `If-None-Match`.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FlowMetrics"
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "`If-None-Match` matched the `ETag`."
+          },
+          "400": {
+            "description": "`INVALID_PARAMETER`: a present-but-empty or repeated parameter, a bad `from`, `to`, `group_by` or `bucket`, `from` not before `to`, or a window over 366 days. Unknown parameter: `UNKNOWN_PARAMETER`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "`UNAUTHENTICATED` (no token) or `INVALID_TOKEN`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`INSUFFICIENT_SCOPE`: the token lacks `rig.read`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "`TEAM_NOT_FOUND`: unknown team or outside the caller's scope.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "`INTERNAL`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`STORE_UNAVAILABLE` or `AUTH_UNAVAILABLE`; retry after the `Retry-After` delay.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/metrics/flow/states": {
+      "get": {
+        "summary": "Open work by state",
+        "description": "Requires scope `rig.read`; visibility is as for `/v1/tasks`. A snapshot of visible tasks whose current state is not final (the configured final states, default `merged` and `done`), grouped by current state, sorted by state. `stopped` is included. Age is measured to now from the row that entered the state. There is no window. The `developer` filter matches the developer of the created row.",
+        "tags": [
+          "metrics"
+        ],
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "team",
+            "in": "query",
+            "required": false,
+            "description": "Restrict to tasks whose repo is mapped to this team. Unknown or out-of-scope: 404 `TEAM_NOT_FOUND`.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "description": "Restrict to this repo key. An unknown repo gives an empty result.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "developer",
+            "in": "query",
+            "required": false,
+            "description": "Restrict to this developer. An unknown developer gives an empty result.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Open work by state.",
+            "headers": {
+              "ETag": {
+                "description": "Strong validator; send it back as `If-None-Match`.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FlowStates"
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "`If-None-Match` matched the `ETag`."
+          },
+          "400": {
+            "description": "`INVALID_PARAMETER`: a present-but-empty or repeated parameter. Unknown parameter: `UNKNOWN_PARAMETER`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "`UNAUTHENTICATED` (no token) or `INVALID_TOKEN`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`INSUFFICIENT_SCOPE`: the token lacks `rig.read`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "`TEAM_NOT_FOUND`: unknown team or outside the caller's scope.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "`INTERNAL`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`STORE_UNAVAILABLE` or `AUTH_UNAVAILABLE`; retry after the `Retry-After` delay.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -1781,6 +2096,247 @@
         },
         "required": [
           "items"
+        ]
+      },
+      "FlowStats": {
+        "type": "object",
+        "properties": {
+          "count": {
+            "type": "integer"
+          },
+          "p50": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "p85": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "p95": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "mean": {
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "count",
+          "p50",
+          "p85",
+          "p95",
+          "mean"
+        ],
+        "description": "Durations in seconds; with count 0 every other member is null."
+      },
+      "FlowMetrics": {
+        "type": "object",
+        "properties": {
+          "window": {
+            "type": "object",
+            "properties": {
+              "from": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "to": {
+                "type": "string",
+                "format": "date-time"
+              }
+            },
+            "required": [
+              "from",
+              "to"
+            ]
+          },
+          "total": {
+            "type": "object",
+            "properties": {
+              "throughput": {
+                "type": "integer"
+              },
+              "cycleTime": {
+                "$ref": "#/components/schemas/FlowStats"
+              },
+              "leadTime": {
+                "$ref": "#/components/schemas/FlowStats"
+              },
+              "timeInState": {
+                "type": "object",
+                "description": "Per state, over members with time in that state; `total` is the summed seconds. `stopped` is its own key and is not subtracted from cycle time.",
+                "additionalProperties": {
+                  "type": "object",
+                  "properties": {
+                    "p50": {
+                      "type": "number"
+                    },
+                    "total": {
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "p50",
+                    "total"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "throughput",
+              "cycleTime",
+              "leadTime",
+              "timeInState"
+            ]
+          },
+          "groups": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "key": {
+                  "type": "string"
+                },
+                "throughput": {
+                  "type": "integer"
+                },
+                "cycleTime": {
+                  "$ref": "#/components/schemas/FlowStats"
+                },
+                "leadTime": {
+                  "$ref": "#/components/schemas/FlowStats"
+                },
+                "timeInState": {
+                  "type": "object",
+                  "description": "Per state, over members with time in that state; `total` is the summed seconds. `stopped` is its own key and is not subtracted from cycle time.",
+                  "additionalProperties": {
+                    "type": "object",
+                    "properties": {
+                      "p50": {
+                        "type": "number"
+                      },
+                      "total": {
+                        "type": "number"
+                      }
+                    },
+                    "required": [
+                      "p50",
+                      "total"
+                    ]
+                  }
+                }
+              },
+              "required": [
+                "key",
+                "throughput",
+                "cycleTime",
+                "leadTime",
+                "timeInState"
+              ]
+            }
+          },
+          "buckets": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "start": {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                "end": {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                "throughput": {
+                  "type": "integer"
+                },
+                "cycleTime": {
+                  "$ref": "#/components/schemas/FlowStats"
+                },
+                "leadTime": {
+                  "$ref": "#/components/schemas/FlowStats"
+                }
+              },
+              "required": [
+                "start",
+                "end",
+                "throughput",
+                "cycleTime",
+                "leadTime"
+              ]
+            }
+          }
+        },
+        "required": [
+          "window",
+          "total",
+          "groups",
+          "buckets"
+        ]
+      },
+      "FlowStates": {
+        "type": "object",
+        "properties": {
+          "generatedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "states": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "state": {
+                  "type": "string"
+                },
+                "count": {
+                  "type": "integer"
+                },
+                "age": {
+                  "type": "object",
+                  "description": "Seconds from the row that entered the state to now.",
+                  "properties": {
+                    "p50": {
+                      "type": "number"
+                    },
+                    "p85": {
+                      "type": "number"
+                    },
+                    "p95": {
+                      "type": "number"
+                    },
+                    "max": {
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "p50",
+                    "p85",
+                    "p95",
+                    "max"
+                  ]
+                }
+              },
+              "required": [
+                "state",
+                "count",
+                "age"
+              ]
+            }
+          }
+        },
+        "required": [
+          "generatedAt",
+          "states"
         ]
       }
     }

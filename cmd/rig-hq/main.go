@@ -26,6 +26,7 @@ import (
 	"github.com/AindriuB/rig-hq/internal/feedapi"
 	"github.com/AindriuB/rig-hq/internal/httpx"
 	"github.com/AindriuB/rig-hq/internal/ingest"
+	"github.com/AindriuB/rig-hq/internal/metricsapi"
 	"github.com/AindriuB/rig-hq/internal/orgapi"
 	"github.com/AindriuB/rig-hq/internal/projection"
 	"github.com/AindriuB/rig-hq/internal/store/postgres"
@@ -184,6 +185,7 @@ func serve(ctx context.Context, args []string, getenv func(string) string, stder
 	routes = append(routes, ingest.Routes(ingest.Deps{Store: st, Log: log, Fold: projection.Folder(cfg.FinalStates)})...)
 	routes = append(routes, tasksapi.Routes(tasksapi.Deps{Store: st, Log: log})...)
 	routes = append(routes, orgapi.Routes(orgapi.Deps{Store: st, Log: log, Now: time.Now, FinalStates: cfg.FinalStates})...)
+	routes = append(routes, metricsapi.Routes(metricsapi.Deps{Store: st, Log: log, Now: time.Now, FinalStates: cfg.FinalStates})...)
 	routes = append(routes, feedapi.Routes(feedapi.Deps{Store: st, Log: log})...)
 	routes = append(routes, feedapi.StreamRoutes(feedapi.StreamDeps{Store: st, Wake: listener, Log: log})...)
 	for i := range routes {
