@@ -24,7 +24,7 @@ func TestVersionPrintsDev(t *testing.T) {
 
 func TestUnknownSubcommandReturns2(t *testing.T) {
 	var errb bytes.Buffer
-	if c := run(context.Background(), []string{"bogus"}, noEnv, io.Discard, &errb); c != 2 || !strings.Contains(errb.String(), "usage:") {
+	if c := run(context.Background(), []string{"bogus"}, noEnv, io.Discard, &errb); c != 2 || !strings.Contains(errb.String(), "usage: rig-hq") || !strings.HasPrefix(errb.String(), "rig-hq: unknown command") {
 		t.Fatalf("%d %q", c, errb.String())
 	}
 }

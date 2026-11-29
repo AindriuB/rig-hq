@@ -37,6 +37,7 @@ type ingest struct {
 
 type ingestReq struct {
 	auth   string
+	ua     string
 	source map[string]any
 	ids    []string
 }
@@ -53,7 +54,7 @@ func newIngest(t *testing.T) *ingest {
 			} `json:"events"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
-		rq := ingestReq{auth: r.Header.Get("Authorization"), source: body.Source}
+		rq := ingestReq{auth: r.Header.Get("Authorization"), ua: r.Header.Get("User-Agent"), source: body.Source}
 		for _, e := range body.Events {
 			rq.ids = append(rq.ids, e.Event.ID)
 		}
@@ -226,6 +227,17 @@ func TestRunOncePostsInOrderThenCommits(t *testing.T) {
 		t.Fatalf("committed cursor %q", e.cursor())
 	}
 	notContain(t, "stderr", errOut)
+}
+
+func TestUserAgentIsRigRelayVersion(t *testing.T) {
+	e, in := newEnv(t), newIngest(t)
+	e.login(in.srv.URL, patSentinel)
+	if code, _, errOut := e.do(context.Background(), "", e.runArgs(in.srv.URL, "--once")...); code != 0 {
+		t.Fatal(errOut)
+	}
+	if got, want := in.reqs[0].ua, "rig-relay/"+version; got != want {
+		t.Fatalf("User-Agent %q, want %q", got, want)
+	}
 }
 
 func TestSourceCarriesRepoCloneAndWorkflow(t *testing.T) {
@@ -572,8 +584,12 @@ func TestUsageErrors(t *testing.T) {
 	}
 	for name, args := range cases {
 		t.Run(name, func(t *testing.T) {
-			if code, _, _ := e.do(context.Background(), "x\n", args...); code != 2 {
+			code, _, errOut := e.do(context.Background(), "x\n", args...)
+			if code != 2 {
 				t.Fatalf("exit %d", code)
+			}
+			if !strings.Contains(errOut, "rig-relay") {
+				t.Fatalf("stderr %q does not name rig-relay", errOut)
 			}
 		})
 	}
