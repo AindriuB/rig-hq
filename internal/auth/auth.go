@@ -16,6 +16,8 @@ const (
 	ScopeEventsWrite = "rig.events:write"
 	ScopeRead        = "rig.read"
 	ScopeAdmin       = "rig.admin"
+	ScopeReadOrg     = "rig.read:org"
+	ScopeCostRead    = "rig.cost:read"
 )
 
 // DefaultRealmID is the single realm used until multi-realm support lands.

@@ -178,3 +178,16 @@ func TestNoPlaintextInErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateScopesOrgCost(t *testing.T) {
+	for _, s := range []string{"rig.events:write", "rig.read", "rig.read:org", "rig.cost:read", "rig.admin"} {
+		if err := ValidateScopes([]string{s}); err != nil {
+			t.Errorf("%q: %v", s, err)
+		}
+	}
+	for _, s := range []string{"rig.read:all", "rig.cost:Read", "rig.cost", "rig.read:org "} {
+		if err := ValidateScopes([]string{s}); err == nil {
+			t.Errorf("%q accepted", s)
+		}
+	}
+}

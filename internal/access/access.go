@@ -16,9 +16,10 @@ type Scope struct {
 	Teams []string
 }
 
-// Resolve turns p into its read scope. rig.admin reads org-wide.
+// Resolve turns p into its read scope. rig.admin reads org-wide, and so does
+// rig.read together with rig.read:org.
 func Resolve(ctx context.Context, l TeamLookup, p auth.Principal) (Scope, error) {
-	if p.HasScope(auth.ScopeAdmin) {
+	if p.HasScope(auth.ScopeAdmin) || (p.HasScope(auth.ScopeRead) && p.HasScope(auth.ScopeReadOrg)) {
 		return Scope{All: true}, nil
 	}
 	teams, err := l(ctx, p.RealmID, p.Subject)
@@ -29,6 +30,26 @@ func Resolve(ctx context.Context, l TeamLookup, p auth.Principal) (Scope, error)
 		teams = []string{}
 	}
 	return Scope{Teams: teams}, nil
+}
+
+// ResolveCost turns p into its cost scope: every team for rig.admin, the
+// caller's teams for rig.cost:read, and ok == false otherwise. No read scope
+// grants it.
+func ResolveCost(ctx context.Context, l TeamLookup, p auth.Principal) (Scope, bool, error) {
+	if p.HasScope(auth.ScopeAdmin) {
+		return Scope{All: true}, true, nil
+	}
+	if !p.HasScope(auth.ScopeCostRead) {
+		return Scope{}, false, nil
+	}
+	teams, err := l(ctx, p.RealmID, p.Subject)
+	if err != nil {
+		return Scope{}, false, err
+	}
+	if teams == nil {
+		teams = []string{}
+	}
+	return Scope{Teams: teams}, true, nil
 }
 
 // TeamFilter is nil for an org-wide scope, else Teams (non-nil, so a caller in
