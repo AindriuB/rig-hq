@@ -103,7 +103,7 @@ Token spend and developer time are the same shape from different sources. Pricin
 
 - Distroless multi-arch (amd64, arm64) image `ghcr.io/aindriub/rig-hq`.
 - `compose.yaml` with rig-hq and Postgres for one-command setup. Multi-node means several rig-hq against one Postgres.
-- Signed releases following rig's `docs/release.md` habits, with manual publish.
+- Releases signed with cosign keyless (not rigsign; DECISIONS.md, 2026-11-29, task 37), with manual publish.
 - Homelab PoC: `rig.local` behind Caddy, `auth.local` as issuer.
 - CI on GitHub Actions.
 
