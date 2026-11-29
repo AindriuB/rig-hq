@@ -58,6 +58,9 @@ func ParseTTL(s string) (time.Duration, error) {
 		if err != nil {
 			return 0, fmt.Errorf("invalid ttl %q", s)
 		}
+		if n > int64(builtin.MaxTTL/(24*time.Hour)) {
+			return 0, fmt.Errorf("ttl exceeds maximum of %s", builtin.MaxTTL)
+		}
 		return time.Duration(n) * 24 * time.Hour, nil
 	}
 	d, err := time.ParseDuration(s)

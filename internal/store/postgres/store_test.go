@@ -471,8 +471,9 @@ func TestRawValidation(t *testing.T) {
 			if !errors.As(err, &ie) || len(ie.Events) != 1 || ie.Events[0].Index != 1 || ie.Events[0].ID != "01B" {
 				t.Fatalf("got %#v", ie)
 			}
-			if got, _ := s.TaskEvents(ctx, 1, "r", "t1"); len(got) != 0 {
-				t.Fatalf("stored %v", got)
+			got, err := s.TaskEvents(ctx, 1, "r", "t1")
+			if err != nil || len(got) != 0 {
+				t.Fatalf("stored %v err %v", got, err)
 			}
 		})
 	}

@@ -21,7 +21,7 @@ func TestParseTTL(t *testing.T) {
 			t.Errorf("%q: %v %v", in, got, err)
 		}
 	}
-	for _, in := range []string{"x", "d", "1.5d", "-"} {
+	for _, in := range []string{"x", "d", "1.5d", "-", "213505d", "367d", "400d", "2147483647d"} {
 		if _, err := ParseTTL(in); err == nil {
 			t.Errorf("%q accepted", in)
 		}

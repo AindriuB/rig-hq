@@ -198,7 +198,14 @@ func TestKeysUnavailable(t *testing.T) {
 				t.Fatal(err)
 			}
 			iss.BreakKeys(mode)
-			unavailable(t, a, iss.Sign(claims(iss, nil)))
+			ch := async(context.Background(), a, iss.Sign(claims(iss, nil)))
+			select {
+			case r := <-ch:
+				wantUnavailable(t, r.err)
+			case <-time.After(3 * time.Second):
+				iss.FixKeys()
+				t.Fatal("Authenticate did not return within its own deadline")
+			}
 		})
 	}
 }

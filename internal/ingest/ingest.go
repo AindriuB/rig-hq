@@ -314,6 +314,9 @@ func checkEvent(i int, task taskField, raw json.RawMessage, ev *eventlog.Event) 
 	add := func(field, reason string) {
 		errs = append(errs, eventError{Index: i, ID: clip(ev.ID), Field: field, Reason: reason})
 	}
+	if task.Null {
+		add("task", "must not be null")
+	}
 	if err := json.Unmarshal(raw, ev); err != nil {
 		field := "event"
 		var ute *json.UnmarshalTypeError
@@ -336,9 +339,6 @@ func checkEvent(i int, task taskField, raw json.RawMessage, ev *eventlog.Event) 
 	text("id", ev.ID, 1, 128)
 	text("kind", ev.Kind, 1, 128)
 	text("actor", ev.Actor, 0, 1024)
-	if task.Null {
-		add("task", "must not be null")
-	}
 	text("task", task.V, 0, 128)
 	if ev.Seq < 1 || ev.Seq > maxInt4 {
 		add("seq", "is outside 1..2147483647")

@@ -60,20 +60,9 @@ func (s *Store) RefreshTask(ctx context.Context, realm int64, repoKey, taskID st
 		return fmt.Errorf("refresh task: lock: %w", err)
 	}
 
-	events, err := projEvents(ctx, tx, realm, repoKey, taskID)
+	events, developers, count, lastPos, err := projEvents(ctx, tx, realm, repoKey, taskID)
 	if err != nil {
 		return err
-	}
-	var developers []string
-	var count, lastPos int64
-	err = tx.QueryRow(ctx, `select
-			coalesce((select array_agg(d order by d collate "C") from
-				(select distinct developer d from events where realm_id=$1 and repo_key=$2 and task_id=$3) x), '{}'),
-			count(*), coalesce(max(pos), 0)
-		from events where realm_id=$1 and repo_key=$2 and task_id=$3`,
-		realm, repoKey, taskID).Scan(&developers, &count, &lastPos)
-	if err != nil {
-		return fmt.Errorf("refresh task: stats: %w", err)
 	}
 
 	row, ok := fold(events, developers)
@@ -122,30 +111,35 @@ func projCommit(ctx context.Context, tx pgx.Tx) error {
 	return nil
 }
 
-// projEvents reads a log's events in (seq, id) order inside tx.
-func projEvents(ctx context.Context, tx pgx.Tx, realm int64, repoKey, taskID string) ([]eventlog.Event, error) {
-	rows, err := tx.Query(ctx, `select raw from events
-		where realm_id=$1 and repo_key=$2 and task_id=$3 order by seq, id`, realm, repoKey, taskID)
+// projEvents reads a log's events in (seq, id) order inside tx, together with
+// the developers, event count and last position of the same log. One
+// statement means one snapshot, so the stats always describe the events.
+func projEvents(ctx context.Context, tx pgx.Tx, realm int64, repoKey, taskID string) (out []eventlog.Event, developers []string, count, lastPos int64, err error) {
+	rows, err := tx.Query(ctx, `with e as (
+			select raw, seq, id, developer, pos from events where realm_id=$1 and repo_key=$2 and task_id=$3)
+		select raw,
+			coalesce((select array_agg(d order by d collate "C") from (select distinct developer d from e) x), '{}'),
+			(select count(*) from e), (select coalesce(max(pos), 0) from e)
+		from e order by seq, id`, realm, repoKey, taskID)
 	if err != nil {
-		return nil, fmt.Errorf("refresh task: events: %w", err)
+		return nil, nil, 0, 0, fmt.Errorf("refresh task: events: %w", err)
 	}
 	defer rows.Close()
-	var out []eventlog.Event
 	for rows.Next() {
 		var raw []byte
-		if err := rows.Scan(&raw); err != nil {
-			return nil, fmt.Errorf("refresh task: events: %w", err)
+		if err := rows.Scan(&raw, &developers, &count, &lastPos); err != nil {
+			return nil, nil, 0, 0, fmt.Errorf("refresh task: events: %w", err)
 		}
 		var ev eventlog.Event
 		if err := json.Unmarshal(raw, &ev); err != nil {
-			return nil, fmt.Errorf("refresh task: decode: %w", err)
+			return nil, nil, 0, 0, fmt.Errorf("refresh task: decode: %w", err)
 		}
 		out = append(out, ev)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("refresh task: events: %w", err)
+		return nil, nil, 0, 0, fmt.Errorf("refresh task: events: %w", err)
 	}
-	return out, nil
+	return out, developers, count, lastPos, nil
 }
 
 // TaskRowByKey returns one task's row, or ErrNotFound.

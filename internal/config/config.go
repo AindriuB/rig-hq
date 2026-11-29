@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"strings"
@@ -60,6 +61,9 @@ func Load(path string, getenv func(string) string) (Config, error) {
 		if err := dec.Decode(&f); err != nil {
 			// Decode errors name keys and offsets, never values.
 			return Config{}, fmt.Errorf("parse config: %w", err)
+		}
+		if _, err := dec.Token(); err != io.EOF {
+			return Config{}, fmt.Errorf("parse config %s: trailing data after the first JSON value", path)
 		}
 		c = f.Config
 		if f.ShutdownTimeout != nil {
