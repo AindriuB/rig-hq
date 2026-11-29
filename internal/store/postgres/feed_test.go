@@ -224,3 +224,53 @@ func TestFeedItemFields(t *testing.T) {
 		t.Fatalf("%+v", it)
 	}
 }
+
+func TestFeedHeadNoLoss(t *testing.T) {
+	dsn := pgtest.DSN(t)
+	s := pgtest.Open(t, dsn)
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	c, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close(ctx)
+	tx, err := c.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	e := ev("01A", 1)
+	raw, _ := json.Marshal(e)
+	if _, err := tx.Exec(ctx, `insert into events (realm_id,id,repo_key,task_id,clone_id,developer,seq,v,kind,actor,time,raw)
+		values (1,'01A','r','t1','c','d',1,1,'note','a',$1,$2)`, e.Time, raw); err != nil {
+		t.Fatal(err)
+	}
+	head, err := s.FeedHead(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.AppendEvents(ctx, 1, []postgres.EventRecord{feedRec("r", "01B", "note")}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		items, err := s.Feed(ctx, 1, postgres.FeedFilter{After: head})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids := feedIDs(t, items)
+		if len(ids) >= 2 {
+			feedEq(t, "after head", ids, []string{"01A", "01B"})
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("feed after head shows %v", ids)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
