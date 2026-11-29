@@ -284,10 +284,18 @@ func TestComposeStack(t *testing.T) {
 	onA := taskOn(t, a, read)
 
 	// AC6
-	dc("restart", "righq", "righq-b")
+	// down without -v removes the containers and keeps only named volumes.
+	cancel()
+	dc("down", "--remove-orphans")
+	dc("up", "-d")
 	waitReady(t, a)
 	waitReady(t, b)
 	if after := taskOn(t, a, read); after != onA {
-		t.Errorf("task after restart = %+v, before %+v", after, onA)
+		t.Errorf("task after down/up = %+v, before %+v", after, onA)
+	}
+	c, fb, err := get(a+"/v1/events", read)
+	var feed struct{ Items []any }
+	if err != nil || c != 200 || json.Unmarshal(fb, &feed) != nil || len(feed.Items) != 3 {
+		t.Errorf("GET /v1/events after down/up: %d %v %s, want 3 items", c, err, fb)
 	}
 }
