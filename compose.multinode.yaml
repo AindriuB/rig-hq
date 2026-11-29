@@ -1,0 +1,22 @@
+# Overlay: a second righq node on the same database.
+#   docker compose -f compose.yaml -f compose.multinode.yaml up -d
+services:
+  righq-b:
+    image: ghcr.io/aindriub/rig-hq:${RIGHQ_VERSION:-dev}
+    build:
+      context: .
+      args:
+        VERSION: "${RIGHQ_VERSION:-dev}"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+    environment:
+      RIGHQ_DATABASE_URL: postgres://righq:${RIGHQ_DB_PASSWORD}@postgres:5432/righq?sslmode=disable
+      RIGHQ_AUTH_MODE: ${RIGHQ_AUTH_MODE:-builtin}
+      RIGHQ_OIDC_ISSUER: ${RIGHQ_OIDC_ISSUER:-}
+      RIGHQ_OIDC_AUDIENCES: ${RIGHQ_OIDC_AUDIENCES:-}
+      RIGHQ_OIDC_CLIENT_IDS: ${RIGHQ_OIDC_CLIENT_IDS:-}
+      RIGHQ_LOG_LEVEL: ${RIGHQ_LOG_LEVEL:-}
+    ports:
+      - "${RIGHQ_BIND:-127.0.0.1}:${RIGHQ_PORT_B:-8081}:8080"

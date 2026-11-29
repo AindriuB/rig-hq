@@ -39,3 +39,12 @@ jobs:
           push: false
           build-args: |
             VERSION=${{ github.sha }}
+  compose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.x'
+      - run: go test -tags compose -count=1 ./test/compose/...
