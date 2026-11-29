@@ -588,6 +588,9 @@ func TestUsageErrors(t *testing.T) {
 			if code != 2 {
 				t.Fatalf("exit %d", code)
 			}
+			if name != "no args" && !strings.HasPrefix(errOut, "rig-relay:") {
+				t.Fatalf("stderr %q does not start with rig-relay:", errOut)
+			}
 			if !strings.Contains(errOut, "rig-relay") {
 				t.Fatalf("stderr %q does not name rig-relay", errOut)
 			}
