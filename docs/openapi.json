@@ -116,7 +116,7 @@
             }
           },
           "503": {
-            "description": "`STORE_UNAVAILABLE`; retry after the `Retry-After` delay.",
+            "description": "`STORE_UNAVAILABLE` or `AUTH_UNAVAILABLE`; retry after the `Retry-After` delay.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -230,7 +230,7 @@
             }
           },
           "503": {
-            "description": "`STORE_UNAVAILABLE`; retry after the `Retry-After` delay.",
+            "description": "`STORE_UNAVAILABLE` or `AUTH_UNAVAILABLE`; retry after the `Retry-After` delay.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -357,7 +357,7 @@
             }
           },
           "503": {
-            "description": "`STORE_UNAVAILABLE`; retry after the `Retry-After` delay.",
+            "description": "`STORE_UNAVAILABLE` or `AUTH_UNAVAILABLE`; retry after the `Retry-After` delay.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -441,7 +441,7 @@
             }
           },
           "503": {
-            "description": "`STORE_UNAVAILABLE`; retry after the `Retry-After` delay.",
+            "description": "`STORE_UNAVAILABLE` or `AUTH_UNAVAILABLE`; retry after the `Retry-After` delay.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -546,7 +546,7 @@
             }
           },
           "503": {
-            "description": "`STORE_UNAVAILABLE`; retry after the `Retry-After` delay.",
+            "description": "`STORE_UNAVAILABLE` or `AUTH_UNAVAILABLE`; retry after the `Retry-After` delay.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -721,7 +721,7 @@
             }
           },
           "503": {
-            "description": "`STORE_UNAVAILABLE`; retry after the `Retry-After` delay.",
+            "description": "`STORE_UNAVAILABLE` or `AUTH_UNAVAILABLE`; retry after the `Retry-After` delay.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -864,7 +864,7 @@
             }
           },
           "503": {
-            "description": "`STORE_UNAVAILABLE`; retry after the `Retry-After` delay.",
+            "description": "`STORE_UNAVAILABLE` or `AUTH_UNAVAILABLE`; retry after the `Retry-After` delay.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -1034,7 +1034,7 @@
             }
           },
           "503": {
-            "description": "`STORE_UNAVAILABLE`; retry after the `Retry-After` delay.",
+            "description": "`STORE_UNAVAILABLE` or `AUTH_UNAVAILABLE`; retry after the `Retry-After` delay.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -1118,7 +1118,7 @@
             }
           },
           "503": {
-            "description": "`STORE_UNAVAILABLE`; retry after the `Retry-After` delay.",
+            "description": "`STORE_UNAVAILABLE` or `AUTH_UNAVAILABLE`; retry after the `Retry-After` delay.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -1226,7 +1226,7 @@
             }
           },
           "503": {
-            "description": "`STORE_UNAVAILABLE`; retry after the `Retry-After` delay.",
+            "description": "`STORE_UNAVAILABLE` or `AUTH_UNAVAILABLE`; retry after the `Retry-After` delay.",
             "content": {
               "application/problem+json": {
                 "schema": {

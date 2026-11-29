@@ -346,6 +346,25 @@ func TestStreamErrors(t *testing.T) {
 	}
 }
 
+func TestStreamCursorErrorNames(t *testing.T) {
+	e := streamSetup(t, nil)
+	for _, c := range []struct{ target, lei, want, not string }{
+		{"/v1/events/stream", "%%", "Last-Event-ID", "since"},
+		{"/v1/events/stream?since=%25%25", "", "since", "Last-Event-ID"},
+	} {
+		req := httptest.NewRequest("GET", c.target, nil)
+		req.Header.Set("Authorization", "Bearer admin")
+		if c.lei != "" {
+			req.Header.Set("Last-Event-ID", c.lei)
+		}
+		w := httptest.NewRecorder()
+		e.feed.ServeHTTP(w, req)
+		if b := w.Body.String(); w.Code != 400 || !strings.Contains(b, c.want) || strings.Contains(b, c.not) {
+			t.Errorf("%s: %d %s", c.target, w.Code, b)
+		}
+	}
+}
+
 func TestStreamScope(t *testing.T) {
 	e := streamSetup(t, func(d *feedapi.StreamDeps) { d.Poll = 20 * time.Millisecond })
 	for _, f := range []func() error{

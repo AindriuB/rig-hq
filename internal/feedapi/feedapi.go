@@ -83,10 +83,11 @@ func checkEmpty(w http.ResponseWriter, q url.Values) bool {
 }
 
 // decodeSince decodes a non-empty cursor, answering 400 INVALID_CURSOR.
-func decodeSince(w http.ResponseWriter, since string) (wireCursor, bool) {
+// name is the input the cursor came from ("since" or "Last-Event-ID").
+func decodeSince(w http.ResponseWriter, name, since string) (wireCursor, bool) {
 	var c wireCursor
 	if err := httpx.DecodeCursor(since, &c); err != nil || c.P < 0 {
-		httpx.Problem(w, http.StatusBadRequest, "INVALID_CURSOR", "since is not a valid cursor", nil)
+		httpx.Problem(w, http.StatusBadRequest, "INVALID_CURSOR", name+" is not a valid cursor", nil)
 		return c, false
 	}
 	return c, true
@@ -138,7 +139,7 @@ func (d Deps) events(w http.ResponseWriter, r *http.Request) {
 	var after wireCursor
 	if q.Has("since") && since != "" {
 		var ok bool
-		if after, ok = decodeSince(w, since); !ok {
+		if after, ok = decodeSince(w, "since", since); !ok {
 			return
 		}
 	} else {

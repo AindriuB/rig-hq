@@ -180,7 +180,7 @@ func DecodeCursor(s string, v any) error {
 func SetNextLink(w http.ResponseWriter, r *http.Request, param, value string) {
 	q := r.URL.Query()
 	q.Set(param, value)
-	w.Header().Set("Link", "<"+r.URL.Path+"?"+q.Encode()+`>; rel="next"`)
+	w.Header().Set("Link", "<"+r.URL.EscapedPath()+"?"+q.Encode()+`>; rel="next"`)
 }
 
 // IsTransient reports whether err is a store failure worth retrying.

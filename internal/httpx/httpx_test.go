@@ -169,6 +169,14 @@ func TestNextLink(t *testing.T) {
 	}
 }
 
+func TestNextLinkKeepsEscapedPath(t *testing.T) {
+	w := httptest.NewRecorder()
+	SetNextLink(w, httptest.NewRequest("GET", "/v1/tasks/a%3Fb%3E/events?limit=2", nil), "cursor", "N")
+	if l := w.Header().Get("Link"); !strings.HasPrefix(l, "</v1/tasks/a%3Fb%3E/events?") {
+		t.Fatal(l)
+	}
+}
+
 func TestStoreError(t *testing.T) {
 	log := discard()
 	for _, err := range []error{&pgconn.PgError{Code: "08006", Message: "conn"}, context.DeadlineExceeded, &pgconn.PgError{Code: "40P01"}} {
