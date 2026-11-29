@@ -146,7 +146,8 @@ non-final state, the count of tasks in it and their age in that state
 
 Both answers carry an `ETag` and `Cache-Control: private, no-cache`, so a
 client can revalidate with `If-None-Match` and get a 304. The ages in
-`/states` move with the clock, so its `ETag` rarely repeats.
+`/states` are measured at the second, so conditional requests work within
+the same second of data.
 
 ## Usage and cost
 
