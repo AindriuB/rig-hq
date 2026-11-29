@@ -3,8 +3,8 @@
 `righq` is the server side of rig. It serves the operational endpoints,
 migrates Postgres, authenticates `/v1/` and serves the `/v1` API: ingest of
 rig event batches and read endpoints for tasks, the org feed, the summary and
-the org model. The live SSE stream and the relay (`righq-relay`) are not built
-yet (see `docs/design.md`).
+the org model, plus a live SSE event stream that works across several `righq`
+nodes sharing one Postgres. The relay is `righq-relay` (see `docs/design.md`).
 
 ## Running
 
@@ -70,6 +70,7 @@ are `application/problem+json` with a stable `code`.
 |---|---|
 | `POST /v1/events` | `rig.events:write` |
 | `GET /v1/events` | `rig.read` |
+| `GET /v1/events/stream` | `rig.read` |
 | `GET /v1/tasks`, `/v1/tasks/{id}`, `/v1/tasks/{id}/events` | `rig.read` |
 | `GET /v1/summary` | `rig.read` |
 | `GET /v1/teams`, `/v1/developers`, `/v1/repos` | `rig.read` |
@@ -77,3 +78,8 @@ are `application/problem+json` with a stable `code`.
 Reads are limited to the caller's teams; a task outside them answers 404. A
 query parameter that is present but empty is a 400 `INVALID_PARAMETER`. A
 JSON `null` task in an ingest item is a 422 `INVALID_EVENTS`.
+
+`GET /v1/events/stream` sends the same visible events as `GET /v1/events` as
+server-sent events, starting live at the feed head. Each frame's `id` is the feed
+cursor; reconnect with `Last-Event-ID` to resume without gaps, on any node. A
+stream ends after at most 15 minutes and on server shutdown.
