@@ -338,6 +338,21 @@ func TestStreamErrors(t *testing.T) {
 			t.Errorf("%s %q: %d %s %s", c.target, c.lei, w.Code, w.Header().Get("Content-Type"), w.Body)
 		}
 	}
+	for _, c := range []struct{ target, lei, want, not string }{
+		{"/v1/events/stream", "%%", "Last-Event-ID", "since"},
+		{"/v1/events/stream?since=%25%25", "", "since", "Last-Event-ID"},
+	} {
+		req := httptest.NewRequest("GET", c.target, nil)
+		req.Header.Set("Authorization", "Bearer admin")
+		if c.lei != "" {
+			req.Header.Set("Last-Event-ID", c.lei)
+		}
+		w := httptest.NewRecorder()
+		e.feed.ServeHTTP(w, req)
+		if b := w.Body.String(); w.Code != 400 || !strings.Contains(b, c.want) || strings.Contains(b, c.not) {
+			t.Errorf("%s: %d %s", c.target, w.Code, b)
+		}
+	}
 	e.s.err = errors.New("boom")
 	w := get(e.feed, "admin", "/v1/events/stream")
 	if w.Code < 500 || strings.Contains(w.Header().Get("Content-Type"), "text/event-stream") ||

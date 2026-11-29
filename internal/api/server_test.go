@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -218,5 +220,57 @@ func TestMalformedRoutePanics(t *testing.T) {
 			}()
 			routed(p)
 		}()
+	}
+}
+
+func TestMethodNotAllowedAcrossPatterns(t *testing.T) {
+	s := routed("GET /v1/things/{id}", "POST /v1/things/new")
+	w := get(s.Handler(), "DELETE", "/v1/things/new")
+	if w.Code != 405 || w.Header().Get("Allow") != "GET, HEAD, POST" {
+		t.Fatalf("%d %q", w.Code, w.Header().Get("Allow"))
+	}
+}
+
+func TestEmptyMethodRoutePanics(t *testing.T) {
+	defer func() {
+		if recover() == nil {
+			t.Error("no panic for empty method")
+		}
+	}()
+	routed(" /v1/any")
+}
+
+func TestReadyzOneCheckInFlight(t *testing.T) {
+	block := make(chan struct{})
+	var cur, max, calls atomic.Int32
+	s := NewServer(Options{Ready: []ReadyCheck{{"stuck", func(context.Context) error {
+		calls.Add(1)
+		n := cur.Add(1)
+		for {
+			m := max.Load()
+			if n <= m || max.CompareAndSwap(m, n) {
+				break
+			}
+		}
+		<-block
+		cur.Add(-1)
+		return nil
+	}}}})
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			start := time.Now()
+			f := failed(t, get(s.Handler(), "GET", "/readyz"))
+			if len(f) != 1 || time.Since(start) > 4*time.Second {
+				t.Errorf("%v after %v", f, time.Since(start))
+			}
+		}()
+	}
+	wg.Wait()
+	close(block)
+	if max.Load() > 1 || calls.Load() != 1 {
+		t.Fatalf("max in flight %d, calls %d", max.Load(), calls.Load())
 	}
 }

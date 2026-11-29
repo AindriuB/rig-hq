@@ -63,13 +63,13 @@ func (d StreamDeps) stream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Last-Event-ID, sent by EventSource on reconnect, wins over since.
-	start, from := q.Get("since"), q.Has("since")
+	start, from, name := q.Get("since"), q.Has("since"), "since"
 	if id := r.Header.Get("Last-Event-ID"); id != "" {
-		start, from = id, true
+		start, from, name = id, true, "Last-Event-ID"
 	}
 	var after wireCursor
 	if from {
-		if after, ok = decodeSince(w, start); !ok {
+		if after, ok = decodeSince(w, name, start); !ok {
 			return
 		}
 	}

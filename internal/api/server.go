@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -45,6 +46,8 @@ type Server struct {
 	opts     Options
 	handler  http.Handler
 	draining atomic.Bool
+	mu       sync.Mutex
+	calls    map[string]*call
 	requests *prometheus.CounterVec
 	duration *prometheus.HistogramVec
 }
@@ -56,7 +59,7 @@ func NewServer(opts Options) *Server {
 	if opts.Logger == nil {
 		opts.Logger = slog.New(slog.DiscardHandler)
 	}
-	s := &Server{opts: opts}
+	s := &Server{calls: map[string]*call{}, opts: opts}
 	s.requests = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "righq_http_requests_total", Help: "HTTP requests by method, route pattern and status code.",
 	}, []string{"method", "route", "code"})
@@ -82,16 +85,18 @@ func NewServer(opts Options) *Server {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write(righq.OpenAPI)
 	})
-	allowed := http.NewServeMux() // path patterns, to find the methods a path accepts
+	allowed := map[string]*http.ServeMux{} // one per path pattern: each is matched on its own
 	methods := map[string][]string{}
 	for _, rt := range opts.Routes {
 		method, path, ok := strings.Cut(rt.Pattern, " ")
-		if !ok || !strings.HasPrefix(path, "/v1/") || strings.ContainsAny(method, " /") {
+		if !ok || !strings.HasPrefix(path, "/v1/") || method == "" || strings.ContainsAny(method, " /") {
 			panic("api: malformed route pattern " + strconv.Quote(rt.Pattern))
 		}
 		mux.Handle(rt.Pattern, rt.Handler)
 		if _, seen := methods[path]; !seen {
-			allowed.Handle(path, http.NotFoundHandler())
+			m := http.NewServeMux()
+			m.Handle(path, http.NotFoundHandler())
+			allowed[path] = m
 		}
 		methods[path] = append(methods[path], method)
 	}
@@ -100,14 +105,19 @@ func NewServer(opts Options) *Server {
 		fallback = httpx.NotFound
 	}
 	mux.HandleFunc("/v1/", func(w http.ResponseWriter, r *http.Request) {
-		if _, path := allowed.Handler(r); path != "" {
-			set := map[string]bool{}
+		set := map[string]bool{}
+		for path, m := range allowed {
+			if _, p := m.Handler(r); p == "" {
+				continue
+			}
 			for _, m := range methods[path] {
 				set[m] = true
 				if m == http.MethodGet {
 					set[http.MethodHead] = true
 				}
 			}
+		}
+		if len(set) > 0 {
 			list := make([]string, 0, len(set))
 			for m := range set {
 				list = append(list, m)
@@ -135,11 +145,11 @@ func (s *Server) readyz(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, c := range s.opts.Ready {
 		ctx, cancel := context.WithTimeout(r.Context(), readyTimeout)
-		done := make(chan error, 1)
-		go func() { done <- c.Check(ctx) }()
+		fl := s.flight(c)
 		var err error
 		select {
-		case err = <-done:
+		case <-fl.done:
+			err = fl.err
 		case <-ctx.Done():
 			err = ctx.Err()
 		}
@@ -154,6 +164,37 @@ func (s *Server) readyz(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ready"})
+}
+
+// call is one in-flight run of a readiness check, shared by every request
+// that arrives while it runs.
+type call struct {
+	done chan struct{}
+	err  error
+}
+
+// flight returns the running call for c, starting one if none is in flight,
+// so a check that ignores its context is never run twice at once.
+func (s *Server) flight(c ReadyCheck) *call {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if fl, ok := s.calls[c.Name]; ok {
+		return fl
+	}
+	fl := &call{done: make(chan struct{})}
+	s.calls[c.Name] = fl
+	go func() {
+		// The check gets its own timeout, not a request's, so a shared call
+		// outlives the request that started it.
+		ctx, cancel := context.WithTimeout(context.Background(), readyTimeout)
+		defer cancel()
+		fl.err = c.Check(ctx)
+		s.mu.Lock()
+		delete(s.calls, c.Name)
+		s.mu.Unlock()
+		close(fl.done)
+	}()
+	return fl
 }
 
 type statusWriter struct {
