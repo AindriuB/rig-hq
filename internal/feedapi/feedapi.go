@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"time"
 
 	"github.com/AindriuB/rig-hq/internal/access"
@@ -49,25 +50,58 @@ type head struct {
 	ReceivedAt time.Time `json:"receivedAt"`
 }
 
+// appendItem writes one feed item, the event spliced in raw.
+func appendItem(buf *bytes.Buffer, it postgres.FeedItem) error {
+	var task *string
+	if it.TaskID != "" {
+		task = &it.TaskID
+	}
+	h, err := json.Marshal(head{it.RepoKey, task, it.Developer, it.CloneID, it.ReceivedAt})
+	if err != nil {
+		return err
+	}
+	buf.Write(h[:len(h)-1])
+	buf.WriteString(`,"event":`)
+	buf.Write(it.Raw)
+	buf.WriteByte('}')
+	return nil
+}
+
+// checkEmpty answers 400 when since or a kind is present but empty.
+func checkEmpty(w http.ResponseWriter, q url.Values) bool {
+	if q.Has("since") && q.Get("since") == "" {
+		httpx.InvalidParam(w, "since", "since must not be empty")
+		return false
+	}
+	for _, k := range q["kind"] {
+		if k == "" {
+			httpx.InvalidParam(w, "kind", "kind must not be empty")
+			return false
+		}
+	}
+	return true
+}
+
+// decodeSince decodes a non-empty cursor, answering 400 INVALID_CURSOR.
+func decodeSince(w http.ResponseWriter, since string) (wireCursor, bool) {
+	var c wireCursor
+	if err := httpx.DecodeCursor(since, &c); err != nil || c.P < 0 {
+		httpx.Problem(w, http.StatusBadRequest, "INVALID_CURSOR", "since is not a valid cursor", nil)
+		return c, false
+	}
+	return c, true
+}
+
 func writePage(w http.ResponseWriter, rows []postgres.FeedItem, next string) error {
 	var buf bytes.Buffer
 	buf.WriteString(`{"items":[`)
 	for i, it := range rows {
-		var task *string
-		if it.TaskID != "" {
-			task = &it.TaskID
-		}
-		h, err := json.Marshal(head{it.RepoKey, task, it.Developer, it.CloneID, it.ReceivedAt})
-		if err != nil {
-			return err
-		}
 		if i > 0 {
 			buf.WriteByte(',')
 		}
-		buf.Write(h[:len(h)-1])
-		buf.WriteString(`,"event":`)
-		buf.Write(it.Raw)
-		buf.WriteByte('}')
+		if err := appendItem(&buf, it); err != nil {
+			return err
+		}
 	}
 	n, _ := json.Marshal(next)
 	buf.WriteString(`],"next":`)
@@ -97,21 +131,14 @@ func (d Deps) events(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if q.Has("since") && q.Get("since") == "" {
-		httpx.InvalidParam(w, "since", "since must not be empty")
+	if !checkEmpty(w, q) {
 		return
-	}
-	for _, k := range q["kind"] {
-		if k == "" {
-			httpx.InvalidParam(w, "kind", "kind must not be empty")
-			return
-		}
 	}
 	since := q.Get("since")
 	var after wireCursor
 	if q.Has("since") && since != "" {
-		if err := httpx.DecodeCursor(since, &after); err != nil || after.P < 0 {
-			httpx.Problem(w, http.StatusBadRequest, "INVALID_CURSOR", "since is not a valid cursor", nil)
+		var ok bool
+		if after, ok = decodeSince(w, since); !ok {
 			return
 		}
 	} else {
