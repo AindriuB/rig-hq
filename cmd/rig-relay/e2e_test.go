@@ -236,9 +236,10 @@ func TestRelayEndToEnd(t *testing.T) {
 		pollItems(t, server+"/v1/tasks/"+id+"/events", read, func(got []string) bool { return strings.Join(got, ",") == strings.Join(wantIDs, ",") })
 	}
 
-	// AC4: nothing new sends nothing; one write adds one event.
+	// AC4: nothing new sends nothing; one write adds one event. The feed is
+	// capped by snapshot xmin, so a count is only trusted once an event written
+	// after the run under test is visible: that write is the sentinel.
 	runRelay()
-	feed(len(all))
 	rig("note", "add", ids[1], "--kind", "decision", "--text", "one more")
 	runRelay()
 	feed(len(all) + 1)
@@ -251,6 +252,11 @@ func TestRelayEndToEnd(t *testing.T) {
 	if err := os.Remove(cursors[0]); err != nil {
 		t.Fatal(err)
 	}
+	runRelay() // the replay
+	rig("note", "add", ids[1], "--kind", "decision", "--text", "after replay")
 	runRelay()
-	feed(len(all) + 1)
+	feed(len(all) + 2) // sentinel visible, so a duplicate from the replay would show
+	if _, err := os.Stat(cursors[0]); err != nil {
+		t.Fatalf("cursor not rewritten after the replay: %v", err)
+	}
 }

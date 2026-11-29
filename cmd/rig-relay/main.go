@@ -89,8 +89,25 @@ func (c *common) register(fs *flag.FlagSet) {
 
 func newFlags(name string, stderr io.Writer) *flag.FlagSet {
 	fs := flag.NewFlagSet("rig-relay "+name, flag.ContinueOnError)
-	fs.SetOutput(stderr)
+	fs.SetOutput(&prefixOnce{w: stderr})
 	return fs
+}
+
+// prefixOnce writes "rig-relay: " before the flag package's first output, so a
+// flag error reads like every other usage error.
+type prefixOnce struct {
+	w    io.Writer
+	done bool
+}
+
+func (p *prefixOnce) Write(b []byte) (int, error) {
+	if !p.done {
+		p.done = true
+		if _, err := io.WriteString(p.w, "rig-relay: "); err != nil {
+			return 0, err
+		}
+	}
+	return p.w.Write(b)
 }
 
 // loadConf resolves settings; a missing server is a usage error (2).
@@ -121,7 +138,7 @@ func loadConf(c common, o relayconf.Overrides, getenv func(string) string, stder
 	cfg, err := relayconf.Load(cfgPath, o, getenv, "")
 	if err != nil {
 		fmt.Fprintf(stderr, "rig-relay: %v\n", err)
-		if strings.HasPrefix(err.Error(), "server: not set") {
+		if errors.Is(err, relayconf.ErrServerNotSet) {
 			return cfg, 2
 		}
 		return cfg, 1
@@ -267,7 +284,7 @@ func runCmd(ctx context.Context, args []string, getenv func(string) string, stde
 		return 2
 	}
 	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "rig-relay run: unexpected argument %q\n", fs.Arg(0))
+		fmt.Fprintf(stderr, "rig-relay: run: unexpected argument %q\n", fs.Arg(0))
 		return 2
 	}
 	absRepo, err := filepath.Abs(*repo)
@@ -395,11 +412,11 @@ func loginCmd(ctx context.Context, args []string, getenv func(string) string, st
 	fs.Var(&scopes, "scope", "OIDC scope (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		// The flag package would echo the offending value, which may be a token.
-		fmt.Fprintln(stderr, "rig-relay login: invalid arguments; a token is read from stdin (--token takes no value), never given as an argument")
+		fmt.Fprintln(stderr, "rig-relay: login: invalid arguments; a token is read from stdin (--token takes no value), never given as an argument")
 		return 2
 	}
 	usageErr := func(msg string) int {
-		fmt.Fprintf(stderr, "rig-relay login: %s\n", msg)
+		fmt.Fprintf(stderr, "rig-relay: login: %s\n", msg)
 		return 2
 	}
 	switch {
@@ -418,7 +435,7 @@ func loginCmd(ctx context.Context, args []string, getenv func(string) string, st
 	if *tok {
 		line, err := bufio.NewReader(io.LimitReader(stdin, 1<<20)).ReadString('\n')
 		if err != nil && err != io.EOF {
-			fmt.Fprintf(stderr, "rig-relay login: read token: %v\n", err)
+			fmt.Fprintf(stderr, "rig-relay: login: read token: %v\n", err)
 			return 1
 		}
 		t := strings.TrimSpace(line)
@@ -435,7 +452,7 @@ func loginCmd(ctx context.Context, args []string, getenv func(string) string, st
 				}
 			})
 		if err != nil {
-			fmt.Fprintf(stderr, "rig-relay login: %v\n", err)
+			fmt.Fprintf(stderr, "rig-relay: login: %v\n", err)
 			return 1
 		}
 		cred = credential{Kind: "oidc", Issuer: *issuer, ClientID: *clientID, Scopes: scopes,
@@ -449,7 +466,7 @@ func loginCmd(ctx context.Context, args []string, getenv func(string) string, st
 		}
 	}
 	if err != nil {
-		fmt.Fprintf(stderr, "rig-relay login: store credential: %v\n", err)
+		fmt.Fprintf(stderr, "rig-relay: login: store credential: %v\n", err)
 		return 1
 	}
 	fmt.Fprintf(stderr, "rig-relay: logged in to %s\n", cfg.Server)
@@ -464,7 +481,7 @@ func logoutCmd(ctx context.Context, args []string, getenv func(string) string, s
 		return 2
 	}
 	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "rig-relay logout: unexpected argument %q\n", fs.Arg(0))
+		fmt.Fprintf(stderr, "rig-relay: logout: unexpected argument %q\n", fs.Arg(0))
 		return 2
 	}
 	cfg, code := loadConf(c, relayconf.Overrides{}, getenv, stderr)
@@ -476,7 +493,7 @@ func logoutCmd(ctx context.Context, args []string, getenv func(string) string, s
 		err = st.Delete(ctx, cfg.Server)
 	}
 	if err != nil {
-		fmt.Fprintf(stderr, "rig-relay logout: %v\n", err)
+		fmt.Fprintf(stderr, "rig-relay: logout: %v\n", err)
 		return 1
 	}
 	fmt.Fprintf(stdout, "logged out of %s\n", cfg.Server)

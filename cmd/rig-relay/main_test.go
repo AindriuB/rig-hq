@@ -578,6 +578,7 @@ func TestUsageErrors(t *testing.T) {
 		"login unknown flag": {"login", "--bogus"},
 		"logout unknown":     {"logout", "--bogus"},
 		"run no server":      append([]string{"run", "--repo", e.repo}, noServer...),
+		"login no flags":     {"login"},
 		"login no server":    append([]string{"login", "--token"}, noServer...),
 		"logout no server":   append([]string{"logout"}, noServer...),
 		"run stray arg":      {"run", "stray"},
@@ -587,6 +588,9 @@ func TestUsageErrors(t *testing.T) {
 			code, _, errOut := e.do(context.Background(), "x\n", args...)
 			if code != 2 {
 				t.Fatalf("exit %d", code)
+			}
+			if name != "no args" && !strings.HasPrefix(errOut, "rig-relay:") {
+				t.Fatalf("stderr %q does not start with rig-relay:", errOut)
 			}
 			if !strings.Contains(errOut, "rig-relay") {
 				t.Fatalf("stderr %q does not name rig-relay", errOut)

@@ -1,6 +1,8 @@
 package relayconf
 
 import (
+	"errors"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -178,5 +180,99 @@ func TestDefaultPath(t *testing.T) {
 	p, err := DefaultPath()
 	if err != nil || !strings.HasSuffix(p, filepath.Join("rig-relay", "config.json")) {
 		t.Fatalf("%q %v", p, err)
+	}
+}
+
+func TestLosingIntervalLayerDoesNotFail(t *testing.T) {
+	p := write(t, t.TempDir(), `{"server":"https://a.example","interval":"soon"}`)
+	c, err := Load(p, Overrides{Interval: "5s"}, env(map[string]string{"RIGHQ_RELAY_INTERVAL": "soon"}), t.TempDir())
+	if err != nil || c.Interval != 5*time.Second {
+		t.Fatalf("flag over bad env and file: %+v %v", c, err)
+	}
+	c, err = Load(p, Overrides{}, env(map[string]string{"RIGHQ_RELAY_INTERVAL": "4s"}), t.TempDir())
+	if err != nil || c.Interval != 4*time.Second {
+		t.Fatalf("env over bad file: %+v %v", c, err)
+	}
+	if _, err = Load(p, Overrides{}, env(nil), t.TempDir()); err == nil || !strings.Contains(err.Error(), p) {
+		t.Fatalf("winning file layer: %v", err)
+	}
+	if _, err = Load(p, Overrides{}, env(map[string]string{"RIGHQ_RELAY_INTERVAL": "soon"}), t.TempDir()); err == nil || !strings.Contains(err.Error(), "RIGHQ_RELAY_INTERVAL") {
+		t.Fatalf("winning env layer: %v", err)
+	}
+	if _, err = Load(p, Overrides{Interval: "soon"}, env(nil), t.TempDir()); err == nil || !strings.Contains(err.Error(), "--interval") {
+		t.Fatalf("winning flag layer: %v", err)
+	}
+}
+
+func TestNoConfigDir(t *testing.T) {
+	t.Setenv("HOME", "")
+	t.Setenv("XDG_CONFIG_HOME", "")
+	if _, err := os.UserConfigDir(); err == nil {
+		t.Skip("UserConfigDir available on this platform")
+	}
+	repo := t.TempDir()
+	c, err := Load("", Overrides{Server: "https://a.example"}, env(nil), repo)
+	if err != nil || c.Store != "keychain" {
+		t.Fatalf("flag server: %+v %v", c, err)
+	}
+	if _, err = Load("", Overrides{}, env(map[string]string{"RIGHQ_RELAY_SERVER": "https://a.example"}), repo); err != nil {
+		t.Fatalf("env server: %v", err)
+	}
+	if _, err = Load("", Overrides{Server: "https://a.example", Store: "file"}, env(nil), repo); err == nil || !strings.Contains(err.Error(), "storeFile: no default location") {
+		t.Fatalf("store=file: %v", err)
+	}
+	_, err = Load("", Overrides{}, env(nil), repo)
+	if !errors.Is(err, ErrServerNotSet) || strings.HasSuffix(strings.TrimSpace(err.Error()), " in") {
+		t.Fatalf("missing server: %v", err)
+	}
+}
+
+func TestNormaliseServerZone(t *testing.T) {
+	got, err := NormaliseServer("https://[fe80::1%25eth0]:1/")
+	if err != nil || got != "https://[fe80::1%25eth0]:1" {
+		t.Fatalf("%q %v", got, err)
+	}
+	if _, err := url.Parse(got); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestFileRigEmptyRefused(t *testing.T) {
+	p := write(t, t.TempDir(), `{"server":"https://a.example","rig":""}`)
+	if _, err := Load(p, Overrides{}, env(nil), t.TempDir()); err == nil || !strings.Contains(err.Error(), "rig") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestMemberCaseRefused(t *testing.T) {
+	for _, body := range []string{`{"server":"https://a.example","MAXEVENTS":5}`, `{"Server":"https://a.example"}`} {
+		p := write(t, t.TempDir(), body)
+		if _, err := Load(p, Overrides{}, env(nil), t.TempDir()); err == nil || !strings.Contains(err.Error(), "unknown member") {
+			t.Errorf("%s: got %v", body, err)
+		}
+	}
+}
+
+func TestRefuseInRepoAncestorSameFile(t *testing.T) {
+	repo, other := t.TempDir(), t.TempDir()
+	// refuseInRepo walks the symlink-resolved path (TMPDIR may be a symlink).
+	other, err := filepath.EvalSymlinks(other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spelled := filepath.Join(other, "ALIAS")
+	orig := statFn
+	defer func() { statFn = orig }()
+	statFn = func(p string) (os.FileInfo, error) {
+		if p == spelled {
+			return os.Stat(repo)
+		}
+		return os.Stat(p)
+	}
+	if err := refuseInRepo(filepath.Join(spelled, "sub", "config.json"), repo); err == nil {
+		t.Fatal("want refusal for an ancestor that is the repo root")
+	}
+	if err := refuseInRepo(filepath.Join(other, "x", "config.json"), repo); err != nil {
+		t.Fatalf("unrelated path: %v", err)
 	}
 }

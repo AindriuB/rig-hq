@@ -38,6 +38,15 @@ const (
 	maxEvents   = 1000
 )
 
+// ErrServerNotSet is returned (wrapped) by Load when no layer sets a server.
+var ErrServerNotSet = errors.New("server: not set")
+
+// statFn is the stat seam refuseInRepo's ancestor walk uses; tests replace it.
+var statFn = os.Stat
+
+// fileMembers are the documented member names; matching is case-sensitive.
+var fileMembers = map[string]bool{"server": true, "rig": true, "interval": true, "store": true, "storeFile": true, "maxEvents": true, "maxBytes": true}
+
 type fileConfig struct {
 	Server    *string `json:"server"`
 	Rig       *string `json:"rig"`
@@ -68,13 +77,16 @@ func Load(path string, o Overrides, getenv func(string) string, repoRoot string)
 	if path == "" {
 		path = defPath
 	}
+	var fileInterval *string
 	if path != "" {
 		if err := refuseInRepo(path, repoRoot); err != nil {
 			return Config{}, err
 		}
-		if err := applyFile(&c, path); err != nil {
+		fi, err := applyFile(&c, path)
+		if err != nil {
 			return Config{}, err
 		}
+		fileInterval = fi
 	}
 	env := func(k string, dst *string) {
 		if v := getenv(k); v != "" {
@@ -87,13 +99,6 @@ func Load(path string, o Overrides, getenv func(string) string, repoRoot string)
 	env("RIGHQ_RELAY_STORE", &c.Store)
 	env("RIGHQ_RELAY_STORE_FILE", &c.StoreFile)
 	env("RIGHQ_RELAY_INTERVAL", &interval)
-	if interval != "" {
-		d, err := time.ParseDuration(interval)
-		if err != nil {
-			return Config{}, errors.New("RIGHQ_RELAY_INTERVAL (interval): not a valid duration")
-		}
-		c.Interval = d
-	}
 	if o.Server != "" {
 		c.Server = o.Server
 	}
@@ -106,16 +111,33 @@ func Load(path string, o Overrides, getenv func(string) string, repoRoot string)
 	if o.StoreFile != "" {
 		c.StoreFile = o.StoreFile
 	}
-	if o.Interval != "" {
+	// Only the winning layer's interval is parsed: a losing layer never fails the load.
+	switch {
+	case o.Interval != "":
 		d, err := time.ParseDuration(o.Interval)
 		if err != nil {
 			return Config{}, errors.New("--interval (interval): not a valid duration")
 		}
 		c.Interval = d
+	case interval != "":
+		d, err := time.ParseDuration(interval)
+		if err != nil {
+			return Config{}, errors.New("RIGHQ_RELAY_INTERVAL (interval): not a valid duration")
+		}
+		c.Interval = d
+	case fileInterval != nil:
+		d, err := time.ParseDuration(*fileInterval)
+		if err != nil {
+			return Config{}, fmt.Errorf("parse config %s: interval: not a valid duration", path)
+		}
+		c.Interval = d
 	}
 
 	if c.Server == "" {
-		return Config{}, fmt.Errorf("server: not set; give --server, RIGHQ_RELAY_SERVER or set \"server\" in %s", path)
+		if path == "" {
+			return Config{}, fmt.Errorf("%w; give --server or RIGHQ_RELAY_SERVER", ErrServerNotSet)
+		}
+		return Config{}, fmt.Errorf("%w; give --server, RIGHQ_RELAY_SERVER or set \"server\" in %s", ErrServerNotSet, path)
 	}
 	s, err := NormaliseServer(c.Server)
 	if err != nil {
@@ -134,31 +156,46 @@ func Load(path string, o Overrides, getenv func(string) string, repoRoot string)
 	if c.MaxBytes < minBytes || c.MaxBytes > maxBytes {
 		return Config{}, fmt.Errorf("maxBytes: %d must be between %d and %d", c.MaxBytes, minBytes, maxBytes)
 	}
-	if c.StoreFile == "" {
+	if c.StoreFile == "" && c.Store == "file" {
 		return Config{}, errors.New("storeFile: no default location available; set --store-file or RIGHQ_RELAY_STORE_FILE")
 	}
-	if err := refuseInRepo(c.StoreFile, repoRoot); err != nil {
-		return Config{}, fmt.Errorf("storeFile: %w", err)
+	if c.StoreFile != "" {
+		if err := refuseInRepo(c.StoreFile, repoRoot); err != nil {
+			return Config{}, fmt.Errorf("storeFile: %w", err)
+		}
 	}
 	return c, nil
 }
 
-func applyFile(c *Config, path string) error {
+// applyFile layers the file onto c and returns its raw interval, parsed only if it wins.
+func applyFile(c *Config, path string) (*string, error) {
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		return nil, nil
 	}
 	if err != nil {
-		return fmt.Errorf("read config %s: %w", path, err)
+		return nil, fmt.Errorf("read config %s: %w", path, err)
 	}
 	var f fileConfig
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&f); err != nil {
-		return fmt.Errorf("parse config %s: %w", path, err)
+		return nil, fmt.Errorf("parse config %s: %w", path, err)
 	}
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
-		return fmt.Errorf("parse config %s: unexpected data after the first JSON value", path)
+		return nil, fmt.Errorf("parse config %s: unexpected data after the first JSON value", path)
+	}
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal(data, &members); err != nil {
+		return nil, fmt.Errorf("parse config %s: %w", path, err)
+	}
+	for k := range members {
+		if !fileMembers[k] {
+			return nil, fmt.Errorf("parse config %s: unknown member %q", path, k)
+		}
+	}
+	if f.Rig != nil && *f.Rig == "" {
+		return nil, fmt.Errorf("parse config %s: rig: must not be empty", path)
 	}
 	if f.Server != nil {
 		c.Server = *f.Server
@@ -178,14 +215,7 @@ func applyFile(c *Config, path string) error {
 	if f.MaxBytes != nil {
 		c.MaxBytes = *f.MaxBytes
 	}
-	if f.Interval != nil {
-		d, err := time.ParseDuration(*f.Interval)
-		if err != nil {
-			return fmt.Errorf("parse config %s: interval: not a valid duration", path)
-		}
-		c.Interval = d
-	}
-	return nil
+	return f.Interval, nil
 }
 
 // resolve evaluates symlinks on p, or on its nearest existing ancestor.
@@ -229,7 +259,20 @@ func refuseInRepo(path, repoRoot string) error {
 	if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return fmt.Errorf("%s is inside the repository %s; refusing to read settings from it", path, root)
 	}
-	return nil
+	// Spelling can differ from the root's (case-insensitive volumes, aliases):
+	// compare each existing ancestor with the root by identity.
+	rootInfo, err := statFn(root)
+	if err != nil {
+		return nil
+	}
+	for a := p; ; a = filepath.Dir(a) {
+		if info, err := statFn(a); err == nil && os.SameFile(rootInfo, info) {
+			return fmt.Errorf("%s is inside the repository %s; refusing to read settings from it", path, root)
+		}
+		if filepath.Dir(a) == a {
+			return nil
+		}
+	}
 }
 
 // NormaliseServer validates a server URL and returns scheme://host[:port][/path].
@@ -251,13 +294,18 @@ func NormaliseServer(raw string) (string, error) {
 	case u.Fragment != "" || strings.Contains(raw, "#"):
 		return "", errors.New("URL must not contain a fragment")
 	}
-	host := strings.ToLower(u.Hostname())
+	host := u.Hostname()
+	zone := ""
+	if i := strings.Index(host, "%"); i >= 0 {
+		host, zone = host[:i], host[i:]
+	}
+	host = strings.ToLower(host)
 	if scheme == "http" && !loopback(host) {
 		return "", errors.New("http is allowed only for localhost, 127.0.0.0/8 and ::1; use https")
 	}
 	hp := host
 	if strings.Contains(host, ":") {
-		hp = "[" + host + "]"
+		hp = "[" + host + strings.ReplaceAll(zone, "%", "%25") + "]"
 	}
 	if p := u.Port(); p != "" {
 		hp += ":" + p
