@@ -10,9 +10,11 @@ import (
 	"time"
 
 	"github.com/AindriuB/rig-eventlog"
+	"github.com/AindriuB/rig-hq/internal/config"
 	"github.com/AindriuB/rig-hq/internal/projection"
 	"github.com/AindriuB/rig-hq/internal/store/postgres"
 	"github.com/AindriuB/rig-hq/internal/store/postgres/pgtest"
+	"github.com/jackc/pgx/v5"
 )
 
 func projEv(seq int, id, kind, data string) eventlog.Event {
@@ -132,6 +134,314 @@ func TestRefreshSerialises(t *testing.T) {
 	}
 	if row.EventCount != 2 {
 		t.Fatalf("event_count %d", row.EventCount)
+	}
+}
+
+type trow struct {
+	Seq               int
+	ID, From, To, Dev string
+	At                time.Time
+}
+
+func projDB(t *testing.T) (*postgres.Store, *pgx.Conn) {
+	t.Helper()
+	dsn := pgtest.DSN(t)
+	s := pgtest.Open(t, dsn)
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	c, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close(ctx) })
+	return s, c
+}
+
+func projTrans(t *testing.T, c *pgx.Conn) []trow {
+	t.Helper()
+	rows, err := c.Query(ctx, `select seq, event_id, from_state, to_state, developer, at from task_transitions
+		where realm_id=1 and repo_key='r' and task_id='T1' order by seq, event_id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var out []trow
+	for rows.Next() {
+		var r trow
+		if err := rows.Scan(&r.Seq, &r.ID, &r.From, &r.To, &r.Dev, &r.At); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func projStamps(t *testing.T, c *pgx.Conn) (started, closed *time.Time) {
+	t.Helper()
+	if err := c.QueryRow(ctx, `select started_at, closed_at from tasks where realm_id=1 and repo_key='r' and task_id='T1'`).
+		Scan(&started, &closed); err != nil {
+		t.Fatal(err)
+	}
+	return
+}
+
+func projTr(from, to string) string { return `{"from":"` + from + `","to":"` + to + `"}` }
+
+func TestTransitionsSchema(t *testing.T) {
+	s, c := projDB(t)
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := c.QueryRow(ctx, `select count(*) from pg_indexes where tablename='task_transitions' and indexname in
+		('task_transitions_state_idx','task_transitions_repo_idx')`).Scan(&n); err != nil || n != 2 {
+		t.Fatalf("indexes %d %v", n, err)
+	}
+	var cols int
+	if err := c.QueryRow(ctx, `select count(*) from information_schema.columns where table_name='tasks'
+		and column_name in ('started_at','closed_at') and is_nullable='YES' and data_type='timestamp with time zone'`).
+		Scan(&cols); err != nil || cols != 2 {
+		t.Fatalf("columns %d %v", cols, err)
+	}
+	if err := c.QueryRow(ctx, `select count(*) from information_schema.columns where table_name='task_transitions'`).
+		Scan(&n); err != nil || n != 9 {
+		t.Fatalf("task_transitions columns %d %v", n, err)
+	}
+}
+
+const projCreatedKit = `{"short":"t-1","slug":"s","title":"T","state":"planned","workflow":{"name":"kit-loop","version":1}}`
+
+func TestTransitionsRows(t *testing.T) {
+	s, c := projDB(t)
+	projAppend(t, s, "d1", projEv(1, "T1", "created", projCreatedKit))
+	projAppend(t, s, "d2", projEv(2, "E2", "transition", projTr("planned", "implementing")))
+	projAppend(t, s, "d3", projEv(3, "E3", "transition", projTr("implementing", "reviewed")))
+	projAppend(t, s, "d4", projEv(4, "E4", "transition", projTr("reviewed", "merged")))
+	if err := s.RefreshTask(ctx, 1, "r", "T1", projection.Fold); err != nil {
+		t.Fatal(err)
+	}
+	got := projTrans(t, c)
+	want := []trow{
+		{1, "T1", "", "planned", "d1", projEv(1, "", "", "").Time},
+		{2, "E2", "planned", "implementing", "d2", projEv(2, "", "", "").Time},
+		{3, "E3", "implementing", "reviewed", "d3", projEv(3, "", "", "").Time},
+		{4, "E4", "reviewed", "merged", "d4", projEv(4, "", "", "").Time},
+	}
+	if len(got) != 4 {
+		t.Fatalf("rows %+v", got)
+	}
+	for i := range want {
+		if got[i].Seq != want[i].Seq || got[i].ID != want[i].ID || got[i].From != want[i].From ||
+			got[i].To != want[i].To || got[i].Dev != want[i].Dev || !got[i].At.Equal(want[i].At) {
+			t.Fatalf("row %d: %+v want %+v", i, got[i], want[i])
+		}
+	}
+	started, closed := projStamps(t, c)
+	if started == nil || !started.Equal(want[1].At) || closed == nil || !closed.Equal(want[3].At) {
+		t.Fatalf("started %v closed %v", started, closed)
+	}
+}
+
+func TestTransitionsSkipped(t *testing.T) {
+	s, c := projDB(t)
+	projAppend(t, s, "d", projEv(5, "T1", "created", projCreatedKit))
+	bad := projEv(6, "B1", "transition", projTr("planned", "implementing"))
+	bad.V = 2
+	projAppend(t, s, "d", bad,
+		projEv(2, "B2", "transition", projTr("planned", "implementing")),
+		projEv(7, "B3", "transition", projTr("planned", "")),
+		projEv(8, "B4", "transition", `"x"`),
+		projEv(9, "B5", "created", projCreatedKit),
+		projEv(10, "B6", "field", `{"name":"title","value":"x"}`))
+	if err := s.RefreshTask(ctx, 1, "r", "T1", projection.Fold); err != nil {
+		t.Fatal(err)
+	}
+	got := projTrans(t, c)
+	if len(got) != 1 || got[0].ID != "T1" {
+		t.Fatalf("rows %+v", got)
+	}
+	if st, cl := projStamps(t, c); st != nil || cl != nil {
+		t.Fatalf("started %v closed %v", st, cl)
+	}
+}
+
+// TestTransitionsMatchFold checks every row against eventlog.Fold of the log
+// up to and including that row's event, with applied and skipped events mixed.
+func TestTransitionsMatchFold(t *testing.T) {
+	s, c := projDB(t)
+	late := projEv(3, "L1", "transition", projTr("a", "late"))
+	late.V = 2
+	evs := []eventlog.Event{
+		projEv(1, "T1", "created", projCreatedKit),
+		projEv(2, "E2", "transition", projTr("planned", "implementing")),
+		late,
+		projEv(4, "E4", "transition", projTr("x", "")),
+		projEv(5, "E5", "transition", projTr("implementing", "reviewed")),
+		projEv(6, "E6", "created", projCreatedKit),
+		projEv(7, "E7", "transition", `"x"`),
+		projEv(8, "E8", "field", `{"name":"title","value":"x"}`),
+		projEv(9, "E9", "transition", projTr("reviewed", "merged")),
+	}
+	projAppend(t, s, "d", evs...)
+	if err := s.RefreshTask(ctx, 1, "r", "T1", projection.Fold); err != nil {
+		t.Fatal(err)
+	}
+	got := projTrans(t, c)
+	applied := 0
+	for i, e := range evs {
+		if e.Kind != "transition" {
+			continue
+		}
+		before, _, _, _ := eventlog.Fold(evs[:i])
+		after, _, _, _ := eventlog.Fold(evs[:i+1])
+		if after.State != before.State || after.Previous != before.Previous {
+			applied++
+		}
+	}
+	if len(got) != 1+3 || applied != 3 {
+		t.Fatalf("rows %d applied %d: %+v", len(got), applied, got)
+	}
+	for _, r := range got {
+		var upto []eventlog.Event
+		for _, e := range evs {
+			if e.Seq <= r.Seq {
+				upto = append(upto, e)
+			}
+		}
+		task, _, _, _ := eventlog.Fold(upto)
+		if task.State != r.To {
+			t.Fatalf("row %s: fold state %q, row to %q", r.ID, task.State, r.To)
+		}
+	}
+}
+
+func TestTransitionsClamp(t *testing.T) {
+	s, c := projDB(t)
+	future := projEv(2, "E2", "transition", projTr("planned", "implementing"))
+	future.Time = time.Date(2099, 1, 1, 0, 0, 0, 0, time.UTC)
+	projAppend(t, s, "d", projEv(1, "T1", "created", projCreatedKit), future)
+	if err := s.RefreshTask(ctx, 1, "r", "T1", projection.Fold); err != nil {
+		t.Fatal(err)
+	}
+	got := projTrans(t, c)
+	var received time.Time
+	if err := c.QueryRow(ctx, `select received_at from events where id='E2'`).Scan(&received); err != nil {
+		t.Fatal(err)
+	}
+	if !got[1].At.Equal(received) || got[1].At.Year() == 2099 {
+		t.Fatalf("future at %v received %v", got[1].At, received)
+	}
+	if !got[0].At.Equal(projEv(1, "", "", "").Time) {
+		t.Fatalf("past at %v", got[0].At)
+	}
+}
+
+func TestTransitionsFinalStates(t *testing.T) {
+	s, c := projDB(t)
+	projAppend(t, s, "d", projEv(1, "T1", "created", projCreatedKit),
+		projEv(2, "E2", "transition", projTr("planned", "merged")))
+	custom := projection.Folder(config.FinalStates{Default: []string{"done"}})
+	if err := s.RefreshTask(ctx, 1, "r", "T1", custom); err != nil {
+		t.Fatal(err)
+	}
+	if _, cl := projStamps(t, c); cl != nil {
+		t.Fatalf("closed %v with custom final states", cl)
+	}
+	if err := s.RefreshTask(ctx, 1, "r", "T1", projection.Fold); err != nil {
+		t.Fatal(err)
+	}
+	if _, cl := projStamps(t, c); cl == nil || !cl.Equal(projEv(2, "", "", "").Time) {
+		t.Fatalf("closed %v with default final states", cl)
+	}
+}
+
+func TestTransitionsStartedReentry(t *testing.T) {
+	s, c := projDB(t)
+	basic := `{"short":"t-1","slug":"s","title":"T","state":"open","workflow":{"name":"basic","version":1}}`
+	projAppend(t, s, "d", projEv(1, "T1", "created", basic),
+		projEv(2, "E2", "transition", projTr("open", "stopped")),
+		projEv(3, "E3", "transition", projTr("stopped", "open")),
+		projEv(4, "E4", "transition", projTr("open", "done")))
+	if err := s.RefreshTask(ctx, 1, "r", "T1", projection.Fold); err != nil {
+		t.Fatal(err)
+	}
+	st, cl := projStamps(t, c)
+	if st == nil || !st.Equal(projEv(2, "", "", "").Time) || cl == nil || !cl.Equal(projEv(4, "", "", "").Time) {
+		t.Fatalf("started %v closed %v", st, cl)
+	}
+}
+
+func TestTransitionsRepeatAndNotATask(t *testing.T) {
+	s, c := projDB(t)
+	projAppend(t, s, "d", projEv(1, "T1", "created", projCreatedKit),
+		projEv(2, "E2", "transition", projTr("planned", "implementing")))
+	for i := 0; i < 2; i++ {
+		if err := s.RefreshTask(ctx, 1, "r", "T1", projection.Fold); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := projTrans(t, c); len(got) != 2 {
+		t.Fatalf("rows %+v", got)
+	}
+	none := func([]eventlog.Event, []string) (postgres.TaskRow, bool) { return postgres.TaskRow{}, false }
+	if err := s.RefreshTask(ctx, 1, "r", "T1", none); err != nil {
+		t.Fatal(err)
+	}
+	if got := projTrans(t, c); len(got) != 0 {
+		t.Fatalf("rows after not-a-task %+v", got)
+	}
+}
+
+func TestTransitionsSetReplaced(t *testing.T) {
+	s, c := projDB(t)
+	projAppend(t, s, "d", projEv(1, "T1", "created", projCreatedKit),
+		projEv(2, "E2", "transition", projTr("planned", "implementing")),
+		projEv(3, "E3", "transition", projTr("implementing", "merged")))
+	if err := s.RefreshTask(ctx, 1, "r", "T1", projection.Fold); err != nil {
+		t.Fatal(err)
+	}
+	// A fold that drops E3, keeps E2 and changes its target replaces rows.
+	edited := func(evs []eventlog.Event, devs []string) (postgres.TaskRow, bool) {
+		r, ok := projection.Fold(evs, devs)
+		r.Transitions = r.Transitions[:2]
+		r.Transitions[1].To = "changed"
+		return r, ok
+	}
+	if err := s.RefreshTask(ctx, 1, "r", "T1", edited); err != nil {
+		t.Fatal(err)
+	}
+	got := projTrans(t, c)
+	if len(got) != 2 || got[1].To != "changed" {
+		t.Fatalf("rows %+v", got)
+	}
+	if err := s.RefreshTask(ctx, 1, "r", "T1", projection.Fold); err != nil {
+		t.Fatal(err)
+	}
+	if got := projTrans(t, c); len(got) != 3 || got[1].To != "implementing" {
+		t.Fatalf("rows %+v", got)
+	}
+}
+
+func TestTransitionsConcurrent(t *testing.T) {
+	s, c := projDB(t)
+	projAppend(t, s, "d", projEv(1, "T1", "created", projCreatedKit),
+		projEv(2, "E2", "transition", projTr("planned", "implementing")),
+		projEv(3, "E3", "transition", projTr("implementing", "merged")))
+	errs := make(chan error, 8)
+	for i := 0; i < 8; i++ {
+		go func() { errs <- s.RefreshTask(ctx, 1, "r", "T1", projection.Fold) }()
+	}
+	for i := 0; i < 8; i++ {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := projTrans(t, c); len(got) != 3 {
+		t.Fatalf("rows %+v", got)
 	}
 }
 
