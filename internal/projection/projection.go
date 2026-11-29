@@ -71,7 +71,7 @@ func fold(fs config.FinalStates, events []eventlog.Event, developers []string) (
 		Short:       task.Short, Slug: task.Slug, Title: task.Title, State: task.State, Previous: task.Previous,
 		WorkflowName: task.Workflow.Name, WorkflowVersion: task.Workflow.Version, Parent: task.Parent,
 		External: ext, PR: task.PR, OpenFindings: task.OpenFindings, OpenBlocking: openBlocking,
-		Rounds: task.Counters["rounds"], Developers: developers,
+		Rounds: task.Counters["rounds"], Counters: task.Counters, Developers: developers,
 		Created: task.Created, Updated: task.Updated, Doc: doc,
 	}, true
 }

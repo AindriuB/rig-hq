@@ -24,6 +24,7 @@ type TaskRow struct {
 	Created, Updated, IngestedAt                                                         time.Time
 	Doc                                                                                  []byte
 	Transitions                                                                          []TransitionRow
+	Counters                                                                             map[string]int
 }
 
 // TransitionRow is one accepted created or transition event of a task. Time
@@ -83,6 +84,10 @@ func (s *Store) RefreshTask(ctx context.Context, realm int64, repoKey, taskID st
 			realm, repoKey, taskID); err != nil {
 			return fmt.Errorf("refresh task: delete transitions: %w", err)
 		}
+		if _, err := tx.Exec(ctx, `delete from task_counters where realm_id=$1 and repo_key=$2 and task_id=$3`,
+			realm, repoKey, taskID); err != nil {
+			return fmt.Errorf("refresh task: delete counters: %w", err)
+		}
 		if _, err := tx.Exec(ctx, `delete from tasks where realm_id=$1 and repo_key=$2 and task_id=$3`,
 			realm, repoKey, taskID); err != nil {
 			return fmt.Errorf("refresh task: delete: %w", err)
@@ -117,6 +122,9 @@ func (s *Store) RefreshTask(ctx context.Context, realm int64, repoKey, taskID st
 		}
 	}
 	if err := projSyncTransitions(ctx, tx, realm, repoKey, taskID, seqs, ids, ats, froms, tos, devsT); err != nil {
+		return err
+	}
+	if err := projSyncCounters(ctx, tx, realm, repoKey, taskID, row.Counters); err != nil {
 		return err
 	}
 	_, err = tx.Exec(ctx, `insert into tasks (realm_id, repo_key, task_id, short, slug, title, state, previous,
@@ -214,6 +222,63 @@ func projSyncTransitions(ctx context.Context, tx pgx.Tx, realm int64, repoKey, t
 		select $1, $2, $3, * from unnest($4::int[], $5::text[], $6::timestamptz[], $7::text[], $8::text[], $9::text[])`,
 		realm, repoKey, taskID, is, ii, ia, iff, it, id); err != nil {
 		return fmt.Errorf("refresh task: insert transitions: %w", err)
+	}
+	return nil
+}
+
+// projSyncCounters makes the task's task_counters rows equal counters, writing
+// only the rows that are new or changed and deleting those no longer folded.
+func projSyncCounters(ctx context.Context, tx pgx.Tx, realm int64, repoKey, taskID string, counters map[string]int) error {
+	rows, err := tx.Query(ctx, `select name, value from task_counters
+		where realm_id=$1 and repo_key=$2 and task_id=$3`, realm, repoKey, taskID)
+	if err != nil {
+		return fmt.Errorf("refresh task: counters: %w", err)
+	}
+	existing := map[string]int64{}
+	for rows.Next() {
+		var n string
+		var v int64
+		if err := rows.Scan(&n, &v); err != nil {
+			rows.Close()
+			return fmt.Errorf("refresh task: counters: %w", err)
+		}
+		existing[n] = v
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("refresh task: counters: %w", err)
+	}
+	want := make(map[string]int64, len(counters))
+	for n, v := range counters {
+		want[projClean(n)] += int64(v)
+	}
+	var names []string
+	var vals []int64
+	for n, v := range want {
+		if old, ok := existing[n]; !ok || old != v {
+			names, vals = append(names, n), append(vals, v)
+		}
+	}
+	var gone []string
+	for n := range existing {
+		if _, ok := want[n]; !ok {
+			gone = append(gone, n)
+		}
+	}
+	if len(gone) > 0 {
+		if _, err := tx.Exec(ctx, `delete from task_counters where realm_id=$1 and repo_key=$2 and task_id=$3
+			and name = any($4::text[])`, realm, repoKey, taskID, gone); err != nil {
+			return fmt.Errorf("refresh task: delete counters: %w", err)
+		}
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	if _, err := tx.Exec(ctx, `insert into task_counters (realm_id, repo_key, task_id, name, value)
+		select $1, $2, $3, * from unnest($4::text[], $5::bigint[])
+		on conflict (realm_id, repo_key, task_id, name) do update set value=excluded.value`,
+		realm, repoKey, taskID, names, vals); err != nil {
+		return fmt.Errorf("refresh task: insert counters: %w", err)
 	}
 	return nil
 }

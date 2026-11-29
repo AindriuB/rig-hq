@@ -616,3 +616,58 @@ func TestIngestNullTaskAndBadEvent(t *testing.T) {
 		t.Fatalf("%d events written", n)
 	}
 }
+
+// Counter names and workflow states are btree keys in the projection tables,
+// so ingest bounds them at 256 bytes.
+func TestIngestBoundsNamesAndStates(t *testing.T) {
+	long := func(n int) string { return strings.Repeat("x", n) }
+	mkCreated := func(state string) string {
+		return `{"short":"t-1","slug":"s","title":"T","state":"` + state + `","workflow":{"name":"kit-loop","version":1}}`
+	}
+	cases := []struct {
+		name  string
+		build func(n int) string
+		field string
+	}{
+		{"counter", func(n int) string {
+			return batch(item("T1", ev(1, "T1", "created", created)),
+				item("T1", ev(2, "E2", "count", `{"counter":"`+long(n)+`","by":1}`)))
+		}, "data.counter"},
+		{"created state", func(n int) string {
+			return batch(item("T1", ev(1, "T1", "created", mkCreated(long(n)))))
+		}, "data.state"},
+		{"transition to", func(n int) string {
+			return batch(item("T1", ev(1, "T1", "created", created)),
+				item("T1", ev(2, "E2", "transition", `{"from":"new","to":"`+long(n)+`"}`)))
+		}, "data.to"},
+		{"transition from", func(n int) string {
+			return batch(item("T1", ev(1, "T1", "created", created)),
+				item("T1", ev(2, "E2", "transition", `{"from":"`+long(n)+`","to":"doing"}`)))
+		}, "data.from"},
+	}
+	for _, c := range cases {
+		t.Run(c.name+" 257 rejected", func(t *testing.T) {
+			s := newStore(t)
+			srv := newServer(t, ingest.Deps{Store: s}, writer)
+			r := post(t, srv, c.build(257), nil)
+			assertProblem(t, r, 422, "INVALID_EVENTS")
+			errs := r.json(t)["errors"].([]any)
+			if len(errs) != 1 || errs[0].(map[string]any)["field"] != c.field {
+				t.Fatalf("errors %v", errs)
+			}
+			if n := count(t, s); n != 0 {
+				t.Fatalf("%d events written", n)
+			}
+		})
+		t.Run(c.name+" 256 accepted and projected", func(t *testing.T) {
+			s := newStore(t)
+			srv := newServer(t, ingest.Deps{Store: s}, writer)
+			if r := post(t, srv, c.build(256), nil); r.Status != 200 {
+				t.Fatalf("%d %s", r.Status, r.Body)
+			}
+			if _, err := s.TaskRowByKey(ctx, 1, repo, "T1"); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}

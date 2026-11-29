@@ -445,9 +445,8 @@ func TestTransitionsConcurrent(t *testing.T) {
 	}
 }
 
-// BenchmarkRefreshTask refreshes one log of 1 created, 200 transitions and 299
-// field events.
-func BenchmarkRefreshTask(b *testing.B) {
+// benchLog appends a log of 1 created, 200 transitions and 299 field events.
+func benchLog(b *testing.B) *postgres.Store {
 	s := pgtest.New(b)
 	evs := []eventlog.Event{projEv(1, "T1", "created", projCreated)}
 	for i := 0; i < 200; i++ {
@@ -469,10 +468,223 @@ func BenchmarkRefreshTask(b *testing.B) {
 	if _, _, err := s.AppendEvents(ctx, 1, recs); err != nil {
 		b.Fatal(err)
 	}
+	return s
+}
+
+// BenchmarkRefreshTask refreshes one log of 1 created, 200 transitions and 299
+// field events.
+func BenchmarkRefreshTask(b *testing.B) {
+	s := benchLog(b)
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		if err := s.RefreshTask(ctx, 1, "r", "T1", projection.Fold); err != nil {
 			b.Fatal(err)
 		}
 	}
+}
+
+// BenchmarkRefreshTaskAppend appends one transition and one count event
+// (untimed) before each timed refresh, so every refresh also writes new rows.
+func BenchmarkRefreshTaskAppend(b *testing.B) {
+	s := benchLog(b)
+	if err := s.RefreshTask(ctx, 1, "r", "T1", projection.Fold); err != nil {
+		b.Fatal(err)
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		from, to := "new", "doing"
+		if i%2 == 1 {
+			from, to = to, from
+		}
+		projAppendB(b, s,
+			projEv(600+2*i, fmt.Sprintf("A%06d", 2*i), "transition", fmt.Sprintf(`{"from":%q,"to":%q}`, from, to)),
+			projEv(601+2*i, fmt.Sprintf("A%06d", 2*i+1), "count", fmt.Sprintf(`{"counter":"c%d","by":1}`, i%5)))
+		b.StartTimer()
+		if err := s.RefreshTask(ctx, 1, "r", "T1", projection.Fold); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func projAppendB(b *testing.B, s *postgres.Store, evs ...eventlog.Event) {
+	var recs []postgres.EventRecord
+	for _, e := range evs {
+		recs = append(recs, postgres.EventRecord{RepoKey: "r", TaskID: "T1", CloneID: "c", Developer: "d", Event: e})
+	}
+	if _, _, err := s.AppendEvents(ctx, 1, recs); err != nil {
+		b.Fatal(err)
+	}
+}
+
+func projCounters(t *testing.T, c *pgx.Conn) map[string]int64 {
+	t.Helper()
+	rows, err := c.Query(ctx, `select name, value from task_counters where realm_id=1 and repo_key='r' and task_id='T1'`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	out := map[string]int64{}
+	for rows.Next() {
+		var n string
+		var v int64
+		if err := rows.Scan(&n, &v); err != nil {
+			t.Fatal(err)
+		}
+		out[n] = v
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func TestCountersSchema(t *testing.T) {
+	s, c := projDB(t)
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := c.QueryRow(ctx, `select count(*) from pg_indexes where tablename='task_counters'
+		and indexname='task_counters_name_idx' and indexdef like '%(realm_id, name)%'`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("index %d %v", n, err)
+	}
+	if err := c.QueryRow(ctx, `select count(*) from information_schema.columns where table_name='task_counters'`).
+		Scan(&n); err != nil || n != 5 {
+		t.Fatalf("columns %d %v", n, err)
+	}
+}
+
+func TestCountersRows(t *testing.T) {
+	s, c := projDB(t)
+	projAppend(t, s, "d", projEv(1, "T1", "created", projCreated),
+		projEv(2, "C1", "count", `{"counter":"rounds","by":1}`),
+		projEv(3, "C2", "count", `{"counter":"rounds","by":1}`),
+		projEv(4, "C3", "count", `{"counter":"usage.claude-code.tokens.input","by":1200}`))
+	for i := 0; i < 2; i++ {
+		if err := s.RefreshTask(ctx, 1, "r", "T1", projection.Fold); err != nil {
+			t.Fatal(err)
+		}
+		want := map[string]int64{"rounds": 2, "usage.claude-code.tokens.input": 1200}
+		if got := projCounters(t, c); !reflect.DeepEqual(got, want) {
+			t.Fatalf("refresh %d: %v", i, got)
+		}
+	}
+	projAppend(t, s, "d", projEv(5, "C4", "count", `{"counter":"rounds","by":3}`))
+	if err := s.RefreshTask(ctx, 1, "r", "T1", projection.Fold); err != nil {
+		t.Fatal(err)
+	}
+	if got := projCounters(t, c); got["rounds"] != 5 || len(got) != 2 {
+		t.Fatalf("after append %v", got)
+	}
+}
+
+func TestCountersSkipped(t *testing.T) {
+	s, c := projDB(t)
+	projAppend(t, s, "d", projEv(5, "T1", "created", projCreated),
+		projEv(6, "C1", "count", `{"counter":"","by":1}`),
+		projEv(2, "C2", "count", `{"counter":"early","by":1}`),
+		projEv(7, "C3", "count", `"x"`),
+		projEv(8, "C4", "count", `{"counter":"ok","by":4}`))
+	if err := s.RefreshTask(ctx, 1, "r", "T1", projection.Fold); err != nil {
+		t.Fatal(err)
+	}
+	var evs []eventlog.Event
+	for _, e := range []eventlog.Event{projEv(5, "T1", "created", projCreated),
+		projEv(6, "C1", "count", `{"counter":"","by":1}`), projEv(2, "C2", "count", `{"counter":"early","by":1}`),
+		projEv(7, "C3", "count", `"x"`), projEv(8, "C4", "count", `{"counter":"ok","by":4}`)} {
+		evs = append(evs, e)
+	}
+	task, _, _, _ := eventlog.Fold(evs)
+	want := map[string]int64{}
+	for n, v := range task.Counters {
+		want[n] = int64(v)
+	}
+	if got := projCounters(t, c); !reflect.DeepEqual(got, want) || len(got) != 1 || got["ok"] != 4 {
+		t.Fatalf("rows %v fold %v", got, want)
+	}
+}
+
+func TestCountersNotATaskAndConcurrent(t *testing.T) {
+	s, c := projDB(t)
+	projAppend(t, s, "d", projEv(1, "T1", "created", projCreated),
+		projEv(2, "C1", "count", `{"counter":"rounds","by":1}`))
+	errs := make(chan error, 8)
+	for i := 0; i < 8; i++ {
+		go func() { errs <- s.RefreshTask(ctx, 1, "r", "T1", projection.Fold) }()
+	}
+	for i := 0; i < 8; i++ {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := projCounters(t, c); !reflect.DeepEqual(got, map[string]int64{"rounds": 1}) {
+		t.Fatalf("rows %v", got)
+	}
+	none := func([]eventlog.Event, []string) (postgres.TaskRow, bool) { return postgres.TaskRow{}, false }
+	if err := s.RefreshTask(ctx, 1, "r", "T1", none); err != nil {
+		t.Fatal(err)
+	}
+	if got := projCounters(t, c); len(got) != 0 {
+		t.Fatalf("rows after not-a-task %v", got)
+	}
+}
+
+func TestCountersShareTransaction(t *testing.T) {
+	s, c := projDB(t)
+	projAppend(t, s, "d", projEv(1, "T1", "created", projCreatedKit),
+		projEv(2, "C1", "count", `{"counter":"rounds","by":1}`))
+	if err := s.RefreshTask(ctx, 1, "r", "T1", projection.Fold); err != nil {
+		t.Fatal(err)
+	}
+	before := projTrans(t, c)
+	if _, err := c.Exec(ctx, `create function task_counters_fail() returns trigger language plpgsql as
+		$$ begin raise exception 'forced'; end $$`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Exec(ctx, `drop function if exists task_counters_fail() cascade`) })
+	if _, err := c.Exec(ctx, `create trigger task_counters_fail before insert or update on task_counters
+		for each row execute function task_counters_fail()`); err != nil {
+		t.Fatal(err)
+	}
+	projAppend(t, s, "d", projEv(3, "E3", "transition", projTr("planned", "implementing")),
+		projEv(4, "C2", "count", `{"counter":"rounds","by":1}`))
+	if err := s.RefreshTask(ctx, 1, "r", "T1", projection.Fold); err == nil {
+		t.Fatal("want error")
+	}
+	if got := projTrans(t, c); !reflect.DeepEqual(got, before) {
+		t.Fatalf("transitions changed %+v", got)
+	}
+	if got := projCounters(t, c); !reflect.DeepEqual(got, map[string]int64{"rounds": 1}) {
+		t.Fatalf("counters changed %v", got)
+	}
+}
+
+// A 256-byte counter name and state (the ingest bound) must refresh cleanly.
+func TestRefreshTaskLongNames(t *testing.T) {
+	s, c := projDB(t)
+	name := incompressible(256)
+	state := incompressible(256)
+	projAppend(t, s, "d",
+		projEv(1, "T1", "created", projCreated),
+		projEv(2, "E2", "transition", `{"from":"new","to":"`+state+`"}`),
+		projEv(3, "E3", "transition", `{"from":"`+state+`","to":"doing"}`),
+		projEv(4, "E4", "count", `{"counter":"`+name+`","by":3}`))
+	if err := s.RefreshTask(ctx, 1, "r", "T1", projection.Fold); err != nil {
+		t.Fatal(err)
+	}
+	row, err := s.TaskRowByKey(ctx, 1, "r", "T1")
+	if err != nil || row.State != "doing" || projCounters(t, c)[name] != 3 {
+		t.Fatalf("row %+v %v", row, err)
+	}
+}
+
+// incompressible returns n bytes that TOAST compression cannot shrink, so an
+// oversized index key really exceeds the btree row limit.
+func incompressible(n int) string {
+	var b strings.Builder
+	for i := 0; b.Len() < n; i++ {
+		fmt.Fprintf(&b, "%x", uint64(i+1)*0x9E3779B97F4A7C15)
+	}
+	return b.String()[:n]
 }

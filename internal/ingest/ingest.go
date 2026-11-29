@@ -29,6 +29,7 @@ const (
 	defaultMaxBytes  = 8 << 20
 	defaultMaxEvents = 1000
 	maxSubject       = 256
+	maxName          = 256 // counter names and workflow states, in bytes
 	maxInt4          = 1<<31 - 1
 	minInt4          = -(1 << 31)
 )
@@ -348,6 +349,34 @@ func checkEvent(i int, task taskField, raw json.RawMessage, ev *eventlog.Event) 
 	text("kind", ev.Kind, 1, 128)
 	text("actor", ev.Actor, 0, 1024)
 	text("task", task.V, 0, 128)
+	// Counter names and workflow states are btree index keys in the
+	// projection tables; one over the index row limit would fail every later
+	// refresh of the task. Bound them (bytes) before anything is stored.
+	if ev.V == eventlog.Version {
+		bound := func(field, s string) {
+			if len(s) > maxName {
+				add(field, "is over the length limit")
+			}
+		}
+		switch ev.Kind {
+		case eventlog.KindCreated:
+			var d eventlog.CreatedData
+			if json.Unmarshal(ev.Data, &d) == nil {
+				bound("data.state", d.State)
+			}
+		case eventlog.KindTransition:
+			var d eventlog.TransitionData
+			if json.Unmarshal(ev.Data, &d) == nil {
+				bound("data.from", d.From)
+				bound("data.to", d.To)
+			}
+		case eventlog.KindCount:
+			var d eventlog.CountData
+			if json.Unmarshal(ev.Data, &d) == nil {
+				bound("data.counter", d.Counter)
+			}
+		}
+	}
 	if ev.Seq < 1 || ev.Seq > maxInt4 {
 		add("seq", "is outside 1..2147483647")
 	}
