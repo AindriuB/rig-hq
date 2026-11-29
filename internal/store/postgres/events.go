@@ -147,6 +147,12 @@ func (s *Store) AppendEvents(ctx context.Context, realmID int64, recs []EventRec
 			duplicates++
 		}
 	}
+	if accepted > 0 {
+		// Delivered only on commit; a wake-up with no payload.
+		if _, err := tx.Exec(ctx, `select pg_notify('righq_events', '')`); err != nil {
+			return 0, 0, fmt.Errorf("append events: notify: %w", err)
+		}
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return 0, 0, fmt.Errorf("append events: %w", err)
 	}

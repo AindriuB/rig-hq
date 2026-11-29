@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strconv"
 	"time"
 )
@@ -83,4 +84,19 @@ func (s *Store) Feed(ctx context.Context, realm int64, f FeedFilter) ([]FeedItem
 		return nil, fmt.Errorf("feed: %w", err)
 	}
 	return out, nil
+}
+
+// FeedHead returns the cursor a live reader starts after: one below the oldest
+// in-flight transaction, so it skips only events already visible to Feed.
+func (s *Store) FeedHead(ctx context.Context) (FeedCursor, error) {
+	var x string
+	if err := s.pool.QueryRow(ctx,
+		`select (pg_snapshot_xmin(pg_current_snapshot())::text::bigint - 1)::text`).Scan(&x); err != nil {
+		return FeedCursor{}, fmt.Errorf("feed head: %w", err)
+	}
+	xact, err := strconv.ParseUint(x, 10, 64)
+	if err != nil {
+		return FeedCursor{}, fmt.Errorf("feed head: xact %q: %w", x, err)
+	}
+	return FeedCursor{Xact: xact, Pos: math.MaxInt64}, nil
 }
