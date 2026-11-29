@@ -92,11 +92,14 @@ func ShowTeam(ctx context.Context, s OrgStore, name string) (postgres.Team, erro
 // orgChange runs op, turning a missing team into a message that names it.
 func orgChange(ctx context.Context, s OrgStore, team, what string, op func() error) error {
 	err := op()
-	if !errors.Is(err, postgres.ErrNotFound) || what == "" {
+	if !errors.Is(err, postgres.ErrNotFound) {
 		return err
 	}
 	if _, serr := ShowTeam(ctx, s, team); serr != nil {
 		return serr
+	}
+	if what == "" {
+		return err
 	}
 	return fmt.Errorf("%s: nothing to remove", what)
 }
