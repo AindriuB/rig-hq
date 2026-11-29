@@ -1155,7 +1155,7 @@
             "name": "since",
             "in": "query",
             "required": false,
-            "description": "Opaque cursor from a previous `next`; absent starts from the beginning.",
+            "description": "Opaque cursor from a previous `next`; absent (with no `Last-Event-ID` header) starts live at the current feed head. Use GET /v1/events for history.",
             "schema": {
               "type": "string"
             }
