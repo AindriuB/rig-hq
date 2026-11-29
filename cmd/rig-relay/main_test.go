@@ -578,6 +578,7 @@ func TestUsageErrors(t *testing.T) {
 		"login unknown flag": {"login", "--bogus"},
 		"logout unknown":     {"logout", "--bogus"},
 		"run no server":      append([]string{"run", "--repo", e.repo}, noServer...),
+		"login no flags":     {"login"},
 		"login no server":    append([]string{"login", "--token"}, noServer...),
 		"logout no server":   append([]string{"logout"}, noServer...),
 		"run stray arg":      {"run", "stray"},

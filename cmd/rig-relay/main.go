@@ -416,7 +416,7 @@ func loginCmd(ctx context.Context, args []string, getenv func(string) string, st
 		return 2
 	}
 	usageErr := func(msg string) int {
-		fmt.Fprintf(stderr, "rig-relay login: %s\n", msg)
+		fmt.Fprintf(stderr, "rig-relay: login: %s\n", msg)
 		return 2
 	}
 	switch {
@@ -435,7 +435,7 @@ func loginCmd(ctx context.Context, args []string, getenv func(string) string, st
 	if *tok {
 		line, err := bufio.NewReader(io.LimitReader(stdin, 1<<20)).ReadString('\n')
 		if err != nil && err != io.EOF {
-			fmt.Fprintf(stderr, "rig-relay login: read token: %v\n", err)
+			fmt.Fprintf(stderr, "rig-relay: login: read token: %v\n", err)
 			return 1
 		}
 		t := strings.TrimSpace(line)
@@ -452,7 +452,7 @@ func loginCmd(ctx context.Context, args []string, getenv func(string) string, st
 				}
 			})
 		if err != nil {
-			fmt.Fprintf(stderr, "rig-relay login: %v\n", err)
+			fmt.Fprintf(stderr, "rig-relay: login: %v\n", err)
 			return 1
 		}
 		cred = credential{Kind: "oidc", Issuer: *issuer, ClientID: *clientID, Scopes: scopes,
@@ -466,7 +466,7 @@ func loginCmd(ctx context.Context, args []string, getenv func(string) string, st
 		}
 	}
 	if err != nil {
-		fmt.Fprintf(stderr, "rig-relay login: store credential: %v\n", err)
+		fmt.Fprintf(stderr, "rig-relay: login: store credential: %v\n", err)
 		return 1
 	}
 	fmt.Fprintf(stderr, "rig-relay: logged in to %s\n", cfg.Server)
@@ -493,7 +493,7 @@ func logoutCmd(ctx context.Context, args []string, getenv func(string) string, s
 		err = st.Delete(ctx, cfg.Server)
 	}
 	if err != nil {
-		fmt.Fprintf(stderr, "rig-relay logout: %v\n", err)
+		fmt.Fprintf(stderr, "rig-relay: logout: %v\n", err)
 		return 1
 	}
 	fmt.Fprintf(stdout, "logged out of %s\n", cfg.Server)

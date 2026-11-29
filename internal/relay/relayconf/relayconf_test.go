@@ -255,6 +255,11 @@ func TestMemberCaseRefused(t *testing.T) {
 
 func TestRefuseInRepoAncestorSameFile(t *testing.T) {
 	repo, other := t.TempDir(), t.TempDir()
+	// refuseInRepo walks the symlink-resolved path (TMPDIR may be a symlink).
+	other, err := filepath.EvalSymlinks(other)
+	if err != nil {
+		t.Fatal(err)
+	}
 	spelled := filepath.Join(other, "ALIAS")
 	orig := statFn
 	defer func() { statFn = orig }()
