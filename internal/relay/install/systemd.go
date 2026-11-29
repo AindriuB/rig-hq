@@ -116,6 +116,9 @@ func (systemd) Install(ctx context.Context, s Spec, env Env) error {
 		if err := systemctl(ctx, "disable", "--now", name+".timer"); err != nil {
 			return err
 		}
+		if err := systemctl(ctx, "stop", name+".service"); err != nil {
+			return err
+		}
 		if err := os.Remove(timerPath); err != nil {
 			return err
 		}
@@ -127,7 +130,11 @@ func (systemd) Install(ctx context.Context, s Spec, env Env) error {
 	if s.TimerMode() {
 		unit = name + ".timer"
 	}
-	if err := systemctl(ctx, "enable", "--now", unit); err != nil {
+	if err := systemctl(ctx, "enable", unit); err != nil {
+		return err
+	}
+	// restart, not --now: a re-install must run the unit it just wrote.
+	if err := systemctl(ctx, "restart", unit); err != nil {
 		return err
 	}
 	fmt.Fprintf(env.Stdout, "installed %s\n", svcPath)

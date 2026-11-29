@@ -93,6 +93,23 @@ func CanonicalRepo(p string) (string, error) {
 	return r, nil
 }
 
+// resolveNearest resolves symlinks in the nearest existing ancestor of abs and
+// rejoins the missing tail, so a deleted clone hashes as it did while it existed.
+func resolveNearest(abs string) string {
+	tail := ""
+	for cur := abs; ; {
+		if r, err := filepath.EvalSymlinks(cur); err == nil {
+			return filepath.Join(r, tail)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs
+		}
+		tail = filepath.Join(filepath.Base(cur), tail)
+		cur = parent
+	}
+}
+
 // AbsRepo is CanonicalRepo for a repo that may have been deleted: when the path
 // cannot be resolved it falls back to the absolute path.
 func AbsRepo(p string) (string, error) {
@@ -106,7 +123,7 @@ func AbsRepo(p string) (string, error) {
 	if err := CheckPath(abs); err != nil {
 		return "", err
 	}
-	return abs, nil
+	return resolveNearest(abs), nil
 }
 
 // CheckPath refuses a path no unit file can carry.

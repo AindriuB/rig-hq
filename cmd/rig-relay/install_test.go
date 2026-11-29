@@ -141,7 +141,7 @@ func TestInstallLoop(t *testing.T) { // AC1, AC2 (quoting in the file), AC6
 			t.Errorf("service lacks %q:\n%s", w, txt)
 		}
 	}
-	eq(t, e.systemctlCalls(), []string{"systemctl --user daemon-reload", "systemctl --user enable --now rig-relay-" + e.id() + ".service"})
+	eq(t, e.systemctlCalls(), []string{"systemctl --user daemon-reload", "systemctl --user enable rig-relay-" + e.id() + ".service", "systemctl --user restart rig-relay-" + e.id() + ".service"})
 	if !strings.Contains(errOut, "loginctl enable-linger tester") {
 		t.Errorf("no linger advice: %q", errOut)
 	}
@@ -189,7 +189,7 @@ func TestInstallTimer(t *testing.T) { // AC3
 	if err != nil || !strings.Contains(string(tb), "OnUnitActiveSec=900s") {
 		t.Errorf("timer: %v\n%s", err, tb)
 	}
-	eq(t, e.systemctlCalls(), []string{"systemctl --user daemon-reload", "systemctl --user enable --now rig-relay-" + e.id() + ".timer"})
+	eq(t, e.systemctlCalls(), []string{"systemctl --user daemon-reload", "systemctl --user enable rig-relay-" + e.id() + ".timer", "systemctl --user restart rig-relay-" + e.id() + ".timer"})
 }
 
 func TestInstallTimerBad(t *testing.T) { // AC3
@@ -251,8 +251,8 @@ func TestInstallRig(t *testing.T) { // AC5
 		t.Fatalf("exit %d: %s", code, errOut)
 	}
 	b, _ := os.ReadFile(e.unit(".service"))
-	want, _ := filepath.EvalSymlinks(e.cfgDir)
-	if !strings.Contains(string(b), `"--rig" "`+filepath.Join(e.cfgDir, "bin", "rig")+`"`) && !strings.Contains(string(b), want) {
+	cwd, _ := os.Getwd()
+	if !strings.Contains(string(b), `"--rig" "`+filepath.Join(cwd, "bin", "rig")+`"`) {
 		t.Errorf("rig not absolute:\n%s", b)
 	}
 }
@@ -362,5 +362,112 @@ func TestInstallUsage(t *testing.T) { // AC11
 		if code, _, _ := e.run("", args...); code != 2 {
 			t.Errorf("%v: exit %d", args, code)
 		}
+	}
+}
+
+func TestInstallTwiceRestarts(t *testing.T) { // AC7, A2
+	e := newIenv(t)
+	e.login()
+	if code, _, errOut := e.install("--interval", "5s"); code != 0 {
+		t.Fatalf("%d %s", code, errOut)
+	}
+	if err := os.WriteFile(e.calls, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, errOut := e.install("--interval", "9s"); code != 0 {
+		t.Fatalf("%d %s", code, errOut)
+	}
+	eq(t, e.systemctlCalls(), []string{"systemctl --user daemon-reload", "systemctl --user enable rig-relay-" + e.id() + ".service", "systemctl --user restart rig-relay-" + e.id() + ".service"})
+	b, _ := os.ReadFile(e.unit(".service"))
+	if !strings.Contains(string(b), `"--interval" "9s"`) {
+		t.Errorf("new interval not written:\n%s", b)
+	}
+}
+
+func TestInstallModeSwitchCalls(t *testing.T) { // AC7, A2
+	e := newIenv(t)
+	e.login()
+	id := e.id()
+	if code, _, errOut := e.install("--interval", "5s"); code != 0 {
+		t.Fatalf("%d %s", code, errOut)
+	}
+	os.WriteFile(e.calls, nil, 0o644)
+	if code, _, errOut := e.install("--timer", "15m"); code != 0 {
+		t.Fatalf("%d %s", code, errOut)
+	}
+	eq(t, e.systemctlCalls(), []string{"systemctl --user disable --now rig-relay-" + id + ".service", "systemctl --user daemon-reload",
+		"systemctl --user enable rig-relay-" + id + ".timer", "systemctl --user restart rig-relay-" + id + ".timer"})
+	os.WriteFile(e.calls, nil, 0o644)
+	if code, _, errOut := e.install("--interval", "5s"); code != 0 {
+		t.Fatalf("%d %s", code, errOut)
+	}
+	eq(t, e.systemctlCalls(), []string{"systemctl --user disable --now rig-relay-" + id + ".timer", "systemctl --user stop rig-relay-" + id + ".service", "systemctl --user daemon-reload",
+		"systemctl --user enable rig-relay-" + id + ".service", "systemctl --user restart rig-relay-" + id + ".service"})
+}
+
+func TestInstallEnvServerWrittenToUnit(t *testing.T) { // A1
+	e := newIenv(t)
+	e.login()
+	t.Setenv("RIGHQ_RELAY_SERVER", e.server)
+	t.Setenv("RIGHQ_RELAY_INTERVAL", "7s")
+	args := []string{"install", "--repo", e.repo, "--rig", filepath.Join(e.bin, "rig"),
+		"--config", filepath.Join(e.cfgDir, "config.json"), "--store", "file", "--store-file", e.store}
+	if code, _, errOut := e.run("", args...); code != 0 {
+		t.Fatalf("%d %s", code, errOut)
+	}
+	b, _ := os.ReadFile(e.unit(".service"))
+	for _, w := range []string{`"--server" "` + e.server + `"`, `"--interval" "7s"`, `"--store" "file"`, `"--store-file" "`, `"--config" "`} {
+		if !strings.Contains(string(b), w) {
+			t.Errorf("unit lacks %s:\n%s", w, b)
+		}
+	}
+}
+
+func TestInstallWritesCanonicalPaths(t *testing.T) { // f-3cgq
+	e := newIenv(t)
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(e.cfgDir, link); err != nil {
+		t.Fatal(err)
+	}
+	e.store = filepath.Join(link, "creds.json")
+	e.login()
+	args := []string{"install", "--repo", e.repo, "--rig", filepath.Join(e.bin, "rig"), "--server", e.server,
+		"--config", filepath.Join(link, "config.json"), "--store", "file", "--store-file", e.store}
+	if code, _, errOut := e.run("", args...); code != 0 {
+		t.Fatalf("%d %s", code, errOut)
+	}
+	real, _ := filepath.EvalSymlinks(e.cfgDir)
+	b, _ := os.ReadFile(e.unit(".service"))
+	for _, w := range []string{`"--store-file" "` + filepath.Join(real, "creds.json") + `"`, `"--config" "` + filepath.Join(real, "config.json") + `"`} {
+		if !strings.Contains(string(b), w) {
+			t.Errorf("unit lacks %s:\n%s", w, b)
+		}
+	}
+	if strings.Contains(string(b), link) {
+		t.Errorf("unit carries the symlink path:\n%s", b)
+	}
+}
+
+func TestUninstallDeletedCloneUnderSymlink(t *testing.T) { // f-37kc
+	e := newIenv(t)
+	e.login()
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(filepath.Dir(e.repo), link); err != nil {
+		t.Fatal(err)
+	}
+	e.repo = filepath.Join(link, filepath.Base(e.repo))
+	if code, _, errOut := e.install(); code != 0 {
+		t.Fatalf("%d %s", code, errOut)
+	}
+	svc := e.unit(".service")
+	if err := os.RemoveAll(e.repo); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errOut := e.run("", "uninstall", "--repo", e.repo)
+	if code != 0 || strings.Contains(out, "not installed") {
+		t.Fatalf("exit %d out %q err %q", code, out, errOut)
+	}
+	if _, err := os.Stat(svc); err == nil {
+		t.Error("unit survived")
 	}
 }

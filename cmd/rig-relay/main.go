@@ -564,7 +564,7 @@ func installCmd(ctx context.Context, args []string, getenv func(string) string, 
 	if err != nil {
 		return fail("install: --repo: %v", err)
 	}
-	cfg, code := loadConf(c, relayconf.Overrides{Interval: *interval}, getenv, stderr)
+	cfg, code := loadConf(c, relayconf.Overrides{Rig: *rigBin, Interval: *interval}, getenv, stderr)
 	if code != 0 {
 		return code
 	}
@@ -583,12 +583,15 @@ func installCmd(ctx context.Context, args []string, getenv func(string) string, 
 		}
 		return fail("install: read credential for %s: %v", cfg.Server, err)
 	}
-	rigPath := *rigBin
-	if rigPath != "" {
-		if rigPath, err = filepath.Abs(rigPath); err != nil {
+	// The unit carries the resolved configuration as explicit flags, so it never
+	// depends on this shell's environment or XDG directories.
+	var rigPath string
+	if *rigBin != "" {
+		rigPath, err = filepath.Abs(*rigBin)
+		if err != nil {
 			return fail("install: --rig: %v", err)
 		}
-	} else if rigPath, err = exec.LookPath("rig"); err != nil {
+	} else if rigPath, err = exec.LookPath(cfg.Rig); err != nil {
 		return fail("rig not found in PATH; pass --rig")
 	} else if rigPath, err = filepath.Abs(rigPath); err != nil {
 		return fail("install: %v", err)
@@ -600,20 +603,24 @@ func installCmd(ctx context.Context, args []string, getenv func(string) string, 
 	if err != nil {
 		return fail("install: locate rig-relay: %v", err)
 	}
+	cfgPath := c.config
+	if cfgPath == "" {
+		if d, derr := relayconf.DefaultPath(); derr == nil {
+			cfgPath = d
+		}
+	}
+	if cfgPath, err = canonicalPath(cfgPath); err != nil {
+		return fail("install: --config: %v", err)
+	}
 	spec := install.Spec{
 		Repo: absRepo, RigRelay: self, Rig: rigPath, Path: getenv("PATH"),
-		Interval: *interval, Timer: timerD,
-		Server: c.server, Store: c.store,
+		Timer: timerD, Server: cfg.Server, Config: cfgPath, Store: cfg.Store,
 	}
-	if c.config != "" {
-		if spec.Config, err = filepath.Abs(c.config); err != nil {
-			return fail("install: --config: %v", err)
-		}
+	if timerD == 0 {
+		spec.Interval = cfg.Interval.String()
 	}
-	if c.storeFile != "" {
-		if spec.StoreFile, err = filepath.Abs(c.storeFile); err != nil {
-			return fail("install: --store-file: %v", err)
-		}
+	if cfg.Store == "file" {
+		spec.StoreFile = cfg.StoreFile
 	}
 	env := install.Env{Getenv: getenv, Stdout: stdout, Stderr: stderr, LingerDir: lingerDir}
 	if err := plat.Install(ctx, spec, env); err != nil {
