@@ -5,3 +5,7 @@ docs/plan
 logs
 rig-hq
 rig-relay
+CLAUDE.md
+docs/workflow.md
+*.log
+logs/

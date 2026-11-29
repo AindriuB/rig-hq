@@ -202,7 +202,9 @@ func TestComposeStack(t *testing.T) {
 	for pb == pa {
 		pb = freePort(t)
 	}
+	version := "smoke-" + randHex(t, 6)
 	env := []string{
+		"RIGHQ_VERSION=" + version,
 		"RIGHQ_DB_PASSWORD=" + randHex(t, 24),
 		fmt.Sprintf("RIGHQ_PORT=%d", pa),
 		fmt.Sprintf("RIGHQ_PORT_B=%d", pb),
@@ -215,6 +217,8 @@ func TestComposeStack(t *testing.T) {
 		if _, se, err := compose(t, env, append(append([]string{}, base...), "down", "-v", "--remove-orphans")...); err != nil {
 			t.Errorf("down: %v %s", err, se)
 		}
+		// Best effort: drop the run-unique image tag this run built.
+		_ = exec.Command("docker", "rmi", "ghcr.io/aindriub/rig-hq:"+version).Run()
 	})
 
 	dc("up", "-d", "--build")
@@ -263,6 +267,7 @@ func TestComposeStack(t *testing.T) {
 		t.Fatalf("ingest: %d %s", resp.StatusCode, body)
 	}
 
+	deadline := time.After(15 * time.Second)
 	for i, want := range []string{"T1", "E2", "F1"} {
 		select {
 		case f := <-frames:
@@ -273,8 +278,8 @@ func TestComposeStack(t *testing.T) {
 			if !strings.Contains(f.data, `"`+want+`"`) {
 				t.Errorf("frame %d = %s, want event %s", i, f.data, want)
 			}
-		case <-time.After(15 * time.Second):
-			t.Fatalf("no stream frame %d within 15s", i)
+		case <-deadline:
+			t.Fatalf("no stream frame %d within 15s of the ingest", i)
 		}
 	}
 	onB := taskOn(t, b, read)
