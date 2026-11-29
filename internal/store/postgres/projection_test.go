@@ -3,6 +3,7 @@ package postgres_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -131,5 +132,37 @@ func TestRefreshSerialises(t *testing.T) {
 	}
 	if row.EventCount != 2 {
 		t.Fatalf("event_count %d", row.EventCount)
+	}
+}
+
+// BenchmarkRefreshTask refreshes one log of 1 created, 200 transitions and 299
+// field events.
+func BenchmarkRefreshTask(b *testing.B) {
+	s := pgtest.New(b)
+	evs := []eventlog.Event{projEv(1, "T1", "created", projCreated)}
+	for i := 0; i < 200; i++ {
+		from, to := "new", "doing"
+		if i%2 == 1 {
+			from, to = to, from
+		}
+		evs = append(evs, projEv(2+i, fmt.Sprintf("E%04d", 2+i), "transition",
+			fmt.Sprintf(`{"from":%q,"to":%q}`, from, to)))
+	}
+	for i := 0; i < 299; i++ {
+		evs = append(evs, projEv(202+i, fmt.Sprintf("E%04d", 202+i), "field",
+			fmt.Sprintf(`{"name":"f%d","value":"v"}`, i%7)))
+	}
+	var recs []postgres.EventRecord
+	for _, e := range evs {
+		recs = append(recs, postgres.EventRecord{RepoKey: "r", TaskID: "T1", CloneID: "c", Developer: "d", Event: e})
+	}
+	if _, _, err := s.AppendEvents(ctx, 1, recs); err != nil {
+		b.Fatal(err)
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := s.RefreshTask(ctx, 1, "r", "T1", projection.Fold); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
