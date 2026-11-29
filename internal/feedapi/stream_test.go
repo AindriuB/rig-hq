@@ -28,13 +28,15 @@ type headStore struct {
 func (h *headStore) FeedHead(context.Context) (postgres.FeedCursor, error) { return h.head, h.err }
 
 type fakeWake struct {
-	ch        chan struct{}
-	cancelled atomic.Int32
+	ch         chan struct{}
+	cancelled  atomic.Int32
+	subscribed atomic.Int32
 }
 
 func newWake() *fakeWake { return &fakeWake{ch: make(chan struct{}, 1)} }
 
 func (f *fakeWake) Subscribe() (<-chan struct{}, func()) {
+	f.subscribed.Add(1)
 	return f.ch, func() { f.cancelled.Add(1) }
 }
 
@@ -398,5 +400,8 @@ func TestStreamHead(t *testing.T) {
 	}
 	if b := make([]byte, 1); func() bool { n, _ := resp.Body.Read(b); return n > 0 }() {
 		t.Fatal("HEAD had a body")
+	}
+	if n := e.wake.subscribed.Load(); n != 0 {
+		t.Fatalf("HEAD subscribed to wake %d times; handler must return before streaming", n)
 	}
 }
