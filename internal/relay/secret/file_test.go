@@ -53,8 +53,11 @@ func TestFileModes(t *testing.T) {
 			t.Errorf("%s mode = %v, want %v", p, fi.Mode().Perm(), want)
 		}
 	}
-	if entries, _ := os.ReadDir(filepath.Dir(path)); len(entries) != 1 {
-		t.Errorf("leftover files in directory: %v", entries)
+	// Only the store and, on unix, its lock file; no temporary file is left.
+	for _, e := range func() []os.DirEntry { es, _ := os.ReadDir(filepath.Dir(path)); return es }() {
+		if e.Name() != "credentials.json" && e.Name() != "credentials.json.lock" {
+			t.Errorf("leftover file in directory: %v", e.Name())
+		}
 	}
 }
 
@@ -102,5 +105,16 @@ func TestFileRefusesBadAccount(t *testing.T) {
 		if _, err := st.Get(ctx, acct); err == nil {
 			t.Errorf("Get(%q) accepted", acct)
 		}
+	}
+}
+
+func TestSetEmptyValueRefused(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "credentials.json")
+	st := File(path)
+	if err := st.Set(context.Background(), "a", ""); !errors.Is(err, ErrEmptyValue) {
+		t.Fatalf("Set empty = %v, want ErrEmptyValue", err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Errorf("a refused Set created the file: %v", err)
 	}
 }

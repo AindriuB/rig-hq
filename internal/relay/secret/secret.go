@@ -25,6 +25,15 @@ var ErrNotFound = errors.New("secret not found")
 // ErrUnsupported reports that no store exists for this operating system.
 var ErrUnsupported = errors.New("secret store not supported on this OS")
 
+// ErrEmptyValue reports that Set was given an empty value; secret-tool cannot
+// tell an empty value from a missing one, so no store accepts it.
+var ErrEmptyValue = errors.New("secret: empty value")
+
+// waitDelay is how long run waits for a subprocess's pipes to close after the
+// process exits or its context ends, so a stray child holding stdout cannot
+// stall the call.
+var waitDelay = 5 * time.Second
+
 // commandTimeout bounds each keychain subprocess.
 const commandTimeout = 30 * time.Second
 
@@ -52,8 +61,19 @@ func checkAccount(account string) error {
 	if strings.ContainsFunc(account, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
 		return fmt.Errorf("secret: account %q has a control character", account)
 	}
+	if strings.HasPrefix(account, "-") {
+		return errors.New("secret: account starts with -, which tools read as an option")
+	}
 	if strings.Contains(account, "#") {
 		return errors.New("secret: account contains #, which is reserved for chunk items")
+	}
+	return nil
+}
+
+// checkValue rejects a value no adapter can store.
+func checkValue(value string) error {
+	if value == "" {
+		return ErrEmptyValue
 	}
 	return nil
 }
@@ -83,9 +103,10 @@ func run(ctx context.Context, stdin string, name string, args ...string) ([]byte
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)
 	}
+	cmd.WaitDelay = waitDelay
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
-	if err := cmd.Run(); err != nil {
+	if err := cmd.Run(); err != nil && !errors.Is(err, exec.ErrWaitDelay) {
 		var ee *exec.ExitError
 		if errors.As(err, &ee) {
 			return out.Bytes(), &exitError{Code: ee.ExitCode(), Stderr: errb.Bytes(), err: fmt.Errorf("%s: %w", name, err)}

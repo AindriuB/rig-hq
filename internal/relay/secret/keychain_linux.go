@@ -26,6 +26,9 @@ func (keychain) Set(ctx context.Context, account, value string) error {
 	if err := checkAccount(account); err != nil {
 		return err
 	}
+	if err := checkValue(value); err != nil {
+		return err
+	}
 	if _, err := run(ctx, value, "secret-tool", "store", "--label="+Service, "service", Service, "account", account); err != nil {
 		return fmt.Errorf("secret: keychain set: %w", err)
 	}
