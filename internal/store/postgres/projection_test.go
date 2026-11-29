@@ -659,3 +659,32 @@ func TestCountersShareTransaction(t *testing.T) {
 		t.Fatalf("counters changed %v", got)
 	}
 }
+
+// A 256-byte counter name and state (the ingest bound) must refresh cleanly.
+func TestRefreshTaskLongNames(t *testing.T) {
+	s, c := projDB(t)
+	name := incompressible(256)
+	state := incompressible(256)
+	projAppend(t, s, "d",
+		projEv(1, "T1", "created", projCreated),
+		projEv(2, "E2", "transition", `{"from":"new","to":"`+state+`"}`),
+		projEv(3, "E3", "transition", `{"from":"`+state+`","to":"doing"}`),
+		projEv(4, "E4", "count", `{"counter":"`+name+`","by":3}`))
+	if err := s.RefreshTask(ctx, 1, "r", "T1", projection.Fold); err != nil {
+		t.Fatal(err)
+	}
+	row, err := s.TaskRowByKey(ctx, 1, "r", "T1")
+	if err != nil || row.State != "doing" || projCounters(t, c)[name] != 3 {
+		t.Fatalf("row %+v %v", row, err)
+	}
+}
+
+// incompressible returns n bytes that TOAST compression cannot shrink, so an
+// oversized index key really exceeds the btree row limit.
+func incompressible(n int) string {
+	var b strings.Builder
+	for i := 0; b.Len() < n; i++ {
+		fmt.Fprintf(&b, "%x", uint64(i+1)*0x9E3779B97F4A7C15)
+	}
+	return b.String()[:n]
+}
