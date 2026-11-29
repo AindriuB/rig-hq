@@ -1,0 +1,47 @@
+# rig-hq: righq plus Postgres.
+#
+#   export RIGHQ_DB_PASSWORD=$(openssl rand -hex 24)
+#   docker compose up -d
+#
+# The password goes into the database URL, so it must be URL-safe (for
+# example `openssl rand -hex 24`). righq listens on loopback by default;
+# put TLS in front before exposing it (RIGHQ_BIND, RIGHQ_PORT).
+# Add a second node on the same database with
+#   docker compose -f compose.yaml -f compose.multinode.yaml up -d
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: righq
+      POSTGRES_DB: righq
+      POSTGRES_PASSWORD: ${RIGHQ_DB_PASSWORD:?set RIGHQ_DB_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U righq -d righq"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  righq:
+    image: ghcr.io/aindriub/rig-hq:${RIGHQ_VERSION:-dev}
+    build:
+      context: .
+      args:
+        VERSION: "${RIGHQ_VERSION:-dev}"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+    environment:
+      RIGHQ_DATABASE_URL: postgres://righq:${RIGHQ_DB_PASSWORD}@postgres:5432/righq?sslmode=disable
+      RIGHQ_AUTH_MODE: ${RIGHQ_AUTH_MODE:-builtin}
+      RIGHQ_OIDC_ISSUER: ${RIGHQ_OIDC_ISSUER:-}
+      RIGHQ_OIDC_AUDIENCES: ${RIGHQ_OIDC_AUDIENCES:-}
+      RIGHQ_OIDC_CLIENT_IDS: ${RIGHQ_OIDC_CLIENT_IDS:-}
+      RIGHQ_LOG_LEVEL: ${RIGHQ_LOG_LEVEL:-}
+    ports:
+      - "${RIGHQ_BIND:-127.0.0.1}:${RIGHQ_PORT:-8080}:8080"
+
+volumes:
+  pgdata:
