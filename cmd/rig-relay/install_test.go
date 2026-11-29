@@ -338,7 +338,7 @@ func TestInstallSystemctlFails(t *testing.T) { // AC9
 func TestInstallUnsupportedOS(t *testing.T) { // AC10
 	e := newIenv(t)
 	e.login()
-	for _, goos := range []string{"windows", "darwin"} {
+	for _, goos := range []string{"windows", "freebsd"} {
 		installGOOS = goos
 		code, _, errOut := e.install()
 		if code != 1 || !strings.Contains(errOut, "install is not supported on "+goos) {
