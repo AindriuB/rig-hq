@@ -14,6 +14,7 @@ import (
 
 	"github.com/AindriuB/rig-eventlog"
 	"github.com/AindriuB/rig-hq/internal/auth"
+	"github.com/AindriuB/rig-hq/internal/config"
 	"github.com/AindriuB/rig-hq/internal/orgapi"
 	"github.com/AindriuB/rig-hq/internal/store/postgres"
 	"github.com/AindriuB/rig-hq/internal/store/postgres/pgtest"
@@ -42,10 +43,15 @@ func (authn) Authenticate(_ context.Context, tok string) (auth.Principal, error)
 
 func server(t *testing.T) (*postgres.Store, http.Handler) {
 	t.Helper()
+	return serverFS(t, config.FinalStates{})
+}
+
+func serverFS(t *testing.T, fs config.FinalStates) (*postgres.Store, http.Handler) {
+	t.Helper()
 	s := pgtest.New(t)
 	mux := http.NewServeMux()
 	for _, r := range orgapi.Routes(orgapi.Deps{Store: s, Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
-		Now: func() time.Time { return now }}) {
+		Now: func() time.Time { return now }, FinalStates: fs}) {
 		mux.Handle(r.Pattern, r.Handler)
 	}
 	return s, auth.Middleware(authn{})(mux)
@@ -66,6 +72,7 @@ func get(t *testing.T, h http.Handler, tok, path string) (int, map[string]any) {
 
 type tk struct {
 	repo, id, state string
+	wf              string
 	blocking, round int
 	age             time.Duration
 	devs            []string
@@ -75,7 +82,7 @@ func seed(t *testing.T, s *postgres.Store, tasks ...tk) {
 	t.Helper()
 	for _, k := range tasks {
 		fold := func([]eventlog.Event, []string) (postgres.TaskRow, bool) {
-			return postgres.TaskRow{Slug: k.id, State: k.state, OpenBlocking: k.blocking, Rounds: k.round,
+			return postgres.TaskRow{Slug: k.id, State: k.state, WorkflowName: k.wf, OpenBlocking: k.blocking, Rounds: k.round,
 				Developers: k.devs, Created: now.Add(-k.age), Updated: now.Add(-k.age)}, true
 		}
 		if err := s.RefreshTask(ctx, 1, k.repo, k.id, fold); err != nil {
@@ -107,6 +114,18 @@ func TestSummaryCounts(t *testing.T) {
 	}
 	if m["team"] != nil {
 		t.Fatalf("team %v", m["team"])
+	}
+}
+
+func TestSummaryFinalStatesPerWorkflow(t *testing.T) {
+	s, h := serverFS(t, config.FinalStates{Workflows: map[string][]string{"kit-loop": {"merged"}}})
+	seed(t, s,
+		tk{repo: "r", id: "1", state: "done", wf: "kit-loop"},
+		tk{repo: "r", id: "2", state: "done", wf: "basic"},
+		tk{repo: "r", id: "3", state: "merged", wf: "kit-loop"})
+	code, m := get(t, h, "admin", "/v1/summary")
+	if code != 200 || num(m, "total") != 3 || num(m, "inFlight") != 1 {
+		t.Fatalf("%d %v", code, m)
 	}
 }
 

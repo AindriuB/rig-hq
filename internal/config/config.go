@@ -33,6 +33,7 @@ type Config struct {
 	DatabaseURL     string        `json:"database_url"`
 	Auth            Auth          `json:"auth"`
 	Log             Log           `json:"log"`
+	FinalStates     FinalStates   `json:"final_states"`
 	ShutdownTimeout time.Duration `json:"-"`
 }
 
@@ -91,6 +92,13 @@ func Load(path string, getenv func(string) string) (Config, error) {
 	setList(&c.Auth.OIDC.Audiences, "RIGHQ_OIDC_AUDIENCES")
 	setList(&c.Auth.OIDC.ClientIDs, "RIGHQ_OIDC_CLIENT_IDS")
 	setStr(&c.Log.Level, "RIGHQ_LOG_LEVEL")
+	if v := getenv("RIGHQ_FINAL_STATES"); v != "" {
+		l := splitList(v)
+		if err := checkFinalList(l, "RIGHQ_FINAL_STATES"); err != nil {
+			return Config{}, err
+		}
+		c.FinalStates.Default = l
+	}
 	if v := getenv("RIGHQ_SHUTDOWN_TIMEOUT"); v != "" {
 		d, err := time.ParseDuration(v)
 		if err != nil {

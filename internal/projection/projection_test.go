@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/AindriuB/rig-eventlog"
+	"github.com/AindriuB/rig-hq/internal/config"
 	"github.com/AindriuB/rig-hq/internal/projection"
 )
 
@@ -92,5 +93,14 @@ func TestFoldEmptyLists(t *testing.T) {
 	d := string(row.Doc)
 	if !strings.Contains(d, `"findings":[]`) || !strings.Contains(d, `"notes":[]`) {
 		t.Fatalf("doc %s", d)
+	}
+}
+
+func TestFolderEqualsFold(t *testing.T) {
+	evs := []eventlog.Event{pev(1, "T1", "created", `{"short":"t","slug":"s","title":"T","state":"new","workflow":{"name":"basic","version":1}}`)}
+	a, aok := projection.Fold(evs, []string{"d"})
+	b, bok := projection.Folder(config.FinalStates{Default: []string{"x"}})(evs, []string{"d"})
+	if !aok || !bok || !reflect.DeepEqual(a, b) {
+		t.Fatalf("%+v %+v", a, b)
 	}
 }

@@ -10,12 +10,18 @@ nodes sharing one Postgres. The relay is `rig-relay` (see `docs/design.md`).
 
     rig-hq serve   [--config FILE]
     rig-hq migrate [--config FILE]
+    rig-hq admin reproject [--repo KEY] [--config FILE]
     rig-hq version
 
 `serve` needs a Postgres database. It applies the migrations, then listens.
 `/healthz`, `/readyz` (which pings the database), `/metrics` and
 `/openapi.json` need no token. `migrate` applies the migrations alone and
 prints `migrations up to date (version N)`; it is safe to run repeatedly.
+
+`admin reproject` refolds every task log (or only those of repo KEY) and
+prints `reprojected N tasks`. Run it by hand after upgrading to a release that
+changes the projection, and after changing `final_states`; it is safe to run
+while `serve` is running.
 
 ## Configuration
 
@@ -32,6 +38,7 @@ error). Environment variables override the file.
 | `auth.oidc.client_ids` | `RIGHQ_OIDC_CLIENT_IDS` | none; comma-separated in the environment |
 | `log.level` | `RIGHQ_LOG_LEVEL` | `info` |
 | `shutdown_timeout` | `RIGHQ_SHUTDOWN_TIMEOUT` | `15s` |
+| `final_states` | `RIGHQ_FINAL_STATES` | `{"default": ["merged", "done"]}`; per-workflow lists go under `workflows`, e.g. `{"default": ["merged", "done"], "workflows": {"kit-loop": ["merged"]}}`; the environment is a comma list that replaces `default` only |
 
 A missing `database_url` exits 2. The database URL is never logged.
 

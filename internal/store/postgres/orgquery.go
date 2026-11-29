@@ -10,10 +10,10 @@ import (
 // teams (nil = every task, else tasks whose repo maps to one of them). A
 // non-empty team narrows to tasks whose repo maps to that team, which must
 // also be in teams when teams is non-nil. Only RepoKey, TaskID, Slug, State,
-// OpenBlocking, Rounds, Developers and Updated are set.
+// OpenBlocking, Rounds, Developers, Updated and WorkflowName are set.
 func (s *Store) SummaryTasks(ctx context.Context, realm int64, teams []string, team string) ([]TaskRow, error) {
 	rows, err := s.pool.Query(ctx, `select t.repo_key, t.task_id, t.slug, t.state, t.open_blocking,
-			t.rounds, t.developers, t.updated
+			t.rounds, t.developers, t.updated, t.workflow_name
 		from tasks t where t.realm_id=$1
 		and ($2::text[] is null or exists (select 1 from team_repos r where r.realm_id=t.realm_id
 			and r.repo_key=t.repo_key and r.team = any($2)))
@@ -28,7 +28,7 @@ func (s *Store) SummaryTasks(ctx context.Context, realm int64, teams []string, t
 	for rows.Next() {
 		var r TaskRow
 		var blocking, rounds int64
-		if err := rows.Scan(&r.RepoKey, &r.TaskID, &r.Slug, &r.State, &blocking, &rounds, &r.Developers, &r.Updated); err != nil {
+		if err := rows.Scan(&r.RepoKey, &r.TaskID, &r.Slug, &r.State, &blocking, &rounds, &r.Developers, &r.Updated, &r.WorkflowName); err != nil {
 			return nil, fmt.Errorf("summary tasks: %w", err)
 		}
 		r.OpenBlocking, r.Rounds = int(blocking), int(rounds)

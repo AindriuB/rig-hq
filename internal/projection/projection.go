@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 
 	"github.com/AindriuB/rig-eventlog"
+	"github.com/AindriuB/rig-hq/internal/config"
 	"github.com/AindriuB/rig-hq/internal/store/postgres"
 )
 
@@ -21,9 +22,22 @@ func blocking(sev string) bool {
 	return false
 }
 
-// Fold folds a task log to its row. It reports false when the log has no
-// task (the repository notes log).
+// Folder returns the fold every caller uses. The row does not yet depend on
+// fs; closed_at will.
+func Folder(fs config.FinalStates) postgres.FoldFunc {
+	return func(events []eventlog.Event, developers []string) (postgres.TaskRow, bool) {
+		return fold(fs, events, developers)
+	}
+}
+
+// Fold is Folder with the default final states.
 func Fold(events []eventlog.Event, developers []string) (postgres.TaskRow, bool) {
+	return fold(config.FinalStates{}, events, developers)
+}
+
+// fold folds a task log to its row. It reports false when the log has no
+// task (the repository notes log).
+func fold(_ config.FinalStates, events []eventlog.Event, developers []string) (postgres.TaskRow, bool) {
 	task, findings, notes, _ := eventlog.Fold(events)
 	if task.ID == "" {
 		return postgres.TaskRow{}, false
