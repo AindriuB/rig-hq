@@ -77,20 +77,43 @@ func plistText(s Spec, logFile string) string {
 	return b.String()
 }
 
+// launchctlPath is the absolute path of launchctl; tests point it at a fake.
+var launchctlPath = "/bin/launchctl"
+
+// launchctlError is a launchctl run that started and exited non-zero.
+type launchctlError struct {
+	msg    string
+	output string
+}
+
+func (e *launchctlError) Error() string { return e.msg }
+
 func launchctl(ctx context.Context, args ...string) error {
-	cmd := exec.CommandContext(ctx, "launchctl", args...)
+	cmd := exec.CommandContext(ctx, launchctlPath, args...)
 	var out bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &out
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("launchctl %s: %v: %s", strings.Join(args, " "), err, strings.TrimSpace(out.String()))
+		text := strings.TrimSpace(out.String())
+		msg := fmt.Sprintf("launchctl %s: %v: %s", strings.Join(args, " "), err, text)
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			return &launchctlError{msg: msg, output: text}
+		}
+		return errors.New(msg)
 	}
 	return nil
 }
 
-// notLoaded reports a bootout failure that only means the service was not loaded.
+// notLoaded reports a bootout failure that only means the service was not
+// loaded: launchctl ran, exited non-zero and said so. A missing launchctl or
+// any other failure is a real error.
 func notLoaded(err error) bool {
-	m := strings.ToLower(err.Error())
-	for _, w := range []string{"not loaded", "no such process", "could not find", "not found", "input/output error"} {
+	var le *launchctlError
+	if !errors.As(err, &le) {
+		return false
+	}
+	m := strings.ToLower(le.output)
+	for _, w := range []string{"not loaded", "no such process", "could not find"} {
 		if strings.Contains(m, w) {
 			return true
 		}

@@ -30,10 +30,10 @@ exit 0
 	if err := os.WriteFile(filepath.Join(dir, "launchctl"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
-	old := launchdUID
+	oldCtl, old := launchctlPath, launchdUID
+	launchctlPath = filepath.Join(dir, "launchctl")
 	launchdUID = func() int { return 501 }
-	t.Cleanup(func() { launchdUID = old })
+	t.Cleanup(func() { launchctlPath, launchdUID = oldCtl, old })
 	return log
 }
 
@@ -305,5 +305,39 @@ func TestLaunchdAdvice(t *testing.T) {
 	}
 	if strings.Contains(out.String()+errb.String(), "loginctl") {
 		t.Error("loginctl advice on darwin")
+	}
+}
+
+func TestLaunchdUninstallLaunchctlMissing(t *testing.T) {
+	home := t.TempDir()
+	env, out, _ := launchEnv(home)
+	repo := "/r"
+	plist := plistPath(home, ID(repo))
+	if err := os.MkdirAll(filepath.Dir(plist), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(plist, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	oldCtl := launchctlPath
+	launchctlPath = filepath.Join(t.TempDir(), "absent")
+	t.Cleanup(func() { launchctlPath = oldCtl })
+	if err := (launchd{}).Uninstall(context.Background(), repo, env); err == nil {
+		t.Fatal("uninstall succeeded with launchctl missing")
+	}
+	if _, err := os.Stat(plist); err != nil {
+		t.Fatalf("plist removed: %v", err)
+	}
+	if strings.Contains(out.String(), "removed") {
+		t.Fatalf("printed %q", out.String())
+	}
+}
+
+func TestLaunchdBootoutEIOIsError(t *testing.T) {
+	fakeLaunchctl(t, "Boot-out failed: 5: Input/output error", "")
+	env, _, _ := launchEnv(t.TempDir())
+	s := Spec{Repo: "/r", RigRelay: "/x/rig-relay", Rig: "/x/rig", Path: "/bin", Store: "file"}
+	if err := (launchd{}).Install(context.Background(), s, env); err == nil {
+		t.Fatal("EIO bootout swallowed")
 	}
 }

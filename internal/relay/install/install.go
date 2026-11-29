@@ -86,19 +86,26 @@ func CanonicalRepo(p string) (string, error) {
 	if err := CheckPath(abs); err != nil {
 		return "", err
 	}
-	r, err := filepath.EvalSymlinks(abs)
+	r, err := realPath(abs)
 	if err != nil {
 		return "", err
 	}
 	return r, nil
 }
 
+// realPath resolves symlinks. On darwin an init replaces it with a version that
+// also returns the on-disk spelling, because macOS volumes are case-insensitive
+// by default and the unit id hashes the path.
+var realPath = filepath.EvalSymlinks
+
 // resolveNearest resolves symlinks in the nearest existing ancestor of abs and
 // rejoins the missing tail, so a deleted clone hashes as it did while it existed.
-func resolveNearest(abs string) string {
+func resolveNearest(abs string) string { return resolveWith(abs, realPath) }
+
+func resolveWith(abs string, resolve func(string) (string, error)) string {
 	tail := ""
 	for cur := abs; ; {
-		if r, err := filepath.EvalSymlinks(cur); err == nil {
+		if r, err := resolve(cur); err == nil {
 			return filepath.Join(r, tail)
 		}
 		parent := filepath.Dir(cur)

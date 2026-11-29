@@ -2,6 +2,7 @@ package install
 
 import (
 	"context"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -52,5 +53,23 @@ func TestArgs(t *testing.T) {
 func TestCheckPath(t *testing.T) {
 	if CheckPath("/tmp/a\nb") == nil || CheckPath("/tmp/ok dir") != nil {
 		t.Fatal("CheckPath")
+	}
+}
+
+func TestResolveWithRejoinsMissingTail(t *testing.T) {
+	fake := func(p string) (string, error) {
+		switch p {
+		case "/a/B":
+			return "/a/b", nil
+		case "/a":
+			return "/a", nil
+		}
+		return "", os.ErrNotExist
+	}
+	if got := resolveWith("/a/B/gone/x", fake); got != "/a/b/gone/x" {
+		t.Fatalf("got %q", got)
+	}
+	if got := resolveWith("/zzz/q", func(string) (string, error) { return "", os.ErrNotExist }); got != "/zzz/q" {
+		t.Fatalf("unresolvable: %q", got)
 	}
 }
