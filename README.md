@@ -94,8 +94,8 @@ Re-running a failed job updates the draft; a published release is never edited.
 - Binaries: the draft GitHub release for the tag (published by hand) carries
   `rig-hq-<os>-<arch>` and `rig-relay-<os>-<arch>` for linux/amd64,
   linux/arm64, darwin/amd64, darwin/arm64 and windows/amd64 (`.exe` on
-  Windows), plus `SHA256SUMS`. Verify with `sha256sum -c SHA256SUMS`. `SHA256SUMS.sigstore.json` is its
-  cosign keyless bundle:
+  Windows), plus `SHA256SUMS`. Verify with `sha256sum -c SHA256SUMS`.
+  `SHA256SUMS.sigstore.json` is its cosign keyless bundle:
 
   ```
   cosign verify-blob --bundle SHA256SUMS.sigstore.json \
