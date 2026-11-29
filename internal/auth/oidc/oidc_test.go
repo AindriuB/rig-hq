@@ -179,14 +179,6 @@ func TestGroupsAndTeamsIgnored(t *testing.T) {
 	}
 }
 
-func unavailable(t *testing.T, a *oidc.Authenticator, tok string) {
-	t.Helper()
-	_, err := a.Authenticate(context.Background(), tok)
-	if !errors.Is(err, oidc.ErrUnavailable) || errors.Is(err, auth.ErrInvalidToken) {
-		t.Fatalf("err = %v, want ErrUnavailable only", err)
-	}
-}
-
 func TestKeysUnavailable(t *testing.T) {
 	for _, mode := range []string{"status", "garbage", "nokeys", "drop", "hang"} {
 		t.Run(mode, func(t *testing.T) {

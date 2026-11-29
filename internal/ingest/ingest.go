@@ -314,10 +314,10 @@ func checkEvent(i int, task taskField, raw json.RawMessage, ev *eventlog.Event) 
 	add := func(field, reason string) {
 		errs = append(errs, eventError{Index: i, ID: clip(ev.ID), Field: field, Reason: reason})
 	}
-	if task.Null {
-		add("task", "must not be null")
-	}
 	if err := json.Unmarshal(raw, ev); err != nil {
+		if task.Null {
+			add("task", "must not be null")
+		}
 		field := "event"
 		var ute *json.UnmarshalTypeError
 		if errors.As(err, &ute) && ute.Field != "" {
@@ -325,6 +325,9 @@ func checkEvent(i int, task taskField, raw json.RawMessage, ev *eventlog.Event) 
 		}
 		add(field, "does not decode as a rig event")
 		return errs
+	}
+	if task.Null {
+		add("task", "must not be null")
 	}
 	text := func(field, s string, min, max int) {
 		switch {

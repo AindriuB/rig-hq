@@ -549,7 +549,7 @@ func TestIngestNullTask(t *testing.T) {
 		t.Fatalf("errors %v", errs)
 	}
 	e := errs[0].(map[string]any)
-	if e["index"] != float64(1) || e["field"] != "task" {
+	if e["index"] != float64(1) || e["id"] != "E2" || e["field"] != "task" {
 		t.Fatalf("error %v", e)
 	}
 	if n := count(t, s); n != 0 {
