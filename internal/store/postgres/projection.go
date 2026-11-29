@@ -23,6 +23,18 @@ type TaskRow struct {
 	Developers                                                                           []string
 	Created, Updated, IngestedAt                                                         time.Time
 	Doc                                                                                  []byte
+	Transitions                                                                          []TransitionRow
+}
+
+// TransitionRow is one accepted created or transition event of a task. Time
+// is the writer's clock; the store clamps it to the event's received_at.
+// Start and Close mark the rows that set started_at and closed_at.
+type TransitionRow struct {
+	Seq          int
+	EventID      string
+	From, To     string
+	Time         time.Time
+	Start, Close bool
 }
 
 // FoldFunc folds a task log and its distinct developers to a row. It returns
@@ -60,13 +72,17 @@ func (s *Store) RefreshTask(ctx context.Context, realm int64, repoKey, taskID st
 		return fmt.Errorf("refresh task: lock: %w", err)
 	}
 
-	events, developers, count, lastPos, err := projEvents(ctx, tx, realm, repoKey, taskID)
+	events, developers, count, lastPos, meta, err := projEvents(ctx, tx, realm, repoKey, taskID)
 	if err != nil {
 		return err
 	}
 
 	row, ok := fold(events, developers)
 	if !ok {
+		if _, err := tx.Exec(ctx, `delete from task_transitions where realm_id=$1 and repo_key=$2 and task_id=$3`,
+			realm, repoKey, taskID); err != nil {
+			return fmt.Errorf("refresh task: delete transitions: %w", err)
+		}
 		if _, err := tx.Exec(ctx, `delete from tasks where realm_id=$1 and repo_key=$2 and task_id=$3`,
 			realm, repoKey, taskID); err != nil {
 			return fmt.Errorf("refresh task: delete: %w", err)
@@ -82,10 +98,31 @@ func (s *Store) RefreshTask(ctx context.Context, realm int64, repoKey, taskID st
 	if doc == nil {
 		doc = []byte{}
 	}
+	var startedAt, closedAt *time.Time
+	n := len(row.Transitions)
+	seqs, ids, froms, tos, devsT, ats := make([]int32, n), make([]string, n), make([]string, n),
+		make([]string, n), make([]string, n), make([]time.Time, n)
+	for i, tr := range row.Transitions {
+		at := tr.Time
+		if m, ok := meta[tr.EventID]; ok && m.received.Before(at) {
+			at = m.received
+		}
+		seqs[i], ids[i], froms[i], tos[i] = int32(tr.Seq), projClean(tr.EventID), projClean(tr.From), projClean(tr.To)
+		devsT[i], ats[i] = projClean(meta[tr.EventID].developer), at.Truncate(time.Microsecond)
+		if tr.Start && startedAt == nil {
+			startedAt = &ats[i]
+		}
+		if tr.Close && closedAt == nil {
+			closedAt = &ats[i]
+		}
+	}
+	if err := projSyncTransitions(ctx, tx, realm, repoKey, taskID, seqs, ids, ats, froms, tos, devsT); err != nil {
+		return err
+	}
 	_, err = tx.Exec(ctx, `insert into tasks (realm_id, repo_key, task_id, short, slug, title, state, previous,
 			workflow_name, workflow_version, parent, external, pr, open_findings, open_blocking, rounds,
-			developers, event_count, last_pos, created, updated, ingested_at, doc)
-		values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,nullif($12,''),$13,$14,$15,$16,$17,$18,$19,$20,$21,now(),$22)
+			developers, event_count, last_pos, created, updated, ingested_at, doc, started_at, closed_at)
+		values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,nullif($12,''),$13,$14,$15,$16,$17,$18,$19,$20,$21,now(),$22,$23,$24)
 		on conflict (realm_id, repo_key, task_id) do update set
 			short=excluded.short, slug=excluded.slug, title=excluded.title, state=excluded.state,
 			previous=excluded.previous, workflow_name=excluded.workflow_name,
@@ -93,15 +130,92 @@ func (s *Store) RefreshTask(ctx context.Context, realm int64, repoKey, taskID st
 			pr=excluded.pr, open_findings=excluded.open_findings, open_blocking=excluded.open_blocking,
 			rounds=excluded.rounds, developers=excluded.developers, event_count=excluded.event_count,
 			last_pos=excluded.last_pos, created=excluded.created, updated=excluded.updated,
-			ingested_at=excluded.ingested_at, doc=excluded.doc`,
+			ingested_at=excluded.ingested_at, doc=excluded.doc,
+			started_at=excluded.started_at, closed_at=excluded.closed_at`,
 		realm, repoKey, taskID, projClean(row.Short), projClean(row.Slug), projClean(row.Title),
 		projClean(row.State), projClean(row.Previous), projClean(row.WorkflowName), row.WorkflowVersion,
 		projClean(row.Parent), projClean(row.External), row.PR, row.OpenFindings, row.OpenBlocking,
-		row.Rounds, devs, count, lastPos, row.Created, row.Updated, doc)
+		row.Rounds, devs, count, lastPos, row.Created, row.Updated, doc, startedAt, closedAt)
 	if err != nil {
 		return fmt.Errorf("refresh task: upsert: %w", err)
 	}
 	return projCommit(ctx, tx)
+}
+
+// projSyncTransitions makes the task's task_transitions rows equal the given
+// rows: rows the fold no longer yields are deleted, new ones inserted and
+// changed ones updated. A refresh after one appended event therefore leaves
+// the unchanged rows alone instead of rewriting every row and index entry.
+func projSyncTransitions(ctx context.Context, tx pgx.Tx, realm int64, repoKey, taskID string,
+	seqs []int32, ids []string, ats []time.Time, froms, tos, devs []string) error {
+	type have struct {
+		seq           int32
+		at            time.Time
+		from, to, dev string
+	}
+	rows, err := tx.Query(ctx, `select event_id, seq, at, from_state, to_state, developer from task_transitions
+		where realm_id=$1 and repo_key=$2 and task_id=$3`, realm, repoKey, taskID)
+	if err != nil {
+		return fmt.Errorf("refresh task: transitions: %w", err)
+	}
+	existing := map[string]have{}
+	for rows.Next() {
+		var id string
+		var h have
+		if err := rows.Scan(&id, &h.seq, &h.at, &h.from, &h.to, &h.dev); err != nil {
+			rows.Close()
+			return fmt.Errorf("refresh task: transitions: %w", err)
+		}
+		existing[id] = h
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("refresh task: transitions: %w", err)
+	}
+	keep := make(map[string]bool, len(ids))
+	var ins []int
+	for i, id := range ids {
+		keep[id] = true
+		h, ok := existing[id]
+		switch {
+		case !ok:
+			ins = append(ins, i)
+		case h.seq != seqs[i] || !h.at.Equal(ats[i]) || h.from != froms[i] || h.to != tos[i] || h.dev != devs[i]:
+			if _, err := tx.Exec(ctx, `update task_transitions set seq=$5, at=$6, from_state=$7, to_state=$8, developer=$9
+				where realm_id=$1 and repo_key=$2 and task_id=$3 and event_id=$4`,
+				realm, repoKey, taskID, id, seqs[i], ats[i], froms[i], tos[i], devs[i]); err != nil {
+				return fmt.Errorf("refresh task: update transition: %w", err)
+			}
+		}
+	}
+	var gone []string
+	for id := range existing {
+		if !keep[id] {
+			gone = append(gone, id)
+		}
+	}
+	if len(gone) > 0 {
+		if _, err := tx.Exec(ctx, `delete from task_transitions where realm_id=$1 and repo_key=$2 and task_id=$3
+			and event_id = any($4::text[])`, realm, repoKey, taskID, gone); err != nil {
+			return fmt.Errorf("refresh task: delete transitions: %w", err)
+		}
+	}
+	if len(ins) == 0 {
+		return nil
+	}
+	n := len(ins)
+	is, ii, ia, iff, it, id := make([]int32, n), make([]string, n), make([]time.Time, n),
+		make([]string, n), make([]string, n), make([]string, n)
+	for k, i := range ins {
+		is[k], ii[k], ia[k], iff[k], it[k], id[k] = seqs[i], ids[i], ats[i], froms[i], tos[i], devs[i]
+	}
+	if _, err := tx.Exec(ctx, `insert into task_transitions (realm_id, repo_key, task_id, seq, event_id, at,
+			from_state, to_state, developer)
+		select $1, $2, $3, * from unnest($4::int[], $5::text[], $6::timestamptz[], $7::text[], $8::text[], $9::text[])`,
+		realm, repoKey, taskID, is, ii, ia, iff, it, id); err != nil {
+		return fmt.Errorf("refresh task: insert transitions: %w", err)
+	}
+	return nil
 }
 
 func projCommit(ctx context.Context, tx pgx.Tx) error {
@@ -111,35 +225,45 @@ func projCommit(ctx context.Context, tx pgx.Tx) error {
 	return nil
 }
 
+// projMeta is the relaying developer and arrival time of one event.
+type projMeta struct {
+	developer string
+	received  time.Time
+}
+
 // projEvents reads a log's events in (seq, id) order inside tx, together with
 // the developers, event count and last position of the same log. One
 // statement means one snapshot, so the stats always describe the events.
-func projEvents(ctx context.Context, tx pgx.Tx, realm int64, repoKey, taskID string) (out []eventlog.Event, developers []string, count, lastPos int64, err error) {
+func projEvents(ctx context.Context, tx pgx.Tx, realm int64, repoKey, taskID string) (out []eventlog.Event, developers []string, count, lastPos int64, meta map[string]projMeta, err error) {
 	rows, err := tx.Query(ctx, `with e as (
-			select raw, seq, id, developer, pos from events where realm_id=$1 and repo_key=$2 and task_id=$3)
-		select raw,
+			select raw, seq, id, developer, pos, received_at from events where realm_id=$1 and repo_key=$2 and task_id=$3)
+		select raw, id, developer, received_at,
 			coalesce((select array_agg(d order by d collate "C") from (select distinct developer d from e) x), '{}'),
 			(select count(*) from e), (select coalesce(max(pos), 0) from e)
 		from e order by seq, id`, realm, repoKey, taskID)
 	if err != nil {
-		return nil, nil, 0, 0, fmt.Errorf("refresh task: events: %w", err)
+		return nil, nil, 0, 0, nil, fmt.Errorf("refresh task: events: %w", err)
 	}
 	defer rows.Close()
+	meta = map[string]projMeta{}
 	for rows.Next() {
 		var raw []byte
-		if err := rows.Scan(&raw, &developers, &count, &lastPos); err != nil {
-			return nil, nil, 0, 0, fmt.Errorf("refresh task: events: %w", err)
+		var id string
+		var m projMeta
+		if err := rows.Scan(&raw, &id, &m.developer, &m.received, &developers, &count, &lastPos); err != nil {
+			return nil, nil, 0, 0, nil, fmt.Errorf("refresh task: events: %w", err)
 		}
 		var ev eventlog.Event
 		if err := json.Unmarshal(raw, &ev); err != nil {
-			return nil, nil, 0, 0, fmt.Errorf("refresh task: decode: %w", err)
+			return nil, nil, 0, 0, nil, fmt.Errorf("refresh task: decode: %w", err)
 		}
+		meta[id] = m
 		out = append(out, ev)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, nil, 0, 0, fmt.Errorf("refresh task: events: %w", err)
+		return nil, nil, 0, 0, nil, fmt.Errorf("refresh task: events: %w", err)
 	}
-	return out, developers, count, lastPos, nil
+	return out, developers, count, lastPos, meta, nil
 }
 
 // TaskRowByKey returns one task's row, or ErrNotFound.
