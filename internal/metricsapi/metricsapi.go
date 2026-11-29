@@ -202,7 +202,7 @@ func (h *handler) states(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	now := h.d.Now().UTC()
+	now := h.d.Now().UTC().Truncate(time.Second)
 	ages, err := h.d.Store.OpenStateAges(r.Context(), f.realm, postgres.StateFilter{
 		Teams: f.teams, Team: f.team, Repo: f.repo, Developer: f.developer}, now, h.d.FinalStates.IsFinal)
 	if err != nil {
