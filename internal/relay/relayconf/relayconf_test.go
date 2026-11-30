@@ -276,3 +276,84 @@ func TestRefuseInRepoAncestorSameFile(t *testing.T) {
 		t.Fatalf("unrelated path: %v", err)
 	}
 }
+
+func envLoad(t *testing.T, o Overrides, e map[string]string, file string) (Config, error) {
+	t.Helper()
+	body := `{"server":"https://a.example"` + file + `}`
+	return Load(write(t, t.TempDir(), body), o, env(e), t.TempDir())
+}
+
+func TestEnvironmentPrecedence(t *testing.T) {
+	file := `,"environment":"file-env"`
+	e := map[string]string{"RIGHQ_RELAY_ENVIRONMENT": "env-env"}
+	c, err := envLoad(t, Overrides{Environment: "flag-env"}, e, file)
+	if err != nil || c.Environment != "flag-env" || c.EnvironmentSource != "flag" {
+		t.Fatalf("flag: %+v %v", c, err)
+	}
+	c, err = envLoad(t, Overrides{}, e, file)
+	if err != nil || c.Environment != "env-env" || c.EnvironmentSource != "env" {
+		t.Fatalf("env: %+v %v", c, err)
+	}
+	c, err = envLoad(t, Overrides{}, map[string]string{"RIGHQ_RELAY_ENVIRONMENT": ""}, file)
+	if err != nil || c.Environment != "file-env" || c.EnvironmentSource != "config" {
+		t.Fatalf("file: %+v %v", c, err)
+	}
+}
+
+func TestEnvironmentRefused(t *testing.T) {
+	bad := map[string]string{"129 bytes": strings.Repeat("a", 129), "NUL": "a\x00b", "utf8": "a\xffb"}
+	for name, v := range bad {
+		if _, err := envLoad(t, Overrides{Environment: v}, nil, ""); err == nil || !strings.Contains(err.Error(), "--environment") {
+			t.Errorf("flag %s: %v", name, err)
+		}
+		if _, err := envLoad(t, Overrides{}, map[string]string{"RIGHQ_RELAY_ENVIRONMENT": v}, ""); err == nil || !strings.Contains(err.Error(), "RIGHQ_RELAY_ENVIRONMENT") {
+			t.Errorf("env %s: %v", name, err)
+		}
+	}
+	if _, err := envLoad(t, Overrides{}, nil, `,"environment":""`); err == nil || !strings.Contains(err.Error(), "environment") {
+		t.Errorf("empty file member: %v", err)
+	}
+	if _, err := envLoad(t, Overrides{}, nil, `,"environment":"`+strings.Repeat("a", 129)+`"`); err == nil || !strings.Contains(err.Error(), "environment") {
+		t.Errorf("long file member: %v", err)
+	}
+	if c, err := envLoad(t, Overrides{Environment: strings.Repeat("a", 128)}, nil, ""); err != nil || len(c.Environment) != 128 {
+		t.Errorf("128 bytes: %v", err)
+	}
+}
+
+func TestEnvironmentDefault(t *testing.T) {
+	oh, os_, og := Hostname, scutilFn, goos
+	defer func() { Hostname, scutilFn, goos = oh, os_, og }()
+	host := func(h string, err error) { Hostname = func() (string, error) { return h, err } }
+	scutil := func(o string, err error) { scutilFn = func() (string, error) { return o, err } }
+	goos = "linux"
+	scutil("ignored\n", nil)
+	for h, want := range map[string]string{"box.lan": "box", "box": "box", ".lan": ""} {
+		host(h, nil)
+		c, err := envLoad(t, Overrides{}, nil, "")
+		if err != nil || c.Environment != want {
+			t.Fatalf("host %q: %+v %v", h, c, err)
+		}
+		if want == "" && c.EnvironmentSource != "none" || want != "" && c.EnvironmentSource != "hostname" {
+			t.Fatalf("source %q: %+v", h, c)
+		}
+	}
+	host("", errors.New("boom"))
+	if c, err := envLoad(t, Overrides{}, nil, ""); err != nil || c.Environment != "" || c.EnvironmentSource != "none" {
+		t.Fatalf("hostname error: %+v %v", c, err)
+	}
+	goos = "darwin"
+	host("box.lan", nil)
+	scutil("Andrews-MBP\n", nil)
+	if c, _ := envLoad(t, Overrides{}, nil, ""); c.Environment != "Andrews-MBP" {
+		t.Fatalf("scutil: %+v", c)
+	}
+	scutil("", errors.New("no scutil"))
+	if c, _ := envLoad(t, Overrides{}, nil, ""); c.Environment != "box" {
+		t.Fatalf("scutil fail: %+v", c)
+	}
+	scutil("\n", nil)
+	if c, _ := envLoad(t, Overrides{}, nil, ""); c.Environment != "box" {
+		t.Fatalf("scutil empty: %+v", c)
+	}
+}

@@ -151,7 +151,7 @@ func loadConf(c common, o relayconf.Overrides, getenv func(string) string, stder
 	cfg, err := relayconf.Load(cfgPath, o, getenv, "")
 	if err != nil {
 		fmt.Fprintf(stderr, "rig-relay: %v\n", err)
-		if errors.Is(err, relayconf.ErrServerNotSet) {
+		if errors.Is(err, relayconf.ErrServerNotSet) || errors.Is(err, relayconf.ErrBadEnvironment) {
 			return cfg, 2
 		}
 		return cfg, 1
@@ -291,6 +291,7 @@ func runCmd(ctx context.Context, args []string, getenv func(string) string, stde
 	repo := fs.String("repo", ".", "the clone to relay")
 	rigBin := fs.String("rig", "", "path to the rig binary")
 	interval := fs.String("interval", "", "time between scans")
+	environment := fs.String("environment", "", "label for this machine (default: short hostname)")
 	once := fs.Bool("once", false, "exit after one committed cycle")
 	fromStart := fs.Bool("from-start", false, "forget the cursor and send the whole feed")
 	if err := fs.Parse(args); err != nil {
@@ -305,11 +306,16 @@ func runCmd(ctx context.Context, args []string, getenv func(string) string, stde
 		fmt.Fprintf(stderr, "rig-relay: %v\n", err)
 		return 1
 	}
-	cfg, code := loadConf(c, relayconf.Overrides{Rig: *rigBin, Interval: *interval}, getenv, stderr)
+	cfg, code := loadConf(c, relayconf.Overrides{Rig: *rigBin, Interval: *interval, Environment: *environment}, getenv, stderr)
 	if code != 0 {
 		return code
 	}
 	log := slog.New(slog.NewTextHandler(stderr, nil))
+	if cfg.Environment == "" {
+		log.Info("environment", "environment_source", cfg.EnvironmentSource)
+	} else {
+		log.Info("environment", "environment", cfg.Environment, "environment_source", cfg.EnvironmentSource)
+	}
 	fail := func(format string, a ...any) int {
 		fmt.Fprintf(stderr, "rig-relay: "+format+"\n", a...)
 		return 1
@@ -400,7 +406,7 @@ func runCmd(ctx context.Context, args []string, getenv func(string) string, stde
 			Tokens:    tokens,
 			UserAgent: "rig-relay/" + version,
 		},
-		Source:    client.Source{Repo: repoKey, Clone: cloneID, WorkflowName: wfName, WorkflowVersion: wfVersion},
+		Source:    client.Source{Repo: repoKey, Clone: cloneID, WorkflowName: wfName, WorkflowVersion: wfVersion, Environment: cfg.Environment},
 		MaxEvents: cfg.MaxEvents,
 		MaxBytes:  cfg.MaxBytes,
 		Interval:  cfg.Interval,
@@ -538,6 +544,7 @@ func installCmd(ctx context.Context, args []string, getenv func(string) string, 
 	repo := fs.String("repo", "", "the clone to relay")
 	rigBin := fs.String("rig", "", "path to the rig binary")
 	interval := fs.String("interval", "", "time between scans (loop mode)")
+	environment := fs.String("environment", "", "label for this machine (default: short hostname)")
 	timer := fs.String("timer", "", "run once every D with a timer instead of a loop")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -577,9 +584,15 @@ func installCmd(ctx context.Context, args []string, getenv func(string) string, 
 	if err != nil {
 		return fail("install: --repo: %v", err)
 	}
-	cfg, code := loadConf(c, relayconf.Overrides{Rig: *rigBin, Interval: *interval}, getenv, stderr)
+	cfg, code := loadConf(c, relayconf.Overrides{Rig: *rigBin, Interval: *interval, Environment: *environment}, getenv, stderr)
 	if code != 0 {
 		return code
+	}
+	if cfg.EnvironmentSource == "none" {
+		fmt.Fprintln(stdout, "environment: none")
+	} else {
+		from := map[string]string{"flag": "flag", "env": "RIGHQ_RELAY_ENVIRONMENT", "config": "config", "hostname": "hostname"}[cfg.EnvironmentSource]
+		fmt.Fprintf(stdout, "environment: %s (from %s)\n", cfg.Environment, from)
 	}
 	st, err := openStore(cfg)
 	if err != nil {
@@ -628,6 +641,9 @@ func installCmd(ctx context.Context, args []string, getenv func(string) string, 
 	spec := install.Spec{
 		Repo: absRepo, RigRelay: self, Rig: rigPath, Path: getenv("PATH"),
 		Timer: timerD, Server: cfg.Server, Config: cfgPath, Store: cfg.Store,
+	}
+	if cfg.EnvironmentSource != "hostname" && cfg.EnvironmentSource != "none" {
+		spec.Environment = cfg.Environment
 	}
 	if timerD == 0 {
 		spec.Interval = cfg.Interval.String()

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -898,5 +899,62 @@ func TestUsageNamesLaunchAgentAndExplainsD(t *testing.T) {
 		if !strings.Contains(errOut, w) {
 			t.Fatalf("usage lacks %q", w)
 		}
+	}
+}
+
+func withHostname(t *testing.T, h string, err error) {
+	t.Helper()
+	old := relayconf.Hostname
+	relayconf.Hostname = func() (string, error) { return h, err }
+	t.Cleanup(func() { relayconf.Hostname = old })
+}
+
+func TestRunSendsEnvironmentAndLogsIt(t *testing.T) { // AC3, AC4
+	withHostname(t, "box.lan", nil)
+	for _, tc := range []struct {
+		args    []string
+		want    any
+		logWant string
+	}{
+		{[]string{"--environment", "homelab"}, "homelab", "environment=homelab environment_source=flag"},
+		{nil, "box", "environment=box environment_source=hostname"},
+	} {
+		e, in := newEnv(t), newIngest(t)
+		e.login(in.srv.URL, patSentinel)
+		code, _, errOut := e.do(context.Background(), "", e.runArgs(in.srv.URL, append([]string{"--once"}, tc.args...)...)...)
+		if code != 0 {
+			t.Fatal(errOut)
+		}
+		if got := in.reqs[0].source["environment"]; got != tc.want {
+			t.Fatalf("environment %v, want %v", got, tc.want)
+		}
+		if !strings.Contains(errOut, tc.logWant) {
+			t.Fatalf("stderr %q lacks %q", errOut, tc.logWant)
+		}
+	}
+}
+
+func TestRunWithoutLabelOmitsMember(t *testing.T) { // AC3, AC4
+	withHostname(t, "", errors.New("no hostname"))
+	e, in := newEnv(t), newIngest(t)
+	e.login(in.srv.URL, patSentinel)
+	code, _, errOut := e.do(context.Background(), "", e.runArgs(in.srv.URL, "--once")...)
+	if code != 0 {
+		t.Fatal(errOut)
+	}
+	if _, ok := in.reqs[0].source["environment"]; ok {
+		t.Fatalf("source %v", in.reqs[0].source)
+	}
+	if !strings.Contains(errOut, "environment_source=none") || strings.Contains(errOut, "environment=") {
+		t.Fatalf("stderr %q", errOut)
+	}
+}
+
+func TestRunRefusesBadEnvironment(t *testing.T) { // AC1
+	e, in := newEnv(t), newIngest(t)
+	e.login(in.srv.URL, patSentinel)
+	code, _, errOut := e.do(context.Background(), "", e.runArgs(in.srv.URL, "--once", "--environment", strings.Repeat("a", 129))...)
+	if code != 2 || !strings.Contains(errOut, "--environment") {
+		t.Fatalf("exit %d: %s", code, errOut)
 	}
 }

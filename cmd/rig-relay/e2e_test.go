@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/AindriuB/rig-hq/internal/store/postgres/pgtest"
+	"github.com/jackc/pgx/v5"
 )
 
 const e2eRepo = "github.com/example/demo"
@@ -198,7 +200,7 @@ func TestRelayEndToEnd(t *testing.T) {
 	relayArgs := []string{"--server", server, "--store", "file", "--store-file", filepath.Join(home, "creds", "relay.json"), "--config", filepath.Join(home, "relay.json")}
 	e2eRun(t, base, clone, write+"\n", relay, append([]string{"login", "--token"}, relayArgs...)...)
 	runRelay := func(extra ...string) {
-		e2eRun(t, base, clone, "", relay, append(append([]string{"run", "--once", "--repo", clone}, relayArgs...), extra...)...)
+		e2eRun(t, base, clone, "", relay, append(append([]string{"run", "--once", "--repo", clone, "--environment", "e2e-env"}, relayArgs...), extra...)...)
 	}
 	runRelay()
 
@@ -210,6 +212,17 @@ func TestRelayEndToEnd(t *testing.T) {
 		}
 	}
 	feed(len(all))
+
+	// AC6: the clone's environment is the relay's label.
+	conn, err := pgx.Connect(context.Background(), dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(context.Background())
+	var gotEnv *string
+	if err := conn.QueryRow(context.Background(), `select environment from sources`).Scan(&gotEnv); err != nil || gotEnv == nil || *gotEnv != "e2e-env" {
+		t.Fatalf("sources.environment = %v, err %v", gotEnv, err)
+	}
 
 	// AC3: the folded task and its event ids match rig.
 	for _, id := range ids {

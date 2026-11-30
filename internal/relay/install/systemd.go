@@ -85,7 +85,7 @@ func (systemd) Install(ctx context.Context, s Spec, env Env) error {
 	if err := CheckPath(s.Repo); err != nil {
 		return err
 	}
-	for _, v := range []string{s.RigRelay, s.Rig, s.Path, s.Server, s.Config, s.StoreFile, s.Interval} {
+	for _, v := range []string{s.RigRelay, s.Rig, s.Path, s.Server, s.Config, s.StoreFile, s.Interval, s.Environment} {
 		if err := CheckPath(v); err != nil {
 			return err
 		}
