@@ -210,7 +210,7 @@
             }
           },
           "413": {
-            "description": "`BODY_TOO_LARGE` or `TOO_MANY_EVENTS`; extension `limit`.",
+            "description": "`BODY_TOO_LARGE`, `TOO_MANY_EVENTS` or `TOO_MANY_LOGS`; extension `limit`.",
             "content": {
               "application/problem+json": {
                 "schema": {

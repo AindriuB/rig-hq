@@ -456,16 +456,12 @@ type fakeStore struct {
 	calls     []string
 }
 
-func (f *fakeStore) AppendEvents(context.Context, int64, []postgres.EventRecord) (int, int, error) {
-	f.calls = append(f.calls, "append")
+func (f *fakeStore) IngestBatch(context.Context, int64, []postgres.EventRecord, postgres.FoldFunc) (int, int, error) {
+	f.calls = append(f.calls, "ingest")
 	return 0, 0, f.appendErr
 }
 func (f *fakeStore) TouchSource(context.Context, int64, postgres.Source, time.Time) error {
 	f.calls = append(f.calls, "touch")
-	return nil
-}
-func (f *fakeStore) RefreshTask(context.Context, int64, string, string, postgres.FoldFunc) error {
-	f.calls = append(f.calls, "refresh")
 	return nil
 }
 func (f *fakeStore) Gaps(context.Context, int64, string, string) ([]postgres.SeqRange, error) {
@@ -495,7 +491,7 @@ func TestIngestStoreDown(t *testing.T) {
 		f := &fakeStore{}
 		srv := newServer(t, ingest.Deps{Store: f}, writer)
 		post(t, srv, batch(item("T1", ev(1, "T1", "created", created)), item("", ev(1, "N1", "note", `{}`))), nil)
-		if got := strings.Join(f.calls, ","); got != "append,touch,refresh,gaps,gaps" {
+		if got := strings.Join(f.calls, ","); got != "ingest,touch,gaps,gaps" {
 			t.Fatalf("calls %s", got)
 		}
 	})
@@ -855,4 +851,34 @@ func TestIngestSourceEnvironmentInvalid(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestIngestLogCap(t *testing.T) {
+	logs := func(n int) string {
+		items := []string{item("", ev(1, "N0", "note", `{}`))}
+		for i := 1; i < n; i++ {
+			id := fmt.Sprintf("L%03d", i)
+			items = append(items, item(id, ev(1, id, "created", created)))
+		}
+		return batch(items...)
+	}
+	t.Run("at the cap", func(t *testing.T) {
+		s := newStore(t)
+		srv := newServer(t, ingest.Deps{Store: s}, writer)
+		if r := post(t, srv, logs(256), nil); r.Status != 200 {
+			t.Fatalf("%d %s", r.Status, r.Body)
+		}
+	})
+	t.Run("over the cap", func(t *testing.T) {
+		s := newStore(t)
+		srv := newServer(t, ingest.Deps{Store: s}, writer)
+		r := post(t, srv, logs(257), nil)
+		assertProblem(t, r, 413, "TOO_MANY_LOGS")
+		if r.json(t)["limit"] != float64(256) {
+			t.Fatalf("%s", r.Body)
+		}
+		if n := count(t, s); n != 0 {
+			t.Fatalf("%d events written", n)
+		}
+	})
 }
