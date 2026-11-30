@@ -32,13 +32,13 @@ const (
 	maxName          = 256 // counter names and workflow states, in bytes
 	maxInt4          = 1<<31 - 1
 	minInt4          = -(1 << 31)
+	maxLogs          = 256 // distinct task logs in one batch
 )
 
 // Store is the part of the store that ingest uses.
 type Store interface {
-	AppendEvents(ctx context.Context, realm int64, recs []postgres.EventRecord) (accepted, duplicates int, err error)
+	IngestBatch(ctx context.Context, realm int64, recs []postgres.EventRecord, fold postgres.FoldFunc) (accepted, duplicates int, err error)
 	TouchSource(ctx context.Context, realm int64, src postgres.Source, at time.Time) error
-	RefreshTask(ctx context.Context, realm int64, repoKey, taskID string, fold postgres.FoldFunc) error
 	Gaps(ctx context.Context, realm int64, repoKey, taskID string) ([]postgres.SeqRange, error)
 }
 
@@ -187,6 +187,14 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request) {
 		httpx.Problem(w, http.StatusRequestEntityTooLarge, "TOO_MANY_EVENTS", "too many events in one batch", map[string]any{"limit": h.MaxEvents})
 		return
 	}
+	logSet := map[string]struct{}{}
+	for _, it := range env.Events {
+		logSet[it.Task.V] = struct{}{}
+	}
+	if len(logSet) > maxLogs {
+		httpx.Problem(w, http.StatusRequestEntityTooLarge, "TOO_MANY_LOGS", "too many task logs in one batch", map[string]any{"limit": maxLogs})
+		return
+	}
 
 	if errs := checkSource(env); len(errs) > 0 {
 		httpx.Problem(w, http.StatusUnprocessableEntity, "INVALID_SOURCE", "source is invalid", map[string]any{"errors": errs})
@@ -208,7 +216,7 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
-	accepted, dups, err := h.Store.AppendEvents(ctx, p.RealmID, recs)
+	accepted, dups, err := h.Store.IngestBatch(ctx, p.RealmID, recs, h.Fold)
 	if err != nil {
 		var ie *postgres.InvalidEventsError
 		if errors.As(err, &ie) {
@@ -237,7 +245,7 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request) {
 		httpx.StoreError(w, h.Log, err)
 		return
 	}
-	var tasks, logs []string
+	var logs []string
 	seen := map[string]bool{}
 	for _, it := range env.Events {
 		if seen[it.Task.V] {
@@ -245,15 +253,6 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		seen[it.Task.V] = true
 		logs = append(logs, it.Task.V)
-		if it.Task.V != "" {
-			tasks = append(tasks, it.Task.V)
-		}
-	}
-	for _, t := range tasks {
-		if err := h.Store.RefreshTask(ctx, p.RealmID, src.Repo, t, h.Fold); err != nil {
-			httpx.StoreError(w, h.Log, err)
-			return
-		}
 	}
 	res := result{Accepted: accepted, Duplicates: dups, Gaps: []logGaps{}}
 	for _, t := range logs {

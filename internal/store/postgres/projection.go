@@ -79,6 +79,15 @@ func (s *Store) RefreshTask(ctx context.Context, realm int64, repoKey, taskID st
 		return fmt.Errorf("refresh task: lock: %w", err)
 	}
 
+	if err := refreshTx(ctx, tx, realm, repoKey, taskID, fold); err != nil {
+		return err
+	}
+	return projCommit(ctx, tx)
+}
+
+// refreshTx refolds one task log inside tx, which must hold the log's advisory
+// lock, and upserts or deletes its row. It does not commit.
+func refreshTx(ctx context.Context, tx pgx.Tx, realm int64, repoKey, taskID string, fold FoldFunc) error {
 	events, developers, count, lastPos, meta, err := projEvents(ctx, tx, realm, repoKey, taskID)
 	if err != nil {
 		return err
@@ -98,7 +107,7 @@ func (s *Store) RefreshTask(ctx context.Context, realm int64, repoKey, taskID st
 			realm, repoKey, taskID); err != nil {
 			return fmt.Errorf("refresh task: delete: %w", err)
 		}
-		return projCommit(ctx, tx)
+		return nil
 	}
 
 	devs := make([]string, len(row.Developers))
@@ -153,7 +162,7 @@ func (s *Store) RefreshTask(ctx context.Context, realm int64, repoKey, taskID st
 	if err != nil {
 		return fmt.Errorf("refresh task: upsert: %w", err)
 	}
-	return projCommit(ctx, tx)
+	return nil
 }
 
 // projSyncTransitions makes the task's task_transitions rows equal the given
