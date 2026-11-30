@@ -810,6 +810,30 @@ func TestIngestSourceEnvironmentAbsentIsNull(t *testing.T) {
 	}
 }
 
+func TestIngestSourceEnvironmentReplacesBadUTF8(t *testing.T) {
+	cases := []struct{ name, member string }{
+		{"lone surrogate escape", `"environment":"a\ud800b",`},
+		{"raw 0xff byte", "\"environment\":\"a\xffb\","},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			s := newStore(t)
+			srv := newServer(t, ingest.Deps{Store: s}, writer)
+			if r := post(t, srv, envBody(c.member), nil); r.Status != 200 {
+				t.Fatalf("%d %s", r.Status, r.Body)
+			}
+			if e, _ := storedEnv(t, s); e == nil || *e != "a�b" {
+				t.Fatalf("environment %q", func() string {
+					if e == nil {
+						return "<nil>"
+					}
+					return *e
+				}())
+			}
+		})
+	}
+}
+
 func TestIngestSourceEnvironmentInvalid(t *testing.T) {
 	cases := []struct{ name, member, reason string }{
 		{"empty", `"environment":"",`, "is empty"},
