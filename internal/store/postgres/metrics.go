@@ -96,6 +96,20 @@ const flowAgg = `count(*), percentile_cont(0.5) within group (order by o.val),
 	percentile_cont(0.85) within group (order by o.val), percentile_cont(0.95) within group (order by o.val),
 	avg(o.val), coalesce(sum(o.val), 0)::float8`
 
+// metricsTimeout bounds every flow metrics statement; tests lower it (export_test.go).
+var metricsTimeout = 10 * time.Second
+
+// limitStatements scopes the metrics statement timeout to tx, so pooled
+// connections keep the server default.
+func limitStatements(ctx context.Context, tx pgx.Tx) error {
+	ms := metricsTimeout.Milliseconds()
+	if ms < 1 {
+		ms = 1
+	}
+	_, err := tx.Exec(ctx, fmt.Sprintf("set local statement_timeout = %d", ms))
+	return err
+}
+
 // FlowMetrics aggregates the flow observations of the closed tasks f selects,
 // in total, per group and per bucket, on one snapshot.
 func (s *Store) FlowMetrics(ctx context.Context, realm int64, f FlowFilter) (FlowResult, error) {
@@ -104,6 +118,9 @@ func (s *Store) FlowMetrics(ctx context.Context, realm int64, f FlowFilter) (Flo
 		return FlowResult{}, fmt.Errorf("flow metrics: %w", err)
 	}
 	defer tx.Rollback(ctx)
+	if err := limitStatements(ctx, tx); err != nil {
+		return FlowResult{}, fmt.Errorf("flow metrics: %w", err)
+	}
 	restrict, teams := taskQueryTeams(f.Teams)
 	args := []any{realm, restrict, teams, f.Team, f.Repo, f.Developer, f.From, f.To}
 	const devOK = ` where ($6 = '' or o.dev = $6)`
@@ -202,6 +219,9 @@ func (s *Store) OpenStateAges(ctx context.Context, realm int64, f StateFilter, n
 		return nil, fmt.Errorf("open state ages: %w", err)
 	}
 	defer tx.Rollback(ctx)
+	if err := limitStatements(ctx, tx); err != nil {
+		return nil, fmt.Errorf("open state ages: %w", err)
+	}
 	restrict, teams := taskQueryTeams(f.Teams)
 	args := []any{realm, restrict, teams, f.Team, f.Repo, f.Developer}
 

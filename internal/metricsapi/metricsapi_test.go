@@ -3,6 +3,7 @@ package metricsapi_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -20,6 +21,7 @@ import (
 	"github.com/AindriuB/rig-hq/internal/projection"
 	"github.com/AindriuB/rig-hq/internal/store/postgres"
 	"github.com/AindriuB/rig-hq/internal/store/postgres/pgtest"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 var (
@@ -605,5 +607,48 @@ func TestStatesETagStableWithinSecond(t *testing.T) {
 	again, _ := do(t, h, "admin", "/v1/metrics/flow/states", "If-None-Match", etag)
 	if again.Code != http.StatusNotModified {
 		t.Fatalf("revalidate %d", again.Code)
+	}
+}
+
+// failStore answers every metrics query with err.
+type failStore struct{ err error }
+
+func (failStore) TeamsOf(context.Context, int64, string) ([]string, error) { return nil, nil }
+func (failStore) TeamExists(context.Context, int64, string) (bool, error)  { return true, nil }
+func (f failStore) FlowMetrics(context.Context, int64, postgres.FlowFilter) (postgres.FlowResult, error) {
+	return postgres.FlowResult{}, f.err
+}
+func (f failStore) OpenStateAges(context.Context, int64, postgres.StateFilter, time.Time,
+	func(string, string) bool) ([]postgres.StateAge, error) {
+	return nil, f.err
+}
+
+func TestStatementTimeoutAnswers503(t *testing.T) {
+	cases := []struct {
+		err    error
+		status int
+		code   string
+	}{
+		{fmt.Errorf("flow metrics: %w", &pgconn.PgError{Code: "57014"}), 503, "STORE_UNAVAILABLE"},
+		{errors.New("boom"), 500, "INTERNAL"},
+	}
+	for _, c := range cases {
+		mux := http.NewServeMux()
+		for _, r := range metricsapi.Routes(metricsapi.Deps{Store: failStore{c.err}, Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+			Now: func() time.Time { return now }}) {
+			mux.Handle(r.Pattern, r.Handler)
+		}
+		h := auth.Middleware(authn{})(mux)
+		for _, path := range []string{"/v1/metrics/flow", "/v1/metrics/flow/states"} {
+			t.Run(fmt.Sprintf("%d%s", c.status, path), func(t *testing.T) {
+				rec, m := do(t, h, "admin", path)
+				if rec.Code != c.status || m["code"] != c.code {
+					t.Errorf("%s %v: %d %v", path, c.err, rec.Code, m)
+				}
+				if c.status == 503 && rec.Header().Get("Retry-After") == "" {
+					t.Errorf("%s: no Retry-After", path)
+				}
+			})
+		}
 	}
 }

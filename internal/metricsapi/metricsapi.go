@@ -5,6 +5,7 @@ package metricsapi
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -18,6 +19,7 @@ import (
 	"github.com/AindriuB/rig-hq/internal/config"
 	"github.com/AindriuB/rig-hq/internal/httpx"
 	"github.com/AindriuB/rig-hq/internal/store/postgres"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 const (
@@ -56,6 +58,18 @@ func Routes(d Deps) []api.Route {
 }
 
 type handler struct{ d Deps }
+
+// queryError answers a failed metrics query: a statement timeout (SQLSTATE
+// 57014) is a 503 so the caller retries later; anything else is httpx.StoreError.
+func (h *handler) queryError(w http.ResponseWriter, route string, err error) {
+	var pe *pgconn.PgError
+	if errors.As(err, &pe) && pe.Code == "57014" {
+		h.d.Log.Warn("metrics query timed out", "route", route)
+		httpx.Problem(w, http.StatusServiceUnavailable, "STORE_UNAVAILABLE", "store unavailable", nil)
+		return
+	}
+	httpx.StoreError(w, h.d.Log, err)
+}
 
 // filters holds the scope and the team, repo and developer filters both routes share.
 type filters struct {
@@ -168,7 +182,7 @@ func (h *handler) flow(w http.ResponseWriter, r *http.Request) {
 		Teams: f.teams, Team: f.team, Repo: f.repo, Developer: f.developer,
 		From: from, To: to, GroupBy: groupBy, Bucket: bucket})
 	if err != nil {
-		httpx.StoreError(w, h.d.Log, err)
+		h.queryError(w, "/v1/metrics/flow", err)
 		return
 	}
 	groups := []map[string]any{}
@@ -206,7 +220,7 @@ func (h *handler) states(w http.ResponseWriter, r *http.Request) {
 	ages, err := h.d.Store.OpenStateAges(r.Context(), f.realm, postgres.StateFilter{
 		Teams: f.teams, Team: f.team, Repo: f.repo, Developer: f.developer}, now, h.d.FinalStates.IsFinal)
 	if err != nil {
-		httpx.StoreError(w, h.d.Log, err)
+		h.queryError(w, "/v1/metrics/flow/states", err)
 		return
 	}
 	states := make([]map[string]any, 0, len(ages))

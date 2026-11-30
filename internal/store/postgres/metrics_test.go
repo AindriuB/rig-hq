@@ -1,6 +1,7 @@
 package postgres_test
 
 import (
+	"errors"
 	"os"
 	"strings"
 	"testing"
@@ -10,6 +11,8 @@ import (
 	"github.com/AindriuB/rig-hq/internal/projection"
 	"github.com/AindriuB/rig-hq/internal/store/postgres"
 	"github.com/AindriuB/rig-hq/internal/store/postgres/pgtest"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func TestMetricsSourceShape(t *testing.T) {
@@ -150,5 +153,80 @@ func TestOpenStateAgesFinalAndDeveloper(t *testing.T) {
 	got, _ = s.OpenStateAges(ctx, 1, postgres.StateFilter{Teams: []string{}}, now, fs.IsFinal)
 	if len(got) != 0 {
 		t.Fatalf("empty teams %+v", got)
+	}
+}
+
+// bulkClosed inserts n closed tasks with a created and a closing transition each.
+func bulkClosed(t *testing.T, s *postgres.Store, dsn string, n int) {
+	t.Helper()
+	c, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close(ctx)
+	if _, err := c.Exec(ctx, `insert into tasks (realm_id, repo_key, task_id, state, workflow_name, created, updated, doc, started_at, closed_at)
+		select 1, 'r', 'B' || g, 'merged', 'kit-loop', '2026-11-01', '2026-11-20', ''::bytea,
+		       '2026-11-02'::timestamptz + g * interval '1 minute', '2026-11-10'::timestamptz + g * interval '1 minute'
+		from generate_series(1, $1) g`, n); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Exec(ctx, `insert into task_transitions (realm_id, repo_key, task_id, seq, event_id, at, from_state, to_state, developer)
+		select 1, 'r', 'B' || g, 1, 'B' || g || '-1', '2026-11-01'::timestamptz + g * interval '1 minute', '', 'planned', 'ann' from generate_series(1, $1) g
+		union all
+		select 1, 'r', 'B' || g, 2, 'B' || g || '-2', '2026-11-10'::timestamptz + g * interval '1 minute', 'planned', 'merged', 'bob' from generate_series(1, $1) g`, n); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func isTimeout(err error) bool {
+	var pe *pgconn.PgError
+	return errors.As(err, &pe) && pe.Code == "57014"
+}
+
+func TestMetricsStatementTimeout(t *testing.T) {
+	dsn := pgtest.DSN(t)
+	s := pgtest.Open(t, dsn)
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	bulkClosed(t, s, dsn, 2500)
+
+	restore := postgres.SetMetricsTimeout(time.Millisecond)
+	f := postgres.FlowFilter{From: time.Date(2025, 11, 30, 0, 0, 0, 0, time.UTC), To: time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC),
+		GroupBy: "team", Bucket: "day"}
+	if _, err := s.FlowMetrics(ctx, 1, f); !isTimeout(err) {
+		t.Fatalf("FlowMetrics: %v", err)
+	}
+	now := time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC)
+	if _, err := s.OpenStateAges(ctx, 1, postgres.StateFilter{}, now, func(string, string) bool { return false }); !isTimeout(err) {
+		t.Fatalf("OpenStateAges: %v", err)
+	}
+	restore()
+
+	// with the default the same calls succeed
+	if res, err := s.FlowMetrics(ctx, 1, f); err != nil || rowOf(res.Total, postgres.FlowThroughput, "") == nil {
+		t.Fatalf("default timeout: %v", err)
+	}
+}
+
+func TestMetricsTimeoutDoesNotLeakToPool(t *testing.T) {
+	dsn := pgtest.DSN(t) + "&pool_max_conns=1"
+	s := pgtest.Open(t, dsn)
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	before, err := s.PooledStatementTimeout(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.FlowMetrics(ctx, 1, metricsWindow()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.OpenStateAges(ctx, 1, postgres.StateFilter{}, time.Now(), func(string, string) bool { return false }); err != nil {
+		t.Fatal(err)
+	}
+	after, err := s.PooledStatementTimeout(ctx)
+	if err != nil || after != before || after == "10s" {
+		t.Fatalf("before %q after %q: %v", before, after, err)
 	}
 }
