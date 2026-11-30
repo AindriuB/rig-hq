@@ -364,12 +364,12 @@ func TestAgentPath(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(other, "git"), []byte("x"), 0o644); err != nil { // not executable
 		t.Fatal(err)
 	}
-	s := Spec{Rig: gitDir + "/rig", RigRelay: "/Users/u/bin/rig-relay", Path: "/Users/u/.cargo/bin:" + other + ":" + gitDir + ":/usr/bin:/bin"}
-	if got, want := agentPath(s), gitDir+":/Users/u/bin:/usr/bin:/bin:/usr/sbin:/sbin"; got != want {
+	s := Spec{Rig: "/x/rig", RigRelay: "/Users/u/bin/rig-relay", Path: "/Users/u/.cargo/bin:" + other + ":" + gitDir + ":/nonexistent"}
+	if got, want := agentPath(s), "/x:/Users/u/bin:"+gitDir+":/usr/bin:/bin:/usr/sbin:/sbin"; got != want {
 		t.Errorf("AC1 PATH %q want %q", got, want)
 	}
-	s.Path = "/Users/u/.cargo/bin:/usr/bin"
-	if got, want := agentPath(s), gitDir+":/Users/u/bin:/usr/bin:/bin:/usr/sbin:/sbin"; got != want {
+	s.Path = "/Users/u/.cargo/bin:" + other
+	if got, want := agentPath(s), "/x:/Users/u/bin:/usr/bin:/bin:/usr/sbin:/sbin"; got != want {
 		t.Errorf("AC2 PATH %q want %q", got, want)
 	}
 	if x := xmlEscape("a&b"); x != "a&amp;b" {
