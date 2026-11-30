@@ -18,6 +18,7 @@ import (
 	"github.com/AindriuB/rig-hq/internal/orgapi"
 	"github.com/AindriuB/rig-hq/internal/store/postgres/pgtest"
 	"github.com/AindriuB/rig-hq/internal/tasksapi"
+	"github.com/AindriuB/rig-hq/internal/workflowapi"
 )
 
 const v1Repo = "example.com/acme/app"
@@ -237,6 +238,7 @@ func routePatterns() []string {
 	for _, rs := range [][]string{
 		patterns(ingest.Routes(ingest.Deps{})), patterns(tasksapi.Routes(tasksapi.Deps{})),
 		patterns(orgapi.Routes(orgapi.Deps{})), patterns(metricsapi.Routes(metricsapi.Deps{})), patterns(feedapi.Routes(feedapi.Deps{})),
+		patterns(workflowapi.Routes(workflowapi.Deps{})),
 		patterns(feedapi.StreamRoutes(feedapi.StreamDeps{})),
 	} {
 		out = append(out, rs...)
@@ -294,7 +296,7 @@ func TestOpenAPIDecisions(t *testing.T) {
 	resp := func(path, method, status string) map[string]any {
 		return paths[path].(map[string]any)[method].(map[string]any)["responses"].(map[string]any)[status].(map[string]any)
 	}
-	for _, p := range []string{"/v1/tasks", "/v1/tasks/{id}", "/v1/tasks/{id}/events", "/v1/summary", "/v1/events", "/v1/metrics/flow", "/v1/metrics/flow/states"} {
+	for _, p := range []string{"/v1/tasks", "/v1/tasks/{id}", "/v1/tasks/{id}/events", "/v1/summary", "/v1/events", "/v1/metrics/flow", "/v1/metrics/flow/states", "/v1/workflows"} {
 		if s, _ := resp(p, "get", "400")["description"].(string); !strings.Contains(s, "INVALID_PARAMETER") {
 			t.Errorf("GET %s 400: %q", p, s)
 		}
