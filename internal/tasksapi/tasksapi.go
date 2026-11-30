@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/AindriuB/rig-hq/internal/access"
@@ -52,26 +53,33 @@ type workflow struct {
 	Version int    `json:"version"`
 }
 
+type coordinates struct {
+	Developer   string  `json:"developer"`
+	Environment *string `json:"environment"`
+}
+
 type summary struct {
-	ID           string    `json:"id"`
-	Repo         string    `json:"repo"`
-	Short        string    `json:"short"`
-	Slug         string    `json:"slug"`
-	Title        string    `json:"title"`
-	State        string    `json:"state"`
-	Previous     string    `json:"previous"`
-	Workflow     workflow  `json:"workflow"`
-	Parent       *string   `json:"parent"`
-	External     *string   `json:"external"`
-	PR           *int      `json:"pr"`
-	OpenFindings int       `json:"openFindings"`
-	OpenBlocking int       `json:"openBlocking"`
-	Rounds       int       `json:"rounds"`
-	Developers   []string  `json:"developers"`
-	Created      time.Time `json:"created"`
-	Updated      time.Time `json:"updated"`
-	IngestedAt   time.Time `json:"ingestedAt"`
-	Href         string    `json:"href"`
+	ID           string      `json:"id"`
+	Repo         string      `json:"repo"`
+	Short        string      `json:"short"`
+	Slug         string      `json:"slug"`
+	Title        string      `json:"title"`
+	State        string      `json:"state"`
+	Previous     string      `json:"previous"`
+	Workflow     workflow    `json:"workflow"`
+	Parent       *string     `json:"parent"`
+	External     *string     `json:"external"`
+	PR           *int        `json:"pr"`
+	OpenFindings int         `json:"openFindings"`
+	OpenBlocking int         `json:"openBlocking"`
+	Rounds       int         `json:"rounds"`
+	Developers   []string    `json:"developers"`
+	Coordinates  coordinates `json:"coordinates"`
+	Environments []string    `json:"environments"`
+	Created      time.Time   `json:"created"`
+	Updated      time.Time   `json:"updated"`
+	IngestedAt   time.Time   `json:"ingestedAt"`
+	Href         string      `json:"href"`
 }
 
 func taskHref(id, repo string) string {
@@ -84,7 +92,12 @@ func toSummary(r postgres.TaskRow) summary {
 		Previous: r.Previous, Workflow: workflow{r.WorkflowName, r.WorkflowVersion},
 		OpenFindings: r.OpenFindings, OpenBlocking: r.OpenBlocking, Rounds: r.Rounds,
 		Developers: r.Developers, Created: r.Created, Updated: r.Updated, IngestedAt: r.IngestedAt,
-		Href: taskHref(r.TaskID, r.RepoKey),
+		Href:         taskHref(r.TaskID, r.RepoKey),
+		Coordinates:  coordinates{r.CoordDeveloper, r.CoordEnvironment},
+		Environments: r.Environments,
+	}
+	if s.Environments == nil {
+		s.Environments = []string{}
 	}
 	if s.Developers == nil {
 		s.Developers = []string{}
@@ -136,7 +149,7 @@ func noEmpty(w http.ResponseWriter, q url.Values) bool {
 }
 
 func (h *handler) list(w http.ResponseWriter, r *http.Request) {
-	q, ok := httpx.Query(w, r, "team", "developer", "repo", "state", "external", "updated_since", "limit", "cursor")
+	q, ok := httpx.Query(w, r, "team", "developer", "environment", "address", "repo", "state", "external", "updated_since", "limit", "cursor")
 	if !ok || !noEmpty(w, q) {
 		return
 	}
@@ -146,7 +159,15 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 	}
 	f := postgres.TaskFilter{
 		Team: q.Get("team"), Developer: q.Get("developer"), Repo: q.Get("repo"),
-		External: q.Get("external"), States: q["state"],
+		External: q.Get("external"), States: q["state"], Environment: q.Get("environment"),
+	}
+	if q.Has("address") {
+		a := q.Get("address")
+		if !strings.Contains(a, "@") || !strings.Contains(a, ":") || !strings.Contains(a, "/") {
+			httpx.InvalidParam(w, "address", "address must be developer@environment:repo/slug")
+			return
+		}
+		f.Address = a
 	}
 	if q.Has("updated_since") {
 		t, err := time.Parse(time.RFC3339, q.Get("updated_since"))

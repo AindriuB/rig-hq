@@ -159,7 +159,7 @@
     "/v1/events": {
       "post": {
         "summary": "Ingest events",
-        "description": "Requires scope `rig.events:write`. Stores a batch of rig events and refreshes the affected tasks. The whole batch is refused if any event is invalid. Unknown body members are refused.",
+        "description": "Requires scope `rig.events:write`. Stores a batch of rig events and refreshes the affected tasks. The whole batch is refused if any event is invalid. Unknown body members are refused. `source.environment` is optional: a label for the sending clone (1 to 128 bytes, valid UTF-8, no NUL; an empty or oversize value refuses the batch). When present it is stored on the clone's source row and relabels all of that clone's events, past and future; when absent an existing label is kept.",
         "tags": [
           "ingest"
         ],
@@ -618,6 +618,24 @@
             }
           },
           {
+            "name": "environment",
+            "in": "query",
+            "required": false,
+            "description": "Only tasks whose `environments` trail contains this label. A label nothing carries gives an empty list.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "address",
+            "in": "query",
+            "required": false,
+            "description": "A `developer@environment:repo/slug` address; it must contain `@`, `:` and `/`, else 400 `INVALID_PARAMETER` naming `address`. Matches tasks whose `coordinates.developer`, `coordinates.environment`, `repo` and `slug` joined as `developer@environment:repo/slug` equal it byte for byte; a null environment never matches. The composed string is compared, so `@`, `:` or `/` inside a developer or label do not need parsing, and more than one task may match. Combines with the other filters by AND.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "repo",
             "in": "query",
             "required": false,
@@ -701,7 +719,7 @@
             }
           },
           "400": {
-            "description": "Present-but-empty value (`x=`): `INVALID_PARAMETER`. Unknown parameter: `UNKNOWN_PARAMETER`. Bad `limit` or other value: `INVALID_PARAMETER`. A bad `updated_since` is `INVALID_PARAMETER`; a bad `cursor` is `INVALID_CURSOR`.",
+            "description": "Present-but-empty value (`x=`): `INVALID_PARAMETER`. Unknown parameter: `UNKNOWN_PARAMETER`. Bad `limit` or other value: `INVALID_PARAMETER`. A bad `updated_since` is `INVALID_PARAMETER`; an `address` without `@`, `:` and `/` is `INVALID_PARAMETER` naming `address`; a bad `cursor` is `INVALID_CURSOR`.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -1870,6 +1888,32 @@
               "type": "string"
             }
           },
+          "coordinates": {
+            "type": "object",
+            "description": "Where the task is now: the developer of its latest stored event and the environment label of that event's clone, read at query time.",
+            "properties": {
+              "developer": {
+                "type": "string"
+              },
+              "environment": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "developer",
+              "environment"
+            ]
+          },
+          "environments": {
+            "type": "array",
+            "description": "Distinct non-null environment labels of the clones the task was worked in, ordered by first appearance.",
+            "items": {
+              "type": "string"
+            }
+          },
           "created": {
             "type": "string",
             "format": "date-time"
@@ -1885,7 +1929,11 @@
           "href": {
             "type": "string"
           }
-        }
+        },
+        "required": [
+          "coordinates",
+          "environments"
+        ]
       },
       "TaskPage": {
         "type": "object",
