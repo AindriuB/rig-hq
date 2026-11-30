@@ -671,3 +671,81 @@ func TestIngestBoundsNamesAndStates(t *testing.T) {
 		})
 	}
 }
+
+func devTimes(t *testing.T, s *postgres.Store) (lastSeen time.Time, lastEvent *time.Time) {
+	t.Helper()
+	c := rawPool(t, s)
+	if err := c.QueryRow(ctx, `select last_seen, last_event_at from developers where subject='alice'`).Scan(&lastSeen, &lastEvent); err != nil {
+		t.Fatal(err)
+	}
+	return
+}
+
+func TestIngestLastEventAt(t *testing.T) {
+	s := newStore(t)
+	srv := newServer(t, ingest.Deps{Store: s}, writer)
+	want := func(minute int) {
+		t.Helper()
+		_, e := devTimes(t, s)
+		if e == nil || !e.Equal(time.Date(2026, 11, 28, 10, minute, 0, 0, time.UTC)) {
+			t.Fatalf("last_event_at %v, want minute %d", e, minute)
+		}
+	}
+	if r := post(t, srv, batch(item("", ev(3, "N3", "note", `{}`)), item("", ev(5, "N5", "note", `{}`))), nil); r.Status != 200 {
+		t.Fatalf("%d %s", r.Status, r.Body)
+	}
+	want(5)
+	seen1, _ := devTimes(t, s)
+	if r := post(t, srv, batch(item("", ev(4, "N4", "note", `{}`))), nil); r.Status != 200 {
+		t.Fatalf("%d %s", r.Status, r.Body)
+	}
+	want(5)
+	seen2, _ := devTimes(t, s)
+	if !seen2.After(seen1) {
+		t.Fatalf("last_seen did not advance: %v %v", seen1, seen2)
+	}
+}
+
+func TestIngestEmptyBatchKeepsLastEventAt(t *testing.T) {
+	s := newStore(t)
+	srv := newServer(t, ingest.Deps{Store: s}, writer)
+	if r := post(t, srv, batch(), nil); r.Status != 200 {
+		t.Fatalf("%d %s", r.Status, r.Body)
+	}
+	if _, e := devTimes(t, s); e != nil {
+		t.Fatalf("empty first batch set %v", e)
+	}
+	if r := post(t, srv, batch(item("", ev(5, "N5", "note", `{}`))), nil); r.Status != 200 {
+		t.Fatalf("%d %s", r.Status, r.Body)
+	}
+	if r := post(t, srv, batch(), nil); r.Status != 200 {
+		t.Fatalf("%d %s", r.Status, r.Body)
+	}
+	if _, e := devTimes(t, s); e == nil || !e.Equal(time.Date(2026, 11, 28, 10, 5, 0, 0, time.UTC)) {
+		t.Fatalf("last_event_at %v", e)
+	}
+}
+
+func TestIngestDuplicateBatchKeepsLastEventAt(t *testing.T) {
+	s := newStore(t)
+	srv := newServer(t, ingest.Deps{Store: s}, writer)
+	b := batch(item("", ev(5, "N5", "note", `{}`)))
+	post(t, srv, b, nil)
+	if r := post(t, srv, b, nil); r.Status != 200 {
+		t.Fatalf("%d %s", r.Status, r.Body)
+	}
+	if _, e := devTimes(t, s); e == nil || !e.Equal(time.Date(2026, 11, 28, 10, 5, 0, 0, time.UTC)) {
+		t.Fatalf("last_event_at %v", e)
+	}
+}
+
+func TestIngestLastEventAtIsMaxNotLast(t *testing.T) {
+	s := newStore(t)
+	srv := newServer(t, ingest.Deps{Store: s}, writer)
+	if r := post(t, srv, batch(item("", ev(5, "N5", "note", `{}`)), item("", ev(3, "N3", "note", `{}`))), nil); r.Status != 200 {
+		t.Fatalf("%d %s", r.Status, r.Body)
+	}
+	if _, e := devTimes(t, s); e == nil || !e.Equal(time.Date(2026, 11, 28, 10, 5, 0, 0, time.UTC)) {
+		t.Fatalf("last_event_at %v, want minute 5", e)
+	}
+}

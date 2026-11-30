@@ -214,7 +214,7 @@ func (h *handler) developers(w http.ResponseWriter, r *http.Request) {
 	items := make([]map[string]any, 0, len(ds))
 	for _, d := range ds {
 		items = append(items, map[string]any{"subject": d.Subject, "teams": nz(d.Teams),
-			"firstSeen": d.FirstSeen, "lastSeen": d.LastSeen})
+			"firstSeen": d.FirstSeen, "lastSeen": d.LastSeen, "lastEventAt": d.LastEventAt})
 	}
 	httpx.JSON(w, http.StatusOK, map[string]any{"items": items})
 }

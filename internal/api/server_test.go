@@ -23,7 +23,14 @@ func get(h http.Handler, method, path string) *httptest.ResponseRecorder {
 
 func TestHealthz(t *testing.T) {
 	w := get(NewServer(Options{}).Handler(), "GET", "/healthz")
-	if w.Code != 200 || strings.TrimSpace(w.Body.String()) != `{"status":"ok"}` {
+	if w.Code != 200 || strings.TrimSpace(w.Body.String()) != `{"status":"ok","version":""}` {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+}
+
+func TestHealthzVersion(t *testing.T) {
+	w := get(NewServer(Options{Version: "v9"}).Handler(), "GET", "/healthz")
+	if w.Code != 200 || strings.TrimSpace(w.Body.String()) != `{"status":"ok","version":"v9"}` {
 		t.Fatalf("%d %s", w.Code, w.Body)
 	}
 }

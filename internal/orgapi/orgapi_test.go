@@ -351,3 +351,38 @@ func TestScopeSingleTeamTeamsAndRepos(t *testing.T) {
 		}
 	}
 }
+
+func TestDevelopersLastEventAtDistinctFromLastSeen(t *testing.T) {
+	s, h := server(t)
+	_ = s.CreateTeam(ctx, 1, "a")
+	_ = s.AddMember(ctx, 1, "a", "ann")
+	_ = s.AddMember(ctx, 1, "a", "never")
+	evAt := now.Add(-3 * time.Hour)
+	err := s.TouchSource(ctx, 1, postgres.Source{RepoKey: "ra", CloneID: "c", Developer: "ann", LastEventAt: &evAt}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, m := get(t, h, "admin", "/v1/developers")
+	it := items(m)
+	if len(it) != 2 || it[0]["subject"] != "ann" {
+		t.Fatalf("%v", m)
+	}
+	if it[0]["lastEventAt"] != evAt.Format(time.RFC3339) || it[0]["lastSeen"] != now.Format(time.RFC3339) {
+		t.Fatalf("ann %v", it[0])
+	}
+	if v, ok := it[1]["lastEventAt"]; !ok || v != nil || it[1]["lastSeen"] != nil {
+		t.Fatalf("never %v", it[1])
+	}
+}
+
+func TestDevelopersLastEventAtNullWithoutEvent(t *testing.T) {
+	s, h := server(t)
+	if err := s.TouchSource(ctx, 1, postgres.Source{RepoKey: "ra", CloneID: "c", Developer: "ann"}, now); err != nil {
+		t.Fatal(err)
+	}
+	_, m := get(t, h, "admin", "/v1/developers")
+	it := items(m)
+	if v, ok := it[0]["lastEventAt"]; !ok || v != nil || it[0]["lastSeen"] == nil {
+		t.Fatalf("%v", it[0])
+	}
+}

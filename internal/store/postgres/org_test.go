@@ -2,6 +2,7 @@ package postgres_test
 
 import (
 	"errors"
+	"fmt"
 	"reflect"
 	"testing"
 	"time"
@@ -229,5 +230,100 @@ func TestTouchSource(t *testing.T) {
 	}
 	if !r.repoF.Equal(t0.Add(-time.Hour)) || !r.repoL.Equal(t0.Add(time.Hour)) {
 		t.Fatalf("repo times: %+v", r)
+	}
+}
+
+func TestMigration0007BackfillsLastEventAt(t *testing.T) {
+	dsn := pgtest.DSN(t)
+	s := pgtest.Open(t, dsn)
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	c, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close(ctx)
+	// Put the database back as it was before 0007.
+	for _, q := range []string{
+		`alter table developers drop column last_event_at`,
+		`delete from schema_migrations where version=7`,
+	} {
+		if _, err := c.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t1 := time.Date(2026, 11, 1, 10, 0, 0, 0, time.UTC)
+	t2 := t1.Add(48 * time.Hour)
+	for i, at := range []time.Time{t2, t1} {
+		e := ev(fmt.Sprintf("0%d", i), i+1)
+		e.Time = at
+		r := rec(e)
+		r.Developer = "ann"
+		if _, _, err := s.AppendEvents(ctx, 1, []postgres.EventRecord{r}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := c.Exec(ctx, `insert into developers (realm_id, subject, first_seen, last_seen)
+		values (1,'ann',$1,$1),(1,'idle',$1,$1)`, t1); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var ann, idle *time.Time
+	if err := c.QueryRow(ctx, `select (select last_event_at from developers where subject='ann'),
+		(select last_event_at from developers where subject='idle')`).Scan(&ann, &idle); err != nil {
+		t.Fatal(err)
+	}
+	if ann == nil || !ann.Equal(t2) || idle != nil {
+		t.Fatalf("ann=%v idle=%v", ann, idle)
+	}
+}
+
+func TestTouchSourceLastEventAt(t *testing.T) {
+	dsn := pgtest.DSN(t)
+	s := pgtest.Open(t, dsn)
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	t0 := time.Date(2026, 11, 28, 10, 0, 0, 0, time.UTC)
+	at := func(h int) *time.Time { v := t0.Add(time.Duration(h) * time.Hour); return &v }
+	src := postgres.Source{RepoKey: "h/x", CloneID: "c1", Developer: "ann"}
+	read := func() (last time.Time, ev *time.Time) {
+		c, err := pgx.Connect(ctx, dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close(ctx)
+		if err := c.QueryRow(ctx, `select last_seen, last_event_at from developers where subject='ann'`).Scan(&last, &ev); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	// empty first batch: row is created with a null event time
+	if err := s.TouchSource(ctx, 1, src, t0); err != nil {
+		t.Fatal(err)
+	}
+	if _, e := read(); e != nil {
+		t.Fatalf("empty batch set %v", e)
+	}
+	src.LastEventAt = at(5)
+	if err := s.TouchSource(ctx, 1, src, t0.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	// older event: last_seen advances, last_event_at stays
+	src.LastEventAt = at(4)
+	if err := s.TouchSource(ctx, 1, src, t0.Add(2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	// empty batch: unchanged
+	src.LastEventAt = nil
+	if err := s.TouchSource(ctx, 1, src, t0.Add(3*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	last, e := read()
+	if !last.Equal(t0.Add(3*time.Hour)) || e == nil || !e.Equal(t0.Add(5*time.Hour)) {
+		t.Fatalf("last_seen=%v last_event_at=%v", last, e)
 	}
 }

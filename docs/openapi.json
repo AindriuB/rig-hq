@@ -11,7 +11,27 @@
         "security": [],
         "responses": {
           "200": {
-            "description": "Process is up"
+            "description": "Process is up",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "status": {
+                      "type": "string"
+                    },
+                    "version": {
+                      "type": "string",
+                      "description": "Build version of the server; dev for a non-release build."
+                    }
+                  },
+                  "required": [
+                    "status",
+                    "version"
+                  ]
+                }
+              }
+            }
           }
         }
       }
@@ -2144,7 +2164,16 @@
                     "string",
                     "null"
                   ],
-                  "format": "date-time"
+                  "format": "date-time",
+                  "description": "Server time of the developer's last accepted ingest request, even an empty or all-duplicate one. Null if never seen. Not the time of their last event; see lastEventAt."
+                },
+                "lastEventAt": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "format": "date-time",
+                  "description": "Newest rig event time among the developer's ingested events. Null if the developer has no event or was never seen."
                 }
               }
             }

@@ -104,3 +104,25 @@ func TestOrgQueryListDevelopersRepos(t *testing.T) {
 		t.Fatalf("empty scope %+v", rs)
 	}
 }
+
+func TestOrgQueryListDevelopersLastEventAt(t *testing.T) {
+	s := pgtest.New(t)
+	_ = s.CreateTeam(ctx, 1, "a")
+	_ = s.AddMember(ctx, 1, "a", "ann")
+	_ = s.AddMember(ctx, 1, "a", "new")
+	at := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	ev := at.Add(-72 * time.Hour)
+	if err := s.TouchSource(ctx, 1, postgres.Source{RepoKey: "r", CloneID: "c", Developer: "ann", LastEventAt: &ev}, at); err != nil {
+		t.Fatal(err)
+	}
+	ds, err := s.ListDevelopers(ctx, 1, nil)
+	if err != nil || len(ds) != 2 {
+		t.Fatalf("%+v %v", ds, err)
+	}
+	if ds[0].LastEventAt == nil || !ds[0].LastEventAt.Equal(ev) || !ds[0].LastSeen.Equal(at) {
+		t.Fatalf("ann %+v", ds[0])
+	}
+	if ds[1].LastEventAt != nil || ds[1].LastSeen != nil {
+		t.Fatalf("never seen %+v", ds[1])
+	}
+}

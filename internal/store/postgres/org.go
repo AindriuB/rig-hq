@@ -151,6 +151,9 @@ func (s *Store) TeamsOf(ctx context.Context, realm int64, subject string) ([]str
 type Source struct {
 	RepoKey, CloneID, Developer, WorkflowName string
 	WorkflowVersion                           int
+	// LastEventAt is the newest event time in the batch; nil for an empty
+	// batch, which leaves developers.last_event_at unchanged.
+	LastEventAt *time.Time
 }
 
 // TouchSource records the developer, repo and source seen at at, in one
@@ -166,11 +169,12 @@ func (s *Store) TouchSource(ctx context.Context, realm int64, src Source, at tim
 		sql  string
 		args []any
 	}{
-		{`insert into developers (realm_id, subject, first_seen, last_seen) values ($1,$2,$3,$3)
+		{`insert into developers (realm_id, subject, first_seen, last_seen, last_event_at) values ($1,$2,$3,$3,$4)
 			on conflict (realm_id, subject) do update set
 			first_seen = least(developers.first_seen, excluded.first_seen),
-			last_seen = greatest(developers.last_seen, excluded.last_seen)`,
-			[]any{realm, src.Developer, at}},
+			last_seen = greatest(developers.last_seen, excluded.last_seen),
+			last_event_at = greatest(developers.last_event_at, excluded.last_event_at)`,
+			[]any{realm, src.Developer, at, src.LastEventAt}},
 		{`insert into repos (realm_id, repo_key, first_seen, last_seen) values ($1,$2,$3,$3)
 			on conflict (realm_id, repo_key) do update set
 			first_seen = least(repos.first_seen, excluded.first_seen),

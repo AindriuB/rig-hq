@@ -49,11 +49,12 @@ func (s *Store) TeamExists(ctx context.Context, realm int64, name string) (bool,
 }
 
 // OrgDeveloper is a developer with the teams listed in scope. FirstSeen and
-// LastSeen are nil for a subject that never ingested.
+// LastSeen are nil for a subject that never ingested; LastEventAt is also nil
+// for a developer with no event.
 type OrgDeveloper struct {
-	Subject             string
-	Teams               []string
-	FirstSeen, LastSeen *time.Time
+	Subject                          string
+	Teams                            []string
+	FirstSeen, LastSeen, LastEventAt *time.Time
 }
 
 // OrgRepo is a repo with the teams listed in scope. FirstSeen and LastSeen
@@ -71,7 +72,7 @@ func (s *Store) ListDevelopers(ctx context.Context, realm int64, teams []string)
 	rows, err := s.pool.Query(ctx, `select s.subject,
 			coalesce((select array_agg(m.team order by m.team collate "C") from team_members m
 				where m.realm_id=$1 and m.subject=s.subject and ($2::text[] is null or m.team = any($2))), '{}'),
-			d.first_seen, d.last_seen
+			d.first_seen, d.last_seen, d.last_event_at
 		from (select subject from developers where realm_id=$1 and $2::text[] is null
 			union select subject from team_members where realm_id=$1 and ($2::text[] is null or team = any($2))) s
 		left join developers d on d.realm_id=$1 and d.subject=s.subject
@@ -83,7 +84,7 @@ func (s *Store) ListDevelopers(ctx context.Context, realm int64, teams []string)
 	out := []OrgDeveloper{}
 	for rows.Next() {
 		var d OrgDeveloper
-		if err := rows.Scan(&d.Subject, &d.Teams, &d.FirstSeen, &d.LastSeen); err != nil {
+		if err := rows.Scan(&d.Subject, &d.Teams, &d.FirstSeen, &d.LastSeen, &d.LastEventAt); err != nil {
 			return nil, fmt.Errorf("list developers: %w", err)
 		}
 		out = append(out, d)

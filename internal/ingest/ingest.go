@@ -220,9 +220,16 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request) {
 		httpx.StoreError(w, h.Log, err)
 		return
 	}
+	var newest *time.Time
+	for i := range recs {
+		if t := recs[i].Event.Time; newest == nil || t.After(*newest) {
+			newest = &t
+		}
+	}
 	err = h.Store.TouchSource(ctx, p.RealmID, postgres.Source{
 		RepoKey: src.Repo, CloneID: src.Clone, Developer: p.Subject,
 		WorkflowName: src.Workflow.Name, WorkflowVersion: src.Workflow.Version,
+		LastEventAt: newest,
 	}, time.Now())
 	if err != nil {
 		httpx.StoreError(w, h.Log, err)
