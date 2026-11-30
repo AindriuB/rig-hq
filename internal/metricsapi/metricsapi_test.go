@@ -640,13 +640,15 @@ func TestStatementTimeoutAnswers503(t *testing.T) {
 		}
 		h := auth.Middleware(authn{})(mux)
 		for _, path := range []string{"/v1/metrics/flow", "/v1/metrics/flow/states"} {
-			rec, m := do(t, h, "admin", path)
-			if rec.Code != c.status || m["code"] != c.code {
-				t.Errorf("%s %v: %d %v", path, c.err, rec.Code, m)
-			}
-			if c.status == 503 && rec.Header().Get("Retry-After") == "" {
-				t.Errorf("%s: no Retry-After", path)
-			}
+			t.Run(fmt.Sprintf("%d%s", c.status, path), func(t *testing.T) {
+				rec, m := do(t, h, "admin", path)
+				if rec.Code != c.status || m["code"] != c.code {
+					t.Errorf("%s %v: %d %v", path, c.err, rec.Code, m)
+				}
+				if c.status == 503 && rec.Header().Get("Retry-After") == "" {
+					t.Errorf("%s: no Retry-After", path)
+				}
+			})
 		}
 	}
 }
