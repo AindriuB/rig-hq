@@ -77,9 +77,11 @@ type handler struct{ Deps }
 
 type envelope struct {
 	Source *struct {
-		Repo     string `json:"repo"`
-		Clone    string `json:"clone"`
-		Workflow struct {
+		Repo  string `json:"repo"`
+		Clone string `json:"clone"`
+		// Environment is optional; absent and null both leave it nil.
+		Environment *string `json:"environment"`
+		Workflow    struct {
 			Name    string `json:"name"`
 			Version int    `json:"version"`
 		} `json:"workflow"`
@@ -229,7 +231,7 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request) {
 	err = h.Store.TouchSource(ctx, p.RealmID, postgres.Source{
 		RepoKey: src.Repo, CloneID: src.Clone, Developer: p.Subject,
 		WorkflowName: src.Workflow.Name, WorkflowVersion: src.Workflow.Version,
-		LastEventAt: newest,
+		LastEventAt: newest, Environment: src.Environment,
 	}, time.Now())
 	if err != nil {
 		httpx.StoreError(w, h.Log, err)
@@ -293,6 +295,16 @@ func checkSource(env envelope) []fieldError {
 		errs = append(errs, fieldError{"source.clone", "is over 128 bytes"})
 	case !storable(s.Clone):
 		errs = append(errs, fieldError{"source.clone", "holds NUL or invalid UTF-8"})
+	}
+	if s.Environment != nil {
+		switch env := *s.Environment; {
+		case env == "":
+			errs = append(errs, fieldError{"source.environment", "is empty"})
+		case len(env) > 128:
+			errs = append(errs, fieldError{"source.environment", "is over 128 bytes"})
+		case !storable(env):
+			errs = append(errs, fieldError{"source.environment", "holds NUL or invalid UTF-8"})
+		}
 	}
 	switch {
 	case s.Workflow.Name == "":

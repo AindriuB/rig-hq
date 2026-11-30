@@ -749,3 +749,110 @@ func TestIngestLastEventAtIsMaxNotLast(t *testing.T) {
 		t.Fatalf("last_event_at %v, want minute 5", e)
 	}
 }
+
+func envBody(envMember string) string {
+	return `{"source":{"repo":"` + repo + `","clone":"c1",` + envMember + `"workflow":{"name":"kit-loop","version":1}},"events":[` +
+		item("", ev(1, "N1", "note", `{}`)) + `]}`
+}
+
+func storedEnv(t *testing.T, s *postgres.Store) (env *string, rows int) {
+	t.Helper()
+	c := rawPool(t, s)
+	if err := c.QueryRow(ctx, `select count(*) from sources`).Scan(&rows); err != nil {
+		t.Fatal(err)
+	}
+	if rows > 0 {
+		if err := c.QueryRow(ctx, `select environment from sources where clone_id='c1'`).Scan(&env); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return
+}
+
+func TestIngestSourceEnvironmentStored(t *testing.T) {
+	s := newStore(t)
+	srv := newServer(t, ingest.Deps{Store: s}, writer)
+	if r := post(t, srv, envBody(`"environment":"homelab",`), nil); r.Status != 200 {
+		t.Fatalf("%d %s", r.Status, r.Body)
+	}
+	if e, _ := storedEnv(t, s); e == nil || *e != "homelab" {
+		t.Fatalf("environment %v", e)
+	}
+	// absent and null are accepted and keep the label
+	for _, m := range []string{``, `"environment":null,`} {
+		if r := post(t, srv, envBody(m), nil); r.Status != 200 {
+			t.Fatalf("%q: %d %s", m, r.Status, r.Body)
+		}
+	}
+	if e, _ := storedEnv(t, s); e == nil || *e != "homelab" {
+		t.Fatalf("label lost: %v", e)
+	}
+}
+
+func TestIngestSourceEnvironmentAbsentIsNull(t *testing.T) {
+	s := newStore(t)
+	srv := newServer(t, ingest.Deps{Store: s}, writer)
+	for _, m := range []string{``, `"environment":null,`, `"environment":"` + strings.Repeat("e", 128) + `",`} {
+		if r := post(t, srv, envBody(m), nil); r.Status != 200 {
+			t.Fatalf("%q: %d %s", m, r.Status, r.Body)
+		}
+	}
+	if e, _ := storedEnv(t, s); e == nil || len(*e) != 128 {
+		t.Fatalf("128 bytes not stored: %v", e)
+	}
+	s2 := newStore(t)
+	srv2 := newServer(t, ingest.Deps{Store: s2}, writer)
+	if r := post(t, srv2, envBody(``), nil); r.Status != 200 {
+		t.Fatalf("%d %s", r.Status, r.Body)
+	}
+	if e, rows := storedEnv(t, s2); e != nil || rows != 1 {
+		t.Fatalf("env %v rows %d", e, rows)
+	}
+}
+
+func TestIngestSourceEnvironmentReplacesBadUTF8(t *testing.T) {
+	cases := []struct{ name, member string }{
+		{"lone surrogate escape", `"environment":"a\ud800b",`},
+		{"raw 0xff byte", "\"environment\":\"a\xffb\","},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			s := newStore(t)
+			srv := newServer(t, ingest.Deps{Store: s}, writer)
+			if r := post(t, srv, envBody(c.member), nil); r.Status != 200 {
+				t.Fatalf("%d %s", r.Status, r.Body)
+			}
+			if e, _ := storedEnv(t, s); e == nil || *e != "a�b" {
+				t.Fatalf("environment %q", func() string {
+					if e == nil {
+						return "<nil>"
+					}
+					return *e
+				}())
+			}
+		})
+	}
+}
+
+func TestIngestSourceEnvironmentInvalid(t *testing.T) {
+	cases := []struct{ name, member, reason string }{
+		{"empty", `"environment":"",`, "is empty"},
+		{"129 bytes", `"environment":"` + strings.Repeat("e", 129) + `",`, "is over 128 bytes"},
+		{"NUL", `"environment":"a\u0000b",`, "holds NUL or invalid UTF-8"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			s := newStore(t)
+			srv := newServer(t, ingest.Deps{Store: s}, writer)
+			r := post(t, srv, envBody(c.member), nil)
+			assertProblem(t, r, 422, "INVALID_SOURCE")
+			e := r.json(t)["errors"].([]any)[0].(map[string]any)
+			if e["field"] != "source.environment" || e["reason"] != c.reason {
+				t.Fatalf("error %v", e)
+			}
+			if _, rows := storedEnv(t, s); rows != 0 || count(t, s) != 0 {
+				t.Fatalf("stored something: sources %d", rows)
+			}
+		})
+	}
+}
