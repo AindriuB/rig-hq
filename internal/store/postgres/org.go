@@ -154,6 +154,8 @@ type Source struct {
 	// LastEventAt is the newest event time in the batch; nil for an empty
 	// batch, which leaves developers.last_event_at unchanged.
 	LastEventAt *time.Time
+	// Environment labels the clone; nil means not given and never clears one.
+	Environment *string
 }
 
 // TouchSource records the developer, repo and source seen at at, in one
@@ -180,15 +182,16 @@ func (s *Store) TouchSource(ctx context.Context, realm int64, src Source, at tim
 			first_seen = least(repos.first_seen, excluded.first_seen),
 			last_seen = greatest(repos.last_seen, excluded.last_seen)`,
 			[]any{realm, src.RepoKey, at}},
-		{`insert into sources (realm_id, repo_key, clone_id, developer, workflow_name, workflow_version, first_seen, last_seen)
-			values ($1,$2,$3,$4,$5,$6,$7,$7)
+		{`insert into sources (realm_id, repo_key, clone_id, developer, workflow_name, workflow_version, environment, first_seen, last_seen)
+			values ($1,$2,$3,$4,$5,$6,$8,$7,$7)
 			on conflict (realm_id, repo_key, clone_id) do update set
 			developer = case when excluded.last_seen >= sources.last_seen then excluded.developer else sources.developer end,
 			workflow_name = case when excluded.last_seen >= sources.last_seen then excluded.workflow_name else sources.workflow_name end,
 			workflow_version = case when excluded.last_seen >= sources.last_seen then excluded.workflow_version else sources.workflow_version end,
+			environment = case when excluded.environment is not null and (sources.environment is null or excluded.last_seen >= sources.last_seen) then excluded.environment else sources.environment end,
 			first_seen = least(sources.first_seen, excluded.first_seen),
 			last_seen = greatest(sources.last_seen, excluded.last_seen)`,
-			[]any{realm, src.RepoKey, src.CloneID, src.Developer, src.WorkflowName, int64(src.WorkflowVersion), at}},
+			[]any{realm, src.RepoKey, src.CloneID, src.Developer, src.WorkflowName, int64(src.WorkflowVersion), at, src.Environment}},
 	}
 	for _, st := range stmts {
 		if _, err := tx.Exec(ctx, st.sql, st.args...); err != nil {

@@ -327,3 +327,93 @@ func TestTouchSourceLastEventAt(t *testing.T) {
 		t.Fatalf("last_seen=%v last_event_at=%v", last, e)
 	}
 }
+
+func TestTouchSourceEnvironment(t *testing.T) {
+	dsn := pgtest.DSN(t)
+	s := pgtest.Open(t, dsn)
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	t0 := time.Date(2026, 11, 28, 10, 0, 0, 0, time.UTC)
+	str := func(v string) *string { return &v }
+	touch := func(key string, env *string, h int) {
+		t.Helper()
+		src := postgres.Source{RepoKey: "h/x", CloneID: key, Developer: "ann", WorkflowName: "w", WorkflowVersion: 1, Environment: env}
+		if err := s.TouchSource(ctx, 1, src, t0.Add(time.Duration(h)*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func(key string) (env *string, last time.Time) {
+		t.Helper()
+		c, err := pgx.Connect(ctx, dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close(ctx)
+		if err := c.QueryRow(ctx, `select environment, last_seen from sources where clone_id=$1`, key).Scan(&env, &last); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	want := func(key, w string) {
+		t.Helper()
+		if e, _ := read(key); w == "" && e != nil || w != "" && (e == nil || *e != w) {
+			t.Fatalf("%s environment %v, want %q", key, e, w)
+		}
+	}
+	// AC4: a null touch keeps the label while last_seen advances
+	touch("a", str("homelab"), 0)
+	touch("a", nil, 1)
+	if e, last := read("a"); e == nil || *e != "homelab" || !last.Equal(t0.Add(time.Hour)) {
+		t.Fatalf("a: %v %v", e, last)
+	}
+	// AC5: an older label never replaces a newer one; a newer one does
+	touch("b", str("homelab"), 2)
+	touch("b", str("laptop"), 1)
+	want("b", "homelab")
+	touch("b", str("laptop"), 3)
+	want("b", "laptop")
+	// a label fills a null even from an older sighting
+	touch("c", nil, 5)
+	want("c", "")
+	touch("c", str("homelab"), 1)
+	want("c", "homelab")
+}
+
+func TestMigration0008(t *testing.T) {
+	dsn := pgtest.DSN(t)
+	s := pgtest.Open(t, dsn)
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	c, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close(ctx)
+	for _, q := range []string{
+		`drop index events_clone_idx`,
+		`alter table sources drop column environment`,
+		`delete from schema_migrations where version=8`,
+	} {
+		if _, err := c.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := c.Exec(ctx, `insert into sources (realm_id, repo_key, clone_id, developer, workflow_name, workflow_version, first_seen, last_seen)
+		values (1,'h/x','c1','ann','w',1,now(),now())`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var nonNull int
+	var idx bool
+	if err := c.QueryRow(ctx, `select (select count(*) from sources where environment is not null),
+		exists (select 1 from pg_indexes where indexname='events_clone_idx')`).Scan(&nonNull, &idx); err != nil {
+		t.Fatal(err)
+	}
+	if nonNull != 0 || !idx {
+		t.Fatalf("non-null %d, index %v", nonNull, idx)
+	}
+}
