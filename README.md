@@ -98,6 +98,26 @@ Reads are limited to the caller's teams; a task outside them answers 404. A
 query parameter that is present but empty is a 400 `INVALID_PARAMETER`. A
 JSON `null` task in an ingest item is a 422 `INVALID_EVENTS`.
 
+**Task coordinates.** Each task carries `coordinates`, where it is now: the
+`developer` of its latest stored event and the `environment` label of that
+event's clone (null when the clone never sent one). It also carries
+`environments`, the distinct non-null labels of the clones it was worked in, in
+order of first appearance. `GET /v1/tasks` filters on `?environment=LABEL`
+(tasks whose `environments` contain it) and on
+`?address=developer@environment:repo/slug`, which returns 0 to n tasks whose
+current coordinates, repo and slug compose to exactly that string; a null
+environment never matches, and an address without `@`, `:` and `/` is a 400
+`INVALID_PARAMETER`. The task's identity is still its id and repo, not these
+coordinates.
+
+Labels are read through the clone at query time, with no per-event snapshot.
+Changing a clone's label therefore relabels that clone's whole history. Tasks
+ingested by relays older than 0.4.0 have a null environment until that clone
+sends a label.
+
+An ingest batch may touch at most 256 distinct task logs; more is a 413
+`TOO_MANY_LOGS`, so a relay should send smaller batches.
+
 `GET /v1/events/stream` sends the same visible events as `GET /v1/events` as
 server-sent events, starting live at the feed head. Each frame's `id` is the feed
 cursor; reconnect with `Last-Event-ID` to resume without gaps, on any node. A
@@ -215,6 +235,18 @@ loop and cannot be combined with `--interval`.
   the label, when the agent does not load or is switched off there; allow
   rig-relay in that list and run install again.
 
+**Environment.** The relay labels its machine so rig-hq can show where a task
+was worked. Set it with `--environment LABEL` (on `run` and `install`), the
+`RIGHQ_RELAY_ENVIRONMENT` variable, or `environment` in the relay config file,
+in that order of precedence. With none of these the default is the machine's
+`LocalHostName` on macOS and otherwise the hostname up to the first `.`. A
+label is 1 to 128 bytes of valid UTF-8 with no NUL; `install` and `run` fail on
+a bad explicit label. Both `install` and `run` print the label they will send
+and where it came from. `install` writes `--environment` into the service only
+when the label came from the flag or `RIGHQ_RELAY_ENVIRONMENT`; a label from
+the config file or the hostname is not written, so editing the config file
+takes effect on the running service without a reinstall.
+
 Installing again for the same clone replaces the service with the new settings
 and restarts it, and switching between loop and timer mode removes the other
 mode's files. `rig-relay uninstall --repo DIR` stops and removes the service
@@ -236,6 +268,23 @@ refolds, so the task API's `ingestedAt` shows that time afterwards. New events a
 
 Counter names and the created or transition states of an ingested event are now
 limited to 256 bytes; a longer one is rejected with 422 `INVALID_EVENTS`.
+
+## Upgrading to 0.4.0
+
+**Breaking: upgrade rig-hq before the relays.** A 0.4.0 relay sends
+`source.environment` on every batch, and an older rig-hq refuses the whole
+batch with 400 `MALFORMED_BODY`. There is no relay fallback, so deploy the
+server first and then upgrade the relays. Older relays keep working against
+0.4.0; they just send no label.
+
+`serve` and `migrate` apply migration 0008 (`sources.environment`, nullable)
+and migration 0009 (`events_task_pos_idx`). Migration 0008 needs no
+`admin reproject`. Migration 0009 builds its index without `concurrently`, so
+it holds a write lock on `events` while it runs; ingest waits until it
+finishes, which takes longer on a large events table. Run it in a quiet period.
+
+Ingest now commits each batch in one transaction. After deploying this build,
+run `rig-hq admin reproject` once.
 
 ## Install / releases
 
