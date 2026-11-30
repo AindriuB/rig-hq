@@ -119,14 +119,30 @@ func TestCoordinatesTrailOrderedByFirstPos(t *testing.T) {
 func TestCoordinatesNullEnvironment(t *testing.T) {
 	e := newEnv(t)
 	e.touch("repo-a", "CN", "ann", nil)
+	e.touch("repo-a", "CL", "lia", sp("lab"))
 	e.seed("repo-a", "N1", nil) // clone "c": no sources row
 	e.seed("repo-a", "N2", nil)
 	e.event("repo-a", "N2", "CN", "ann", 2) // sources row, null label
 	e.seed("repo-a", "N3", nil)
-	e.event("repo-a", "N3", "", "zed", 2) // empty clone
-	for _, i := range e.items("alice", "/v1/tasks") {
-		if i.Coordinates.Environment != nil || len(i.Environments) != 0 {
-			t.Fatalf("%+v", i)
+	e.event("repo-a", "N3", "CL", "lia", 2) // earlier labelled clone
+	e.event("repo-a", "N3", "", "zed", 3)   // latest event: empty clone
+	want := map[string]struct {
+		dev   string
+		trail []string
+	}{
+		"N1": {"dev", []string{}},
+		"N2": {"ann", []string{}},
+		"N3": {"zed", []string{"lab"}},
+	}
+	items := e.items("alice", "/v1/tasks")
+	if len(items) != len(want) {
+		t.Fatalf("items %v want %d", coordIDs(items), len(want))
+	}
+	for _, i := range items {
+		w, ok := want[i.ID]
+		if !ok || i.Coordinates.Developer != w.dev || i.Coordinates.Environment != nil ||
+			i.Environments == nil || !reflect.DeepEqual(i.Environments, w.trail) {
+			t.Fatalf("%s: %+v want %+v", i.ID, i, w)
 		}
 	}
 }
