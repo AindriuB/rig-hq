@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -66,13 +67,8 @@ func holdLock(t *testing.T, path string) func() {
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
 		t.Fatal(err)
 	}
-	var once bool
-	release := func() {
-		if !once {
-			once = true
-			f.Close()
-		}
-	}
+	var once sync.Once
+	release := func() { once.Do(func() { f.Close() }) }
 	t.Cleanup(release)
 	return release
 }
