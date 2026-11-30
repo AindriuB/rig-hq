@@ -738,3 +738,14 @@ func TestIngestDuplicateBatchKeepsLastEventAt(t *testing.T) {
 		t.Fatalf("last_event_at %v", e)
 	}
 }
+
+func TestIngestLastEventAtIsMaxNotLast(t *testing.T) {
+	s := newStore(t)
+	srv := newServer(t, ingest.Deps{Store: s}, writer)
+	if r := post(t, srv, batch(item("", ev(5, "N5", "note", `{}`)), item("", ev(3, "N3", "note", `{}`))), nil); r.Status != 200 {
+		t.Fatalf("%d %s", r.Status, r.Body)
+	}
+	if _, e := devTimes(t, s); e == nil || !e.Equal(time.Date(2026, 11, 28, 10, 5, 0, 0, time.UTC)) {
+		t.Fatalf("last_event_at %v, want minute 5", e)
+	}
+}
