@@ -35,6 +35,7 @@ Use SSH remotes instead if you push from this host.
 ## How they talk
 
 - rig writes events locally (git refs). The relay, run by each developer, reads them through the `rig events` CLI and POSTs to `rig-hq` over HTTPS (`POST /v1/events`). The relay calls the server; the server never calls out to developers.
+- rig-relay also sends an optional `source.environment` label for its machine. rig-hq keeps it on `sources` (nullable, never overwritten with null) and joins events to sources at read time to serve task coordinates and `environments`; there is no per-event snapshot, so relabelling a clone relabels its history. rig and rig-eventlog are unchanged; the developer stays derived from the token.
 - rig-hq nodes share only Postgres; cross-node SSE fan-out uses LISTEN/NOTIFY.
 - The contract is the OpenAPI spec in `docs/`, and the event format owned by rig-eventlog.
 - Consumers (a later dashboard, rig-crew roles) call the read endpoints.
