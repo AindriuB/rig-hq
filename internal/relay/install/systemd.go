@@ -142,6 +142,9 @@ func (systemd) Install(ctx context.Context, s Spec, env Env) error {
 		fmt.Fprintf(env.Stdout, "installed %s\n", timerPath)
 	}
 	advise(env)
+	if s.Store != "file" {
+		fmt.Fprintln(env.Stderr, "rig-relay: with the keychain store the login keyring stays locked after a reboot until you log in; use --store file for a service that must run unattended")
+	}
 	return nil
 }
 

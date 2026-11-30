@@ -1,6 +1,7 @@
 package install
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -122,6 +123,40 @@ func TestSystemdVerify(t *testing.T) {
 		fmt.Printf("systemd-analyze verify %s: ran, output %q\n", name, out)
 		if err != nil {
 			t.Errorf("%s: %v\n%s", name, err, out)
+		}
+	}
+}
+
+func TestSystemdKeyringHint(t *testing.T) {
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "systemctl"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	const hint = "use --store file"
+	for _, linger := range []bool{false, true} {
+		for _, store := range []string{"keychain", "file"} {
+			ling := t.TempDir()
+			if linger {
+				os.WriteFile(filepath.Join(ling, "u"), nil, 0o644)
+			}
+			env, _, errb := launchEnv(t.TempDir())
+			base := env.Getenv
+			env.Getenv = func(k string) string {
+				if k == "USER" {
+					return "u"
+				}
+				return base(k)
+			}
+			env.LingerDir = ling
+			s := Spec{Repo: "/r", RigRelay: "/x/rig-relay", Rig: "/x/rig", Path: "/bin", Store: store}
+			if err := (systemd{}).Install(context.Background(), s, env); err != nil {
+				t.Fatal(err)
+			}
+			n := strings.Count(errb.String(), hint)
+			if want := map[bool]int{true: 1, false: 0}[store != "file"]; n != want {
+				t.Errorf("store %s linger %v: hint printed %d times, want %d: %q", store, linger, n, want, errb)
+			}
 		}
 	}
 }

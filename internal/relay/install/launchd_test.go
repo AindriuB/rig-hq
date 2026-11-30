@@ -17,6 +17,17 @@ import (
 // per line, and fails as configured. It returns the log path.
 func fakeLaunchctl(t *testing.T, bootoutErr, bootstrapErr string) string {
 	t.Helper()
+	return fakeLaunchctlFull(t, bootoutErr, bootstrapErr, false, "")
+}
+
+// fakeLaunchctlFull also scripts `print` (exit 113 when printFails) and the
+// output of `print-disabled`.
+func fakeLaunchctlFull(t *testing.T, bootoutErr, bootstrapErr string, printFails bool, disabledOut string) string {
+	t.Helper()
+	printExit := 0
+	if printFails {
+		printExit = 113
+	}
 	dir := t.TempDir()
 	log := filepath.Join(dir, "calls.log")
 	script := fmt.Sprintf(`#!/bin/sh
@@ -24,9 +35,11 @@ echo "$@" >> %q
 case "$1" in
 bootout) if [ -n %q ]; then echo %q >&2; exit 3; fi;;
 bootstrap) if [ -n %q ]; then echo %q >&2; exit 5; fi;;
+print) exit %d;;
+print-disabled) printf '%%s\n' %q;;
 esac
 exit 0
-`, log, bootoutErr, bootoutErr, bootstrapErr, bootstrapErr)
+`, log, bootoutErr, bootoutErr, bootstrapErr, bootstrapErr, printExit, disabledOut)
 	if err := os.WriteFile(filepath.Join(dir, "launchctl"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +141,7 @@ func TestLaunchdInstall(t *testing.T) {
 	home := t.TempDir()
 	env, out, _ := launchEnv(home)
 	repo := `/tmp/T/a&b<c>"d`
-	s := Spec{Repo: repo, RigRelay: "/x/rig-relay", Rig: "/x/rig", Path: "/bin:/usr/bin", Interval: "5s", Server: "http://s", Store: "file", StoreFile: "/f"}
+	s := Spec{Repo: repo, RigRelay: "/x/rig-relay", Rig: "/x/rig", Path: t.TempDir(), Interval: "5s", Server: "http://s", Store: "file", StoreFile: "/f"}
 	p, err := For("darwin")
 	if err != nil {
 		t.Fatal(err)
@@ -139,7 +152,7 @@ func TestLaunchdInstall(t *testing.T) {
 	id := ID(repo)
 	label := labelPrefix + id
 	plist := filepath.Join(home, "Library/LaunchAgents", label+".plist")
-	want := []string{"bootout gui/501/" + label, "bootstrap gui/501 " + plist}
+	want := []string{"bootout gui/501/" + label, "bootstrap gui/501 " + plist, "print gui/501/" + label, "print-disabled gui/501"}
 	if got := calls(t, log); !reflect.DeepEqual(got, want) {
 		t.Fatalf("launchctl calls %q want %q", got, want)
 	}
@@ -167,7 +180,7 @@ func TestLaunchdInstall(t *testing.T) {
 	if ka, ok := m["KeepAlive"].(map[string]any); !ok || ka["SuccessfulExit"] != false {
 		t.Errorf("KeepAlive %v", m["KeepAlive"])
 	}
-	if env := m["EnvironmentVariables"].(map[string]any); env["PATH"] != s.Path {
+	if env := m["EnvironmentVariables"].(map[string]any); env["PATH"] != "/x:/usr/bin:/bin:/usr/sbin:/sbin" {
 		t.Errorf("PATH %v", env)
 	}
 	lf := filepath.Join(home, "Library/Logs/rig-relay", id+".log")
@@ -216,7 +229,7 @@ func TestLaunchdReinstallReloads(t *testing.T) {
 		}
 	}
 	got := calls(t, log)
-	if len(got) != 4 || !strings.HasPrefix(got[0], "bootout") || !strings.HasPrefix(got[1], "bootstrap") || !strings.HasPrefix(got[2], "bootout") || !strings.HasPrefix(got[3], "bootstrap") {
+	if len(got) != 8 || !strings.HasPrefix(got[0], "bootout") || !strings.HasPrefix(got[1], "bootstrap") || !strings.HasPrefix(got[4], "bootout") || !strings.HasPrefix(got[5], "bootstrap") {
 		t.Fatalf("calls %q", got)
 	}
 	data, _ := os.ReadFile(plistPath(home, ID("/r")))
@@ -229,7 +242,7 @@ func TestLaunchdReinstallReloads(t *testing.T) {
 		t.Fatal(err)
 	}
 	got = calls(t, log)
-	if len(got) != 6 || !strings.HasPrefix(got[4], "bootout") {
+	if len(got) != 12 || !strings.HasPrefix(got[8], "bootout") {
 		t.Fatalf("calls %q", got)
 	}
 	data, _ = os.ReadFile(plistPath(home, ID("/r")))
@@ -339,5 +352,79 @@ func TestLaunchdBootoutEIOIsError(t *testing.T) {
 	s := Spec{Repo: "/r", RigRelay: "/x/rig-relay", Rig: "/x/rig", Path: "/bin", Store: "file"}
 	if err := (launchd{}).Install(context.Background(), s, env); err == nil {
 		t.Fatal("EIO bootout swallowed")
+	}
+}
+
+func TestAgentPath(t *testing.T) {
+	gitDir := t.TempDir()
+	other := t.TempDir()
+	if err := os.WriteFile(filepath.Join(gitDir, "git"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(other, "git"), []byte("x"), 0o644); err != nil { // not executable
+		t.Fatal(err)
+	}
+	s := Spec{Rig: gitDir + "/rig", RigRelay: "/Users/u/bin/rig-relay", Path: "/Users/u/.cargo/bin:" + other + ":" + gitDir + ":/usr/bin:/bin"}
+	if got, want := agentPath(s), gitDir+":/Users/u/bin:/usr/bin:/bin:/usr/sbin:/sbin"; got != want {
+		t.Errorf("AC1 PATH %q want %q", got, want)
+	}
+	s.Path = "/Users/u/.cargo/bin:/usr/bin"
+	if got, want := agentPath(s), gitDir+":/Users/u/bin:/usr/bin:/bin:/usr/sbin:/sbin"; got != want {
+		t.Errorf("AC2 PATH %q want %q", got, want)
+	}
+	if x := xmlEscape("a&b"); x != "a&amp;b" {
+		t.Errorf("escape %q", x)
+	}
+}
+
+func TestLaunchdNotAllowed(t *testing.T) {
+	s := Spec{Repo: "/r", RigRelay: "/x/rig-relay", Rig: "/x/rig", Path: "/bin", Store: "file"}
+	label := labelPrefix + ID("/r")
+	cases := map[string]struct {
+		bootstrapErr string
+		printFails   bool
+		disabled     string
+		wantErr      bool
+		wantMsg      string
+	}{
+		"not loaded":       {printFails: true, wantErr: true},
+		"disabled":         {disabled: `"` + label + `" => disabled`, wantErr: true},
+		"disabled true":    {disabled: "\t\"" + label + "\" => true", wantErr: true},
+		"other disabled":   {disabled: `"io.example.other" => disabled`},
+		"enabled":          {disabled: `"` + label + `" => enabled`},
+		"bootstrap failed": {bootstrapErr: "Bootstrap failed: 5: Input/output error", wantErr: true, wantMsg: "Bootstrap failed: 5"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			fakeLaunchctlFull(t, "", c.bootstrapErr, c.printFails, c.disabled)
+			env, out, _ := launchEnv(t.TempDir())
+			err := (launchd{}).Install(context.Background(), s, env)
+			if !c.wantErr {
+				if err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "Login Items & Extensions") || !strings.Contains(err.Error(), label) || !strings.Contains(err.Error(), c.wantMsg) {
+				t.Fatalf("err = %v", err)
+			}
+			if strings.Contains(out.String(), "installed") {
+				t.Errorf("printed installed: %q", out)
+			}
+		})
+	}
+}
+
+func TestLaunchdSuccessLines(t *testing.T) {
+	fakeLaunchctl(t, "", "")
+	env, out, _ := launchEnv(t.TempDir())
+	s := Spec{Repo: "/r", RigRelay: "/x/rig-relay", Rig: "/x/rig", Path: "/bin", Store: "keychain"}
+	if err := (launchd{}).Install(context.Background(), s, env); err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range []string{"installed ", "background activity", "approve keychain access"} {
+		if !strings.Contains(out.String(), w) {
+			t.Errorf("output lacks %q: %q", w, out)
+		}
 	}
 }

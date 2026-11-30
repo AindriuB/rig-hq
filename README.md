@@ -211,7 +211,9 @@ loop and cannot be combined with `--interval`.
   in a terminal to approve keychain access. The macOS install was verified on a
   real Mac running macOS 27. macOS shows a "background activity" notice on
   install, and rig-relay must stay allowed under System Settings → General →
-  Login Items & Extensions or launchd will not run it.
+  Login Items & Extensions or launchd will not run it. Install fails, naming
+  the label, when the agent does not load or is switched off there; allow
+  rig-relay in that list and run install again.
 
 Installing again for the same clone replaces the service with the new settings
 and restarts it, and switching between loop and timer mode removes the other
