@@ -357,3 +357,30 @@ func TestEnvironmentDefault(t *testing.T) {
 		t.Fatalf("scutil empty: %+v", c)
 	}
 }
+
+func TestEnvironmentConfigRawInvalidUTF8(t *testing.T) { // AC1, AC2
+	for name, tc := range map[string]struct {
+		o Overrides
+		e map[string]string
+	}{
+		"config wins": {},
+		"flag wins":   {o: Overrides{Environment: "x"}},
+		"env wins":    {e: map[string]string{"RIGHQ_RELAY_ENVIRONMENT": "x"}},
+	} {
+		path := write(t, t.TempDir(), "{\"server\":\"https://a.example\",\"environment\":\"a\xffb\"}")
+		_, err := Load(path, tc.o, env(tc.e), t.TempDir())
+		if !errors.Is(err, ErrBadEnvironment) || !strings.Contains(err.Error(), path) || !strings.Contains(err.Error(), "environment") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	for _, label := range []string{"café", "\\ufffd"} {
+		want := label
+		if label == "\\ufffd" {
+			want = "\ufffd"
+		}
+		c, err := envLoad(t, Overrides{}, nil, `,"environment":"`+label+`"`)
+		if err != nil || c.Environment != want || c.EnvironmentSource != "config" {
+			t.Errorf("%q: %+v %v", label, c, err)
+		}
+	}
+}

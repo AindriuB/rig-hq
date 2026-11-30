@@ -480,15 +480,20 @@ func TestInstallEnvironment(t *testing.T) { // AC5
 		name   string
 		args   []string
 		setenv string
+		cfg    string
 		line   string
 		inUnit bool
 	}{
-		{"flag", []string{"--environment", "homelab"}, "", "environment: homelab (from flag)\n", true},
-		{"variable", nil, "homelab", "environment: homelab (from RIGHQ_RELAY_ENVIRONMENT)\n", true},
-		{"hostname", nil, "", "environment: box (from hostname)\n", false},
+		{"flag", []string{"--environment", "homelab"}, "", "", "environment: homelab (from flag)\n", true},
+		{"variable", nil, "homelab", "", "environment: homelab (from RIGHQ_RELAY_ENVIRONMENT)\n", true},
+		{"hostname", nil, "", "", "environment: box (from hostname)\n", false},
+		{"config", nil, "", `{"environment":"homelab"}`, "environment: homelab (from config)\n", false},
 	} {
 		e := newIenv(t)
 		e.login()
+		if tc.cfg != "" {
+			e.write(filepath.Join(e.cfgDir, "config.json"), tc.cfg)
+		}
 		args := append([]string{"install", "--repo", e.repo, "--rig", filepath.Join(e.bin, "rig")}, e.flags()...)
 		var out, errb bytes.Buffer
 		getenv := func(k string) string {
@@ -509,6 +514,9 @@ func TestInstallEnvironment(t *testing.T) { // AC5
 		}
 		if !tc.inUnit && strings.Contains(string(b), "--environment") {
 			t.Errorf("%s: unit:\n%s", tc.name, b)
+		}
+		if tc.name == "config" && !strings.Contains(string(b), "--config") {
+			t.Errorf("config: unit lacks --config:\n%s", b)
 		}
 	}
 }
@@ -546,4 +554,14 @@ func TestInstallRefusesBadEnvironmentExit2(t *testing.T) { // AC1
 		}
 		e.noUnits()
 	}
+}
+
+func TestInstallRefusesRawInvalidUTF8Environment(t *testing.T) { // AC3
+	e := newIenv(t)
+	e.login()
+	e.write(filepath.Join(e.cfgDir, "config.json"), "{\"environment\":\"a\xffb\"}")
+	if code, _, errOut := e.install(); code != 2 || !strings.Contains(errOut, "environment") {
+		t.Errorf("exit %d: %s", code, errOut)
+	}
+	e.noUnits()
 }
