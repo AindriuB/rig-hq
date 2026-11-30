@@ -45,7 +45,9 @@ const taskQueryCols = `t.repo_key, t.task_id, t.short, t.slug, t.title, t.state,
 		group by s.environment) x order by x.p)`
 
 // taskQueryFrom reads a task's coordinates at query time: the developer of
-// its latest event and the label of that event's clone.
+// its latest event and the label of that event's clone. The lateral's
+// `order by e.pos desc limit 1` relies on events_task_pos_idx (migration 0009)
+// to read one index entry backward instead of sorting every event of the task.
 const taskQueryFrom = ` from tasks t left join lateral (
 		select e.developer as dev, s.environment as env from events e
 		left join sources s on s.realm_id = e.realm_id and s.repo_key = e.repo_key

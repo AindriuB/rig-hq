@@ -21,3 +21,27 @@ func (s *Store) PooledStatementTimeout(ctx context.Context) (string, error) {
 	err := s.pool.QueryRow(ctx, `select current_setting('statement_timeout')`).Scan(&v)
 	return v, err
 }
+
+// ExplainTaskQuery returns the EXPLAIN (FORMAT JSON) plan of the task list
+// query (taskQueryCols+taskQueryFrom) for one task, with sequential scans off.
+// With dropIndex it first drops events_task_pos_idx; the transaction is always
+// rolled back.
+func (s *Store) ExplainTaskQuery(ctx context.Context, dropIndex bool) (string, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `set local enable_seqscan = off`); err != nil {
+		return "", err
+	}
+	if dropIndex {
+		if _, err := tx.Exec(ctx, `drop index events_task_pos_idx`); err != nil {
+			return "", err
+		}
+	}
+	var plan string
+	err = tx.QueryRow(ctx, `explain (format json) select `+taskQueryCols+taskQueryFrom+
+		` where t.realm_id = 1 and t.repo_key = 'r' and t.task_id = 'T'`).Scan(&plan)
+	return plan, err
+}
