@@ -829,3 +829,74 @@ func TestKeychainStoreIgnoresDefaultStoreFileInGitHome(t *testing.T) {
 		t.Fatalf("keychain refused: exit %d, stderr %q", code, stderr.String())
 	}
 }
+
+// AC4: a credential store whose Set fails does not stop the relay; the stop
+// flushes once more and the exit code is the normal one.
+func TestRunKeepsPostingWhenTokenSaveFails(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	e, in, is := newEnv(t), newIngest(t), newIssuer(t)
+	args := append([]string{"login", "--device", "--issuer", is.srv.URL, "--client-id", "relay"}, e.base(in.srv.URL)...)
+	if code, _, errOut := e.do(context.Background(), "", args...); code != 0 {
+		t.Fatalf("login exit %d: %s", code, errOut)
+	}
+	st := secret.File(e.storeFile)
+	raw, err := st.Get(context.Background(), in.srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cred credential
+	if err := json.Unmarshal([]byte(raw), &cred); err != nil {
+		t.Fatal(err)
+	}
+	cred.Expiry = time.Now().Add(-time.Hour)
+	b, _ := json.Marshal(cred)
+	if err := st.Set(context.Background(), in.srv.URL, string(b)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(e.cfgDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(e.cfgDir, 0o700) })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	type res struct {
+		code   int
+		errOut string
+	}
+	done := make(chan res, 1)
+	go func() {
+		code, _, errOut := e.do(ctx, "", e.runArgs(in.srv.URL, "--interval", "200ms")...)
+		done <- res{code, errOut}
+	}()
+	deadline := time.Now().Add(20 * time.Second)
+	for in.count() < 3 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	cancel()
+	r := <-done
+	if in.count() < 3 {
+		t.Fatalf("only %d posts; stderr %s", in.count(), r.errOut)
+	}
+	if r.code != 0 {
+		t.Fatalf("exit %d: %s", r.code, r.errOut)
+	}
+	if n := strings.Count(r.errOut, "cannot save refreshed tokens"); n != 1 {
+		t.Fatalf("%d save warnings: %s", n, r.errOut)
+	}
+	if !strings.Contains(r.errOut, "next start may need rig-relay login") {
+		t.Fatalf("no flush error: %s", r.errOut)
+	}
+	notContain(t, "stderr", r.errOut)
+}
+
+func TestUsageNamesLaunchAgentAndExplainsD(t *testing.T) {
+	_, _, errOut := newEnv(t).do(context.Background(), "")
+	for _, w := range []string{"LaunchAgent on macOS", "D is a duration", "--timer D (at least 1m)", "--interval"} {
+		if !strings.Contains(errOut, w) {
+			t.Fatalf("usage lacks %q", w)
+		}
+	}
+}

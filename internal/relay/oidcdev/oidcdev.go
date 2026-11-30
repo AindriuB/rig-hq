@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -214,6 +215,12 @@ type Source struct {
 	// dirty marks refreshed tokens not yet persisted; persist is retried until it succeeds.
 	dirty bool
 	ep    *oauth2.Endpoint
+
+	// Log, when set, receives one warning per streak of failed saves and one
+	// info line when a later save succeeds. Set it before first use.
+	Log *slog.Logger
+	// failing is true while the last save attempt failed.
+	failing bool
 }
 
 // NewSource wraps t. persist receives every refreshed token set before it is used.
@@ -240,9 +247,7 @@ func (s *Source) Token(ctx context.Context) (string, error) {
 	}
 	defer s.unlock()
 	if s.t.Access != "" && (s.t.Expiry.IsZero() || time.Until(s.t.Expiry) > refreshWindow) {
-		if err := s.persistLocked(ctx); err != nil {
-			return "", err
-		}
+		s.saveLocked(ctx)
 		return s.t.Access, nil
 	}
 	if err := s.refreshLocked(ctx); err != nil {
@@ -259,9 +264,40 @@ func (s *Source) Refresh(ctx context.Context) error {
 	}
 	defer s.unlock()
 	if s.gen.Load() != gen {
-		return s.persistLocked(ctx)
+		s.saveLocked(ctx)
+		return nil
 	}
 	return s.refreshLocked(ctx)
+}
+
+// Flush saves unsaved tokens, if any, and returns the save error.
+func (s *Source) Flush(ctx context.Context) error {
+	if err := s.lock(ctx); err != nil {
+		return err
+	}
+	defer s.unlock()
+	return s.persistLocked(ctx)
+}
+
+// saveLocked tries to save pending tokens. A failure never reaches the caller:
+// the tokens stay pending and the save is retried on the next call.
+func (s *Source) saveLocked(ctx context.Context) {
+	if !s.dirty {
+		return
+	}
+	err := s.persistLocked(ctx)
+	switch {
+	case err != nil && !s.failing:
+		s.failing = true
+		if s.Log != nil {
+			s.Log.Warn("cannot save refreshed tokens; will retry", "err", err)
+		}
+	case err == nil && s.failing:
+		s.failing = false
+		if s.Log != nil {
+			s.Log.Info("saved refreshed tokens")
+		}
+	}
 }
 
 func (s *Source) refreshLocked(ctx context.Context) error {
@@ -294,7 +330,8 @@ func (s *Source) refreshLocked(ctx context.Context) error {
 	s.t = nt
 	s.gen.Add(1)
 	s.dirty = true
-	return s.persistLocked(ctx)
+	s.saveLocked(ctx)
+	return nil
 }
 
 // persistLocked persists pending refreshed tokens; on failure they stay pending.
