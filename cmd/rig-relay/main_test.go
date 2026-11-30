@@ -907,6 +907,7 @@ func withHostname(t *testing.T, h string, err error) {
 	old := relayconf.Hostname
 	relayconf.Hostname = func() (string, error) { return h, err }
 	t.Cleanup(func() { relayconf.Hostname = old })
+	t.Cleanup(relayconf.ForceHostnameOnly())
 }
 
 func TestRunSendsEnvironmentAndLogsIt(t *testing.T) { // AC3, AC4

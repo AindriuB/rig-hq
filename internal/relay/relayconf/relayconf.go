@@ -47,6 +47,15 @@ var (
 	}
 )
 
+// ForceHostnameOnly makes the default label come from Hostname alone (skipping
+// the macOS scutil lookup) and returns a func that restores the previous state.
+// For cmd tests, which cannot reach the unexported seams.
+func ForceHostnameOnly() (restore func()) {
+	old := goos
+	goos = "linux"
+	return func() { goos = old }
+}
+
 // ValidEnvironment applies the server's source.environment rule.
 func ValidEnvironment(s string) error {
 	switch {
