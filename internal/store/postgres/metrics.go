@@ -96,25 +96,8 @@ const flowAgg = `count(*), percentile_cont(0.5) within group (order by o.val),
 	percentile_cont(0.85) within group (order by o.val), percentile_cont(0.95) within group (order by o.val),
 	avg(o.val), coalesce(sum(o.val), 0)::float8`
 
-// metricsTimeout bounds every flow metrics statement; see SetMetricsTimeout.
+// metricsTimeout bounds every flow metrics statement; tests lower it (export_test.go).
 var metricsTimeout = 10 * time.Second
-
-// SetMetricsTimeout sets the statement timeout of the flow metrics queries
-// (default 10 s, minimum 1 ms) and returns a function that restores the old
-// value. It exists for tests and is not safe to call while queries run.
-func SetMetricsTimeout(d time.Duration) (restore func()) {
-	old := metricsTimeout
-	metricsTimeout = d
-	return func() { metricsTimeout = old }
-}
-
-// PooledStatementTimeout reports statement_timeout as a pooled connection sees
-// it. It exists so tests can check that the metrics timeout does not leak.
-func (s *Store) PooledStatementTimeout(ctx context.Context) (string, error) {
-	var v string
-	err := s.pool.QueryRow(ctx, `select current_setting('statement_timeout')`).Scan(&v)
-	return v, err
-}
 
 // limitStatements scopes the metrics statement timeout to tx, so pooled
 // connections keep the server default.
