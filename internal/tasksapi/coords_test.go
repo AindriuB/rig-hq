@@ -96,6 +96,26 @@ func TestCoordinatesTrailAndRelabel(t *testing.T) {
 	check([]string{"lab", "mbp"})
 }
 
+func TestCoordinatesTrailOrderedByFirstPos(t *testing.T) {
+	e := newEnv(t)
+	e.touch("repo-a", "CM", "ann", sp("mbp"))
+	e.touch("repo-a", "CH", "bob", sp("homelab"))
+	e.seed("repo-a", "O1", nil)
+	e.event("repo-a", "O1", "CM", "ann", 2) // mbp first, sorts after homelab
+	e.event("repo-a", "O1", "CH", "bob", 3)
+	want := []string{"mbp", "homelab"}
+	for _, i := range e.items("alice", "/v1/tasks?repo=repo-a") {
+		if i.ID == "O1" && !reflect.DeepEqual(i.Environments, want) {
+			t.Fatalf("list trail %v want %v", i.Environments, want)
+		}
+	}
+	var d coordItem
+	must(t, json.Unmarshal(e.get("alice", "/v1/tasks/O1").Body.Bytes(), &d))
+	if !reflect.DeepEqual(d.Environments, want) {
+		t.Fatalf("detail trail %v want %v", d.Environments, want)
+	}
+}
+
 func TestCoordinatesNullEnvironment(t *testing.T) {
 	e := newEnv(t)
 	e.touch("repo-a", "CN", "ann", nil)
