@@ -3,12 +3,14 @@ package postgres_test
 import (
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/AindriuB/rig-eventlog"
 	"github.com/AindriuB/rig-hq/internal/store/postgres"
 	"github.com/AindriuB/rig-hq/internal/store/postgres/pgtest"
+	"github.com/jackc/pgx/v5"
 )
 
 var tqBase = time.Date(2026, 11, 28, 10, 0, 0, 0, time.UTC)
@@ -203,5 +205,111 @@ func TestListTasksCoordinates(t *testing.T) {
 	got, err := s.TasksByID(ctx, 1, nil, "A1", "")
 	if err != nil || len(got) != 1 || got[0].CoordEnvironment == nil || *got[0].CoordEnvironment != "lab" {
 		t.Fatalf("TasksByID %v %+v", err, got)
+	}
+}
+
+func TestMigration0009(t *testing.T) {
+	dsn := pgtest.DSN(t)
+	s := pgtest.Open(t, dsn)
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	c, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close(ctx)
+	cols := func() string {
+		var def string
+		if err := c.QueryRow(ctx, `select coalesce((select indexdef from pg_indexes where indexname='events_task_pos_idx'),'')`).Scan(&def); err != nil {
+			t.Fatal(err)
+		}
+		return def
+	}
+	const want = "(realm_id, repo_key, task_id, pos)"
+	if d := cols(); !strings.HasSuffix(d, want) {
+		t.Fatalf("index def %q", d)
+	}
+	for _, q := range []string{`drop index events_task_pos_idx`, `delete from schema_migrations where version=9`} {
+		if _, err := c.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if d := cols(); !strings.HasSuffix(d, want) {
+		t.Fatalf("index def after re-migrate %q", d)
+	}
+}
+
+// planNodes walks an EXPLAIN (FORMAT JSON) document and returns every node.
+func planNodes(t *testing.T, plan string) []map[string]any {
+	t.Helper()
+	var doc []map[string]any
+	if err := json.Unmarshal([]byte(plan), &doc); err != nil {
+		t.Fatal(err)
+	}
+	var out []map[string]any
+	var walk func(n map[string]any)
+	walk = func(n map[string]any) {
+		out = append(out, n)
+		if kids, ok := n["Plans"].([]any); ok {
+			for _, k := range kids {
+				walk(k.(map[string]any))
+			}
+		}
+	}
+	walk(doc[0]["Plan"].(map[string]any))
+	return out
+}
+
+// planShape reports whether the plan uses events_task_pos_idx and whether it
+// sorts on the lateral's e.pos (the environment trail sorts on min(e_1.pos)).
+func planShape(t *testing.T, plan string) (usesIndex, sortsOnPos bool) {
+	for _, n := range planNodes(t, plan) {
+		if n["Index Name"] == "events_task_pos_idx" {
+			usesIndex = true
+		}
+		if n["Node Type"] == "Sort" {
+			if keys, ok := n["Sort Key"].([]any); ok {
+				for _, k := range keys {
+					if strings.Contains(k.(string), "e.pos") && !strings.Contains(k.(string), "min(") {
+						sortsOnPos = true
+					}
+				}
+			}
+		}
+	}
+	return
+}
+
+func TestCoordinatesLatestEventUsesIndex(t *testing.T) {
+	s := pgtest.New(t)
+	for i := 1; i <= 25; i++ {
+		ev := eventlog.Event{V: 1, ID: "T", Seq: i, Actor: "a", Kind: "note", Time: tqBase, Data: json.RawMessage(`{}`)}
+		if _, _, err := s.AppendEvents(ctx, 1, []postgres.EventRecord{{RepoKey: "r", TaskID: "T", CloneID: "c", Developer: "d", Event: ev}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fold := func(_ []eventlog.Event, devs []string) (postgres.TaskRow, bool) {
+		return postgres.TaskRow{RepoKey: "r", TaskID: "T", Developers: devs, Created: tqBase, Updated: tqBase, Doc: []byte(`{}`)}, true
+	}
+	if err := s.RefreshTask(ctx, 1, "r", "T", fold); err != nil {
+		t.Fatal(err)
+	}
+	plan, err := s.ExplainTaskQuery(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if idx, srt := planShape(t, plan); !idx || srt {
+		t.Fatalf("with index: uses=%v sortOnPos=%v\n%s", idx, srt, plan)
+	}
+	plan, err = s.ExplainTaskQuery(ctx, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, srt := planShape(t, plan); !srt {
+		t.Fatalf("without index expected a Sort on pos\n%s", plan)
 	}
 }
