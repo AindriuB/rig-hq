@@ -282,6 +282,9 @@ func applyFile(c *Config, path string) (*string, *string, error) {
 	if f.Rig != nil && *f.Rig == "" {
 		return nil, nil, fmt.Errorf("parse config %s: rig: must not be empty", path)
 	}
+	if raw, ok := members["environment"]; ok && !utf8.Valid(raw) {
+		return nil, nil, fmt.Errorf("parse config %s: environment: not valid UTF-8: %w", path, ErrBadEnvironment)
+	}
 	if f.Environment != nil && *f.Environment == "" {
 		return nil, nil, fmt.Errorf("parse config %s: environment: must not be empty: %w", path, ErrBadEnvironment)
 	}

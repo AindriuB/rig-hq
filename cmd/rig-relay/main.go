@@ -642,9 +642,7 @@ func installCmd(ctx context.Context, args []string, getenv func(string) string, 
 		Repo: absRepo, RigRelay: self, Rig: rigPath, Path: getenv("PATH"),
 		Timer: timerD, Server: cfg.Server, Config: cfgPath, Store: cfg.Store,
 	}
-	if cfg.EnvironmentSource != "hostname" && cfg.EnvironmentSource != "none" {
-		spec.Environment = cfg.Environment
-	}
+	spec.Environment = pinnedEnvironment(cfg)
 	if timerD == 0 {
 		spec.Interval = cfg.Interval.String()
 	}
@@ -688,4 +686,13 @@ func uninstallCmd(ctx context.Context, args []string, getenv func(string) string
 		return 1
 	}
 	return 0
+}
+
+// pinnedEnvironment is the label install writes into the unit as --environment:
+// only a flag or variable label, so a config-file label stays editable in place.
+func pinnedEnvironment(cfg relayconf.Config) string {
+	if cfg.EnvironmentSource == "flag" || cfg.EnvironmentSource == "env" {
+		return cfg.Environment
+	}
+	return ""
 }

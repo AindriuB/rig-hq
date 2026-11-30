@@ -959,3 +959,21 @@ func TestRunRefusesBadEnvironment(t *testing.T) { // AC1
 		t.Fatalf("exit %d: %s", code, errOut)
 	}
 }
+
+func TestRunRefusesRawInvalidUTF8ConfigEnvironment(t *testing.T) { // AC3
+	e, in := newEnv(t), newIngest(t)
+	e.login(in.srv.URL, patSentinel)
+	e.write(e.config, "{\"environment\":\"a\xffb\"}", 0o600)
+	code, _, errOut := e.do(context.Background(), "", e.runArgs(in.srv.URL, "--once")...)
+	if code != 2 || !strings.Contains(errOut, "environment") || in.count() != 0 {
+		t.Fatalf("exit %d sent %d: %s", code, in.count(), errOut)
+	}
+}
+
+func TestPinnedEnvironment(t *testing.T) { // AC6
+	for src, want := range map[string]string{"flag": "x", "env": "x", "config": "", "hostname": "", "none": ""} {
+		if got := pinnedEnvironment(relayconf.Config{Environment: "x", EnvironmentSource: src}); got != want {
+			t.Errorf("%s: %q", src, got)
+		}
+	}
+}
