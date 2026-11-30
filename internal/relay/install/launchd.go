@@ -67,7 +67,7 @@ func plistText(s Spec, logFile string) string {
 	}
 	key("EnvironmentVariables")
 	b.WriteString("\t<dict>\n\t\t<key>PATH</key>\n\t")
-	str(s.Path)
+	str(agentPath(s))
 	b.WriteString("\t</dict>\n")
 	key("StandardOutPath")
 	str(logFile)
@@ -75,6 +75,31 @@ func plistText(s Spec, logFile string) string {
 	str(logFile)
 	b.WriteString("</dict>\n</plist>\n")
 	return b.String()
+}
+
+// agentPath is the PATH the agent runs with: the binary dirs, the dir of the
+// first executable git on the installing PATH, then the system dirs.
+func agentPath(s Spec) string {
+	dirs := []string{filepath.Dir(s.Rig), filepath.Dir(s.RigRelay)}
+	for _, d := range filepath.SplitList(s.Path) {
+		if d == "" {
+			continue
+		}
+		if st, err := os.Stat(filepath.Join(d, "git")); err == nil && st.Mode().IsRegular() && st.Mode()&0o111 != 0 {
+			dirs = append(dirs, d)
+			break
+		}
+	}
+	dirs = append(dirs, "/usr/bin", "/bin", "/usr/sbin", "/sbin")
+	seen := map[string]bool{}
+	var out []string
+	for _, d := range dirs {
+		if !seen[d] {
+			seen[d] = true
+			out = append(out, d)
+		}
+	}
+	return strings.Join(out, ":")
 }
 
 // launchctlPath is the absolute path of launchctl; tests point it at a fake.
@@ -89,6 +114,21 @@ type launchctlError struct {
 func (e *launchctlError) Error() string { return e.msg }
 
 func launchctl(ctx context.Context, args ...string) error {
+	_, err := launchctlOutput(ctx, args...)
+	return err
+}
+
+// labelDisabled reports whether print-disabled output marks label disabled.
+func labelDisabled(out, label string) bool {
+	for _, line := range strings.Split(out, "\n") {
+		if strings.Contains(line, `"`+label+`"`) && (strings.Contains(line, "=> disabled") || strings.Contains(line, "=> true")) {
+			return true
+		}
+	}
+	return false
+}
+
+func launchctlOutput(ctx context.Context, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, launchctlPath, args...)
 	var out bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &out
@@ -97,11 +137,11 @@ func launchctl(ctx context.Context, args ...string) error {
 		msg := fmt.Sprintf("launchctl %s: %v: %s", strings.Join(args, " "), err, text)
 		var ee *exec.ExitError
 		if errors.As(err, &ee) {
-			return &launchctlError{msg: msg, output: text}
+			return "", &launchctlError{msg: msg, output: text}
 		}
-		return errors.New(msg)
+		return "", errors.New(msg)
 	}
-	return nil
+	return out.String(), nil
 }
 
 // notLoaded reports a bootout failure that only means the service was not
@@ -153,10 +193,26 @@ func (launchd) Install(ctx context.Context, s Spec, env Env) error {
 	if err := writeFile(plist, []byte(plistText(s, logFile))); err != nil {
 		return err
 	}
-	if err := launchctl(ctx, "bootstrap", fmt.Sprintf("gui/%d", launchdUID()), plist); err != nil {
+	hint := fmt.Errorf("allow rig-relay under System Settings → General → Login Items & Extensions and run install again")
+	notAllowed := func(why string) error {
+		return fmt.Errorf("%s: %s: %w", label, why, hint)
+	}
+	domain := fmt.Sprintf("gui/%d", launchdUID())
+	if err := launchctl(ctx, "bootstrap", domain, plist); err != nil {
+		return fmt.Errorf("%s: %v: %w", label, err, hint)
+	}
+	if err := launchctl(ctx, "print", domain+"/"+label); err != nil {
+		return notAllowed("agent is not loaded")
+	}
+	disabled, err := launchctlOutput(ctx, "print-disabled", domain)
+	if err != nil {
 		return err
 	}
+	if labelDisabled(disabled, label) {
+		return notAllowed("agent is disabled")
+	}
 	fmt.Fprintf(env.Stdout, "installed %s\n", plist)
+	fmt.Fprintln(env.Stdout, "macOS shows a \"background activity\" notice; leave rig-relay allowed under Login Items & Extensions")
 	if s.Store != "file" {
 		fmt.Fprintf(env.Stdout, "run `rig-relay run --once --repo %s` once in a terminal to approve keychain access\n", s.Repo)
 	}
