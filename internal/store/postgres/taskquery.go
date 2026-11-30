@@ -25,6 +25,8 @@ type TaskFilter struct {
 	Team         string
 	Developer    string
 	Repo         string
+	Environment  string
+	Address      string
 	External     string
 	States       []string
 	UpdatedSince time.Time
@@ -34,7 +36,22 @@ type TaskFilter struct {
 
 const taskQueryCols = `t.repo_key, t.task_id, t.short, t.slug, t.title, t.state, t.previous, t.workflow_name,
 	t.workflow_version, t.parent, coalesce(t.external,''), t.pr, t.open_findings, t.open_blocking, t.rounds,
-	t.event_count, t.last_pos, t.developers, t.created, t.updated, t.ingested_at, t.doc`
+	t.event_count, t.last_pos, t.developers, t.created, t.updated, t.ingested_at, t.doc,
+	coalesce(c.dev,''), c.env,
+	array(select x.env from (select s.environment as env, min(e.pos) as p from events e
+		join sources s on s.realm_id = e.realm_id and s.repo_key = e.repo_key and s.clone_id = e.clone_id
+		where e.realm_id = t.realm_id and e.repo_key = t.repo_key and e.task_id = t.task_id
+		  and e.clone_id <> '' and s.environment is not null
+		group by s.environment) x order by x.p)`
+
+// taskQueryFrom reads a task's coordinates at query time: the developer of
+// its latest event and the label of that event's clone.
+const taskQueryFrom = ` from tasks t left join lateral (
+		select e.developer as dev, s.environment as env from events e
+		left join sources s on s.realm_id = e.realm_id and s.repo_key = e.repo_key
+		  and s.clone_id = e.clone_id and e.clone_id <> ''
+		where e.realm_id = t.realm_id and e.repo_key = t.repo_key and e.task_id = t.task_id
+		order by e.pos desc limit 1) c on true`
 
 // taskQueryVisible is the visibility predicate on alias t; $2 says whether
 // the team restriction applies and $3 holds the teams.
@@ -49,7 +66,7 @@ func taskQueryScan(rows pgx.Rows) ([]TaskRow, error) {
 		if err := rows.Scan(&r.RepoKey, &r.TaskID, &r.Short, &r.Slug, &r.Title, &r.State, &r.Previous,
 			&r.WorkflowName, &r.WorkflowVersion, &r.Parent, &r.External, &r.PR, &r.OpenFindings,
 			&r.OpenBlocking, &r.Rounds, &r.EventCount, &r.LastPos, &r.Developers, &r.Created, &r.Updated,
-			&r.IngestedAt, &r.Doc); err != nil {
+			&r.IngestedAt, &r.Doc, &r.CoordDeveloper, &r.CoordEnvironment, &r.Environments); err != nil {
 			return nil, fmt.Errorf("task query: %w", err)
 		}
 		out = append(out, r)
@@ -90,12 +107,19 @@ func (s *Store) ListTasks(ctx context.Context, realm int64, f TaskFilter) ([]Tas
 	if limit <= 0 {
 		limit = 50
 	}
-	rows, err := s.pool.Query(ctx, `select `+taskQueryCols+` from tasks t
+	rows, err := s.pool.Query(ctx, `select `+taskQueryCols+taskQueryFrom+`
 		where t.realm_id = $1 and `+taskQueryVisible+`
 		  and ($4 = '' or exists (select 1 from team_repos tf
 		        where tf.realm_id = t.realm_id and tf.repo_key = t.repo_key and tf.team = $4))
 		  and ($5 = '' or $5 = any(t.developers))
 		  and ($6 = '' or t.repo_key = $6)
+		  and ($14 = '' or exists (select 1 from sources se
+		        where se.realm_id = t.realm_id and se.repo_key = t.repo_key and se.environment = $14
+		          and se.clone_id <> '' and exists (select 1 from events ee
+		            where ee.realm_id = se.realm_id and ee.repo_key = se.repo_key
+		              and ee.clone_id = se.clone_id and ee.task_id = t.task_id)))
+		  and ($15 = '' or (c.env is not null
+		        and c.dev || '@' || c.env || ':' || t.repo_key || '/' || t.slug = $15))
 		  and ($7 = '' or t.external = $7)
 		  and (cardinality($8::text[]) = 0 or t.state = any($8::text[]))
 		  and ($9::timestamptz is null or t.updated >= $9)
@@ -104,7 +128,7 @@ func (s *Store) ListTasks(ctx context.Context, realm int64, f TaskFilter) ([]Tas
 		order by t.updated desc, t.repo_key, t.task_id
 		limit $13`,
 		realm, restrict, teams, f.Team, f.Developer, f.Repo, f.External, states, since,
-		afterU, afterR, afterI, limit)
+		afterU, afterR, afterI, limit, f.Environment, f.Address)
 	if err != nil {
 		return nil, fmt.Errorf("list tasks: %w", err)
 	}
@@ -114,7 +138,7 @@ func (s *Store) ListTasks(ctx context.Context, realm int64, f TaskFilter) ([]Tas
 // TasksByID returns the visible tasks with id, optionally only in repo, by repo.
 func (s *Store) TasksByID(ctx context.Context, realm int64, teams []string, id, repo string) ([]TaskRow, error) {
 	restrict, ts := taskQueryTeams(teams)
-	rows, err := s.pool.Query(ctx, `select `+taskQueryCols+` from tasks t
+	rows, err := s.pool.Query(ctx, `select `+taskQueryCols+taskQueryFrom+`
 		where t.realm_id = $1 and `+taskQueryVisible+` and t.task_id = $4 and ($5 = '' or t.repo_key = $5)
 		order by t.repo_key`, realm, restrict, ts, id, repo)
 	if err != nil {
@@ -126,7 +150,7 @@ func (s *Store) TasksByID(ctx context.Context, realm int64, teams []string, id, 
 // ChildTasks returns the visible tasks of repo whose parent is parent, by id.
 func (s *Store) ChildTasks(ctx context.Context, realm int64, teams []string, repo, parent string) ([]TaskRow, error) {
 	restrict, ts := taskQueryTeams(teams)
-	rows, err := s.pool.Query(ctx, `select `+taskQueryCols+` from tasks t
+	rows, err := s.pool.Query(ctx, `select `+taskQueryCols+taskQueryFrom+`
 		where t.realm_id = $1 and `+taskQueryVisible+` and t.repo_key = $4 and t.parent = $5
 		order by t.task_id`, realm, restrict, ts, repo, parent)
 	if err != nil {

@@ -24,7 +24,13 @@ type TaskRow struct {
 	Created, Updated, IngestedAt                                                         time.Time
 	Doc                                                                                  []byte
 	Transitions                                                                          []TransitionRow
-	Counters                                                                             map[string]int
+	// Coordinates, read at query time by the task queries (not stored):
+	// the latest event's developer, its clone's label (nil when none) and
+	// the trail of labels by first appearance.
+	CoordDeveloper   string
+	CoordEnvironment *string
+	Environments     []string
+	Counters         map[string]int
 }
 
 // TransitionRow is one accepted created or transition event of a task. Time

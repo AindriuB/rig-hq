@@ -162,3 +162,46 @@ func TestTaskEventsRaw(t *testing.T) {
 		t.Fatalf("other repo %v", got)
 	}
 }
+
+func TestListTasksCoordinates(t *testing.T) {
+	s := tqStore(t) // tasks A1, B1, X1: one event each from clone "c", developer "d"
+	lab := "lab"
+	if err := s.TouchSource(ctx, 1, postgres.Source{RepoKey: "r-a", CloneID: "c", Developer: "d", WorkflowName: "w",
+		WorkflowVersion: 1, Environment: &lab}, tqBase); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name string
+		f    postgres.TaskFilter
+		want []string
+	}{
+		{"environment trail", postgres.TaskFilter{Environment: "lab"}, []string{"A1"}},
+		{"environment none", postgres.TaskFilter{Environment: "nope"}, []string{}},
+		{"environment in scope", postgres.TaskFilter{Teams: []string{"b"}, Environment: "lab"}, []string{}},
+		{"address", postgres.TaskFilter{Address: "d@lab:r-a/"}, []string{"A1"}},
+		{"address null env never matches", postgres.TaskFilter{Address: "d@:r-b/"}, []string{}},
+		{"address with environment filter", postgres.TaskFilter{Address: "d@lab:r-a/", Environment: "x"}, []string{}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			c.f.Limit = 10
+			rows, err := s.ListTasks(ctx, 1, c.f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := tqIDs(rows); !reflect.DeepEqual(got, c.want) {
+				t.Fatalf("got %v want %v", got, c.want)
+			}
+		})
+	}
+	rows, _ := s.ListTasks(ctx, 1, postgres.TaskFilter{Limit: 10})
+	for _, r := range rows {
+		isA := r.TaskID == "A1"
+		if r.CoordDeveloper != "d" || (r.CoordEnvironment != nil) != isA || (len(r.Environments) == 1) != isA {
+			t.Fatalf("%s: %+v", r.TaskID, r)
+		}
+	}
+	got, err := s.TasksByID(ctx, 1, nil, "A1", "")
+	if err != nil || len(got) != 1 || got[0].CoordEnvironment == nil || *got[0].CoordEnvironment != "lab" {
+		t.Fatalf("TasksByID %v %+v", err, got)
+	}
+}
