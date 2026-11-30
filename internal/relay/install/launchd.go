@@ -170,7 +170,7 @@ func bootout(ctx context.Context, label string) error {
 }
 
 func (launchd) Install(ctx context.Context, s Spec, env Env) error {
-	for _, v := range []string{s.Repo, s.RigRelay, s.Rig, s.Path, s.Server, s.Config, s.StoreFile, s.Interval} {
+	for _, v := range []string{s.Repo, s.RigRelay, s.Rig, s.Path, s.Server, s.Config, s.StoreFile, s.Interval, s.Environment} {
 		if err := CheckPath(v); err != nil {
 			return err
 		}

@@ -28,6 +28,8 @@ type Refresher interface {
 type Source struct {
 	Repo, Clone, WorkflowName string
 	WorkflowVersion           int
+	// Environment labels the machine; empty means no label and the member is omitted.
+	Environment string
 }
 
 // Item is one event; an empty Task is a repo note. Event is sent untouched.

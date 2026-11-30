@@ -84,10 +84,11 @@ func bodyPrefix(src Source) []byte {
 		Version int    `json:"version"`
 	}
 	s, _ := json.Marshal(struct {
-		Repo     string `json:"repo"`
-		Clone    string `json:"clone"`
-		Workflow wf     `json:"workflow"`
-	}{src.Repo, src.Clone, wf{src.WorkflowName, src.WorkflowVersion}})
+		Repo        string `json:"repo"`
+		Clone       string `json:"clone"`
+		Environment string `json:"environment,omitempty"`
+		Workflow    wf     `json:"workflow"`
+	}{src.Repo, src.Clone, src.Environment, wf{src.WorkflowName, src.WorkflowVersion}})
 	return append(append([]byte(`{"source":`), s...), `,"events":[`...)
 }
 

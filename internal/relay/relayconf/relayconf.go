@@ -11,9 +11,12 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // Config is the resolved relay configuration.
@@ -25,10 +28,66 @@ type Config struct {
 	StoreFile string
 	MaxEvents int
 	MaxBytes  int
+	// Environment labels this machine; "" means none. EnvironmentSource names
+	// the layer that set it: flag, env, config, hostname, or none.
+	Environment       string
+	EnvironmentSource string
 }
 
 // Overrides carries raw flag text; "" means unset.
-type Overrides struct{ Server, Rig, Interval, Store, StoreFile string }
+type Overrides struct{ Server, Rig, Interval, Store, StoreFile, Environment string }
+
+// Seams for the default label; tests replace them (Hostname is exported for cmd tests).
+var (
+	goos     = runtime.GOOS
+	Hostname = os.Hostname
+	scutilFn = func() (string, error) {
+		out, err := exec.Command("/usr/sbin/scutil", "--get", "LocalHostName").Output()
+		return string(out), err
+	}
+)
+
+// ForceHostnameOnly makes the default label come from Hostname alone (skipping
+// the macOS scutil lookup) and returns a func that restores the previous state.
+// For cmd tests, which cannot reach the unexported seams.
+func ForceHostnameOnly() (restore func()) {
+	old := goos
+	goos = "linux"
+	return func() { goos = old }
+}
+
+// ValidEnvironment applies the server's source.environment rule.
+func ValidEnvironment(s string) error {
+	switch {
+	case s == "":
+		return errors.New("must not be empty")
+	case len(s) > 128:
+		return errors.New("is over 128 bytes")
+	case strings.ContainsRune(s, 0) || !utf8.ValidString(s):
+		return errors.New("holds NUL or invalid UTF-8")
+	}
+	return nil
+}
+
+// defaultEnvironment is the machine's short name, or "" when it has none.
+func defaultEnvironment() string {
+	if goos == "darwin" {
+		if out, err := scutilFn(); err == nil {
+			if n := strings.TrimSpace(out); ValidEnvironment(n) == nil {
+				return n
+			}
+		}
+	}
+	h, err := Hostname()
+	if err != nil {
+		return ""
+	}
+	h, _, _ = strings.Cut(h, ".")
+	if ValidEnvironment(h) != nil {
+		return ""
+	}
+	return h
+}
 
 const (
 	minInterval = 200 * time.Millisecond
@@ -41,11 +100,14 @@ const (
 // ErrServerNotSet is returned (wrapped) by Load when no layer sets a server.
 var ErrServerNotSet = errors.New("server: not set")
 
+// ErrBadEnvironment is wrapped by every refusal of an explicit environment label.
+var ErrBadEnvironment = errors.New("invalid environment")
+
 // statFn is the stat seam refuseInRepo's ancestor walk uses; tests replace it.
 var statFn = os.Stat
 
 // fileMembers are the documented member names; matching is case-sensitive.
-var fileMembers = map[string]bool{"server": true, "rig": true, "interval": true, "store": true, "storeFile": true, "maxEvents": true, "maxBytes": true}
+var fileMembers = map[string]bool{"server": true, "rig": true, "interval": true, "store": true, "storeFile": true, "maxEvents": true, "maxBytes": true, "environment": true}
 
 type fileConfig struct {
 	Server    *string `json:"server"`
@@ -55,6 +117,8 @@ type fileConfig struct {
 	StoreFile *string `json:"storeFile"`
 	MaxEvents *int    `json:"maxEvents"`
 	MaxBytes  *int    `json:"maxBytes"`
+
+	Environment *string `json:"environment"`
 }
 
 // DefaultPath is <UserConfigDir>/rig-relay/config.json.
@@ -77,23 +141,24 @@ func Load(path string, o Overrides, getenv func(string) string, repoRoot string)
 	if path == "" {
 		path = defPath
 	}
-	var fileInterval *string
+	var fileInterval, fileEnv *string
 	if path != "" {
 		if err := refuseInRepo(path, repoRoot); err != nil {
 			return Config{}, err
 		}
-		fi, err := applyFile(&c, path)
+		fi, fe, err := applyFile(&c, path)
 		if err != nil {
 			return Config{}, err
 		}
-		fileInterval = fi
+		fileInterval, fileEnv = fi, fe
 	}
 	env := func(k string, dst *string) {
 		if v := getenv(k); v != "" {
 			*dst = v
 		}
 	}
-	interval := ""
+	interval, envLabel := "", ""
+	env("RIGHQ_RELAY_ENVIRONMENT", &envLabel)
 	env("RIGHQ_RELAY_SERVER", &c.Server)
 	env("RIGHQ_RELAY_RIG", &c.Rig)
 	env("RIGHQ_RELAY_STORE", &c.Store)
@@ -133,6 +198,26 @@ func Load(path string, o Overrides, getenv func(string) string, repoRoot string)
 		c.Interval = d
 	}
 
+	explicit, src, layer := "", "", ""
+	switch {
+	case o.Environment != "":
+		explicit, src, layer = o.Environment, "flag", "--environment (environment)"
+	case envLabel != "":
+		explicit, src, layer = envLabel, "env", "RIGHQ_RELAY_ENVIRONMENT (environment)"
+	case fileEnv != nil:
+		explicit, src, layer = *fileEnv, "config", "parse config "+path+": environment"
+	}
+	if src != "" {
+		if err := ValidEnvironment(explicit); err != nil {
+			return Config{}, fmt.Errorf("%s: %w: %w", layer, err, ErrBadEnvironment)
+		}
+		c.Environment, c.EnvironmentSource = explicit, src
+	} else if d := defaultEnvironment(); d != "" {
+		c.Environment, c.EnvironmentSource = d, "hostname"
+	} else {
+		c.EnvironmentSource = "none"
+	}
+
 	if c.Server == "" {
 		if path == "" {
 			return Config{}, fmt.Errorf("%w; give --server or RIGHQ_RELAY_SERVER", ErrServerNotSet)
@@ -168,34 +253,37 @@ func Load(path string, o Overrides, getenv func(string) string, repoRoot string)
 }
 
 // applyFile layers the file onto c and returns its raw interval, parsed only if it wins.
-func applyFile(c *Config, path string) (*string, error) {
+func applyFile(c *Config, path string) (*string, *string, error) {
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
+		return nil, nil, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("read config %s: %w", path, err)
+		return nil, nil, fmt.Errorf("read config %s: %w", path, err)
 	}
 	var f fileConfig
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&f); err != nil {
-		return nil, fmt.Errorf("parse config %s: %w", path, err)
+		return nil, nil, fmt.Errorf("parse config %s: %w", path, err)
 	}
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
-		return nil, fmt.Errorf("parse config %s: unexpected data after the first JSON value", path)
+		return nil, nil, fmt.Errorf("parse config %s: unexpected data after the first JSON value", path)
 	}
 	var members map[string]json.RawMessage
 	if err := json.Unmarshal(data, &members); err != nil {
-		return nil, fmt.Errorf("parse config %s: %w", path, err)
+		return nil, nil, fmt.Errorf("parse config %s: %w", path, err)
 	}
 	for k := range members {
 		if !fileMembers[k] {
-			return nil, fmt.Errorf("parse config %s: unknown member %q", path, k)
+			return nil, nil, fmt.Errorf("parse config %s: unknown member %q", path, k)
 		}
 	}
 	if f.Rig != nil && *f.Rig == "" {
-		return nil, fmt.Errorf("parse config %s: rig: must not be empty", path)
+		return nil, nil, fmt.Errorf("parse config %s: rig: must not be empty", path)
+	}
+	if f.Environment != nil && *f.Environment == "" {
+		return nil, nil, fmt.Errorf("parse config %s: environment: must not be empty: %w", path, ErrBadEnvironment)
 	}
 	if f.Server != nil {
 		c.Server = *f.Server
@@ -215,7 +303,7 @@ func applyFile(c *Config, path string) (*string, error) {
 	if f.MaxBytes != nil {
 		c.MaxBytes = *f.MaxBytes
 	}
-	return f.Interval, nil
+	return f.Interval, f.Environment, nil
 }
 
 // resolve evaluates symlinks on p, or on its nearest existing ancestor.

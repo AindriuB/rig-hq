@@ -435,3 +435,61 @@ func TestEmptyTokenNotRedactedInTransportError(t *testing.T) {
 		t.Fatalf("got %#v", err)
 	}
 }
+
+func TestSourceEnvironmentMember(t *testing.T) {
+	var got []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got, _ = io.ReadAll(r.Body)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+	it := client.Item{Event: json.RawMessage(`{"a":1}`)}
+	withEnv := src
+	withEnv.Environment = "homelab"
+	if _, err := newClient(srv.URL, &tokens{"t"}).Post(ctx, withEnv, []client.Item{it}); err != nil {
+		t.Fatal(err)
+	}
+	var m struct{ Source map[string]json.RawMessage }
+	if err := json.Unmarshal(got, &m); err != nil || string(m.Source["environment"]) != `"homelab"` {
+		t.Fatalf("body %s (%v)", got, err)
+	}
+	if _, err := newClient(srv.URL, &tokens{"t"}).Post(ctx, src, []client.Item{it}); err != nil {
+		t.Fatal(err)
+	}
+	m = struct{ Source map[string]json.RawMessage }{}
+	if err := json.Unmarshal(got, &m); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := m.Source["environment"]; ok {
+		t.Fatalf("member present without a label: %s", got)
+	}
+}
+
+func TestBatchSizeIncludesEnvironment(t *testing.T) {
+	var n int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		n = len(b)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+	it := client.Item{Event: json.RawMessage(`{"a":1}`)}
+	s := src
+	s.Environment = "homelab"
+	if _, err := newClient(srv.URL, &tokens{"t"}).Post(ctx, s, []client.Item{it}); err != nil {
+		t.Fatal(err)
+	}
+	b := client.NewBatch(s, 0, n)
+	b.Add(it)
+	if b.Fits(it) {
+		t.Fatal("second item must not fit when the limit equals one item's body")
+	}
+	b = client.NewBatch(s, 0, n)
+	if !b.Fits(it) {
+		t.Fatal("body of exactly the limit must fit")
+	}
+	b = client.NewBatch(s, 0, n-1)
+	if b.Fits(it) {
+		t.Fatal("one byte over must not fit")
+	}
+}

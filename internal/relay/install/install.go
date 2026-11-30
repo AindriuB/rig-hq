@@ -30,6 +30,9 @@ type Spec struct {
 	Config    string
 	Store     string
 	StoreFile string
+	// Environment is an explicit label, written as --environment; empty leaves
+	// the hostname default to run.
+	Environment string
 }
 
 // TimerMode reports whether the relay runs as a timer rather than a loop.
@@ -149,7 +152,7 @@ func Args(s Spec) []string {
 	} else if s.Interval != "" {
 		a = append(a, "--interval", s.Interval)
 	}
-	for _, kv := range [][2]string{{"--server", s.Server}, {"--config", s.Config}, {"--store", s.Store}, {"--store-file", s.StoreFile}} {
+	for _, kv := range [][2]string{{"--server", s.Server}, {"--config", s.Config}, {"--store", s.Store}, {"--store-file", s.StoreFile}, {"--environment", s.Environment}} {
 		if kv[1] != "" {
 			a = append(a, kv[0], kv[1])
 		}

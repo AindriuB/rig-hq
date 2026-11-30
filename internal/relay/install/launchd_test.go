@@ -428,3 +428,45 @@ func TestLaunchdSuccessLines(t *testing.T) {
 		}
 	}
 }
+
+func TestLaunchdEnvironmentArg(t *testing.T) {
+	for _, tc := range []struct {
+		env  string
+		want bool
+	}{{"homelab", true}, {"", false}} {
+		fakeLaunchctl(t, "", "")
+		home := t.TempDir()
+		env, _, _ := launchEnv(home)
+		s := Spec{Repo: "/tmp/T/r", RigRelay: "/x/rig-relay", Rig: "/x/rig", Path: t.TempDir(), Server: "http://s", Store: "file", StoreFile: "/f", Environment: tc.env}
+		p, _ := For("darwin")
+		if err := p.Install(context.Background(), s, env); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(filepath.Join(home, "Library/LaunchAgents", labelPrefix+ID(s.Repo)+".plist"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var args []string
+		for _, a := range parsePlist(t, data)["ProgramArguments"].([]any) {
+			args = append(args, a.(string))
+		}
+		has := strings.Contains(strings.Join(args, "\x00"), "--environment\x00homelab")
+		if has != tc.want || (!tc.want && strings.Contains(strings.Join(args, " "), "--environment")) {
+			t.Errorf("env %q: args %q", tc.env, args)
+		}
+	}
+}
+
+func TestLaunchdRefusesControlCharEnvironment(t *testing.T) {
+	fakeLaunchctl(t, "", "")
+	home := t.TempDir()
+	env, _, _ := launchEnv(home)
+	s := Spec{Repo: "/tmp/T/r", RigRelay: "/x/rig-relay", Rig: "/x/rig", Path: t.TempDir(), Server: "http://s", Store: "file", StoreFile: "/f", Environment: "a\tb"}
+	p, _ := For("darwin")
+	if err := p.Install(context.Background(), s, env); err == nil {
+		t.Fatal("control character accepted")
+	}
+	if _, err := os.Stat(filepath.Join(home, "Library")); err == nil {
+		t.Error("files written")
+	}
+}

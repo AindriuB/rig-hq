@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -469,5 +471,79 @@ func TestUninstallDeletedCloneUnderSymlink(t *testing.T) { // f-37kc
 	}
 	if _, err := os.Stat(svc); err == nil {
 		t.Error("unit survived")
+	}
+}
+
+func TestInstallEnvironment(t *testing.T) { // AC5
+	withHostname(t, "box.lan", nil)
+	for _, tc := range []struct {
+		name   string
+		args   []string
+		setenv string
+		line   string
+		inUnit bool
+	}{
+		{"flag", []string{"--environment", "homelab"}, "", "environment: homelab (from flag)\n", true},
+		{"variable", nil, "homelab", "environment: homelab (from RIGHQ_RELAY_ENVIRONMENT)\n", true},
+		{"hostname", nil, "", "environment: box (from hostname)\n", false},
+	} {
+		e := newIenv(t)
+		e.login()
+		args := append([]string{"install", "--repo", e.repo, "--rig", filepath.Join(e.bin, "rig")}, e.flags()...)
+		var out, errb bytes.Buffer
+		getenv := func(k string) string {
+			if k == "RIGHQ_RELAY_ENVIRONMENT" {
+				return tc.setenv
+			}
+			return os.Getenv(k)
+		}
+		if code := run(context.Background(), append(args, tc.args...), getenv, strings.NewReader(""), &out, &errb); code != 0 {
+			t.Fatalf("%s: exit %d: %s", tc.name, code, errb.String())
+		}
+		if !strings.HasPrefix(out.String(), tc.line) {
+			t.Errorf("%s: stdout %q", tc.name, out.String())
+		}
+		b, _ := os.ReadFile(e.unit(".service"))
+		if got := strings.Contains(string(b), `"--environment" "homelab"`); got != tc.inUnit {
+			t.Errorf("%s: unit has --environment=%v:\n%s", tc.name, got, b)
+		}
+		if !tc.inUnit && strings.Contains(string(b), "--environment") {
+			t.Errorf("%s: unit:\n%s", tc.name, b)
+		}
+	}
+}
+
+func TestInstallEnvironmentNone(t *testing.T) { // AC5
+	withHostname(t, "", errors.New("x"))
+	e := newIenv(t)
+	e.login()
+	code, out, _ := e.install()
+	if code != 0 || !strings.HasPrefix(out, "environment: none\n") {
+		t.Fatalf("exit %d stdout %q", code, out)
+	}
+}
+
+func TestInstallEnvironmentControlCharRefused(t *testing.T) { // AC5
+	e := newIenv(t)
+	e.login()
+	if code, _, _ := e.install("--environment", "a\tb"); code == 0 {
+		t.Fatal("accepted")
+	}
+	e.noUnits()
+}
+
+func TestInstallRefusesBadEnvironmentExit2(t *testing.T) { // AC1
+	for _, v := range []string{"", strings.Repeat("a", 129), "a\x00b"} {
+		e := newIenv(t)
+		e.login()
+		cfg := filepath.Join(e.cfgDir, "config.json")
+		body, _ := json.Marshal(map[string]string{"environment": v})
+		if err := os.WriteFile(cfg, body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if code, _, errOut := e.install(); code != 2 || !strings.Contains(errOut, "environment") {
+			t.Errorf("%q: exit %d: %s", v, code, errOut)
+		}
+		e.noUnits()
 	}
 }
