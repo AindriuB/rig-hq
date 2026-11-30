@@ -1560,6 +1560,101 @@
           }
         }
       }
+    },
+    "/v1/workflows": {
+      "get": {
+        "summary": "Observed workflow graphs",
+        "description": "Requires scope `rig.read`; visibility is as for `/v1/tasks`: `rig.read:org` and `rig.admin` see every repo, `rig.read` alone sees the repos of the caller's teams. One item per distinct non-empty workflow name among visible tasks, sorted by name; a workflow with no visible task is absent. `version` is the highest workflow version any visible task recorded, `null` when that is 0. The graph is the union over all versions. `states` are every state seen in a visible transition or as a visible task's current state, sorted by name; `count` is the number of visible tasks now in the state (0 when seen only in transitions); `final` follows the configured final states (default `merged` and `done`). A final state seen in no transition and no task is omitted. `edges` are one per distinct (from, to) among visible transitions, excluding the created row; `count` is the number of transitions; self-loops are kept; sorted by from, then to. Takes no parameters.",
+        "tags": [
+          "workflows"
+        ],
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The workflow graphs.",
+            "headers": {
+              "ETag": {
+                "description": "Strong validator; send it back as `If-None-Match`.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkflowList"
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "`If-None-Match` matched the `ETag`."
+          },
+          "400": {
+            "description": "`UNKNOWN_PARAMETER`: the route takes no query parameters, so any parameter is rejected (there is no `INVALID_PARAMETER` case).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "`UNAUTHENTICATED` (no token) or `INVALID_TOKEN`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`INSUFFICIENT_SCOPE`: the token lacks `rig.read`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "`INTERNAL`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`STORE_UNAVAILABLE` or `AUTH_UNAVAILABLE`; retry after the `Retry-After` delay.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -2337,6 +2432,89 @@
         "required": [
           "generatedAt",
           "states"
+        ]
+      },
+      "WorkflowList": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WorkflowGraph"
+            }
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "additionalProperties": false
+      },
+      "WorkflowGraph": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Highest recorded workflow version among visible tasks; null when none."
+          },
+          "states": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "final": {
+                  "type": "boolean"
+                },
+                "count": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "name",
+                "final",
+                "count"
+              ]
+            }
+          },
+          "edges": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "from": {
+                  "type": "string"
+                },
+                "to": {
+                  "type": "string"
+                },
+                "count": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "from",
+                "to",
+                "count"
+              ]
+            }
+          }
+        },
+        "required": [
+          "name",
+          "version",
+          "states",
+          "edges"
         ]
       }
     }
