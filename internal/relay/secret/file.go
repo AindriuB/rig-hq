@@ -50,7 +50,10 @@ func (f *fileStore) Set(ctx context.Context, account, value string) error {
 	if err := os.MkdirAll(filepath.Dir(f.path), 0o700); err != nil {
 		return fmt.Errorf("secret: create directory: %w", err)
 	}
-	unlock, err := lockFile(f.path + ".lock")
+	if err := checkMode(filepath.Dir(f.path), true); err != nil {
+		return err
+	}
+	unlock, err := lockFile(ctx, f.path+".lock")
 	if err != nil {
 		return fmt.Errorf("secret: lock %s: %w", f.path, err)
 	}
@@ -72,7 +75,10 @@ func (f *fileStore) Delete(ctx context.Context, account string) error {
 	if _, err := os.Stat(filepath.Dir(f.path)); errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
-	unlock, err := lockFile(f.path + ".lock")
+	if err := checkMode(filepath.Dir(f.path), true); err != nil {
+		return err
+	}
+	unlock, err := lockFile(ctx, f.path+".lock")
 	if err != nil {
 		return fmt.Errorf("secret: lock %s: %w", f.path, err)
 	}
