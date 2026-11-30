@@ -45,7 +45,9 @@ commands:
                          delete the stored credential
   install --repo DIR [--interval D | --timer D] [--rig PATH] [--server URL]
       [--config FILE] [--store keychain|file] [--store-file PATH]
-                         keep the relay running for DIR as a service (systemd user unit)
+                         keep the relay running for DIR as a service (systemd user unit on Linux, LaunchAgent on macOS)
+                         D is a duration such as 30s or 5m; --timer D (at least 1m) runs one
+                         scan every D instead of a loop and cannot be combined with --interval
   uninstall --repo DIR   remove that service; credentials and cursors stay
   version                print the version
 `
@@ -329,11 +331,12 @@ func runCmd(ctx context.Context, args []string, getenv func(string) string, stde
 		return fail("stored credential for %s is unreadable; run rig-relay login", cfg.Server)
 	}
 	var tokens client.TokenSource
+	var flush func(context.Context) error
 	switch cred.Kind {
 	case "bearer":
 		tokens = staticToken(cred.Token)
 	case "oidc":
-		tokens = oidcdev.NewSource(
+		src := oidcdev.NewSource(
 			oidcdev.Config{Issuer: cred.Issuer, ClientID: cred.ClientID, Scopes: cred.Scopes},
 			oidcdev.Tokens{Access: cred.Access, Refresh: cred.Refresh, Expiry: cred.Expiry},
 			func(ctx context.Context, t oidcdev.Tokens) error {
@@ -345,6 +348,8 @@ func runCmd(ctx context.Context, args []string, getenv func(string) string, stde
 				}
 				return st.Set(ctx, cfg.Server, string(b))
 			})
+		src.Log = log
+		tokens, flush = src, src.Flush
 	default:
 		return fail("stored credential for %s has unknown kind; run rig-relay login", cfg.Server)
 	}
@@ -403,7 +408,15 @@ func runCmd(ctx context.Context, args []string, getenv func(string) string, stde
 		FromStart: *fromStart,
 		Log:       log,
 	}
-	return loop.Run(ctx)
+	code = loop.Run(ctx)
+	if flush != nil {
+		fctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := flush(fctx); err != nil {
+			log.Error("could not save refreshed tokens; next start may need rig-relay login", "err", err)
+		}
+	}
+	return code
 }
 
 type scopeList []string

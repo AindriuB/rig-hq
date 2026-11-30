@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -297,9 +298,10 @@ func TestNoTokenInErrorsOrLogs(t *testing.T) {
 	}
 }
 
+// AC1: a failed save never reaches the caller and is retried on the next call.
 func TestPersistRetriedAfterFailure(t *testing.T) {
 	var calls int
-	var failOnce = true
+	failOnce := true
 	src := NewSource(Config{}, Tokens{Access: "A2", Refresh: "R2", Expiry: time.Now().Add(time.Hour)}, func(context.Context, Tokens) error {
 		calls++
 		if failOnce {
@@ -309,14 +311,80 @@ func TestPersistRetriedAfterFailure(t *testing.T) {
 		return nil
 	})
 	src.dirty = true
-	if _, err := src.Token(context.Background()); err == nil {
-		t.Fatal("expected persist error")
-	}
-	if tok, err := src.Token(context.Background()); err != nil || tok != "A2" {
-		t.Fatalf("got %q %v", tok, err)
+	for i := 0; i < 2; i++ {
+		if tok, err := src.Token(context.Background()); err != nil || tok != "A2" {
+			t.Fatalf("got %q %v", tok, err)
+		}
 	}
 	if calls != 2 {
 		t.Fatalf("persist calls = %d, want 2", calls)
+	}
+}
+
+// AC1: a refresh whose save fails still hands out the new access token.
+func TestRefreshWithFailedSaveReturnsNewToken(t *testing.T) {
+	f := newFake(t)
+	f.refreshFn = func(m map[string][]string) (int, map[string]any) { return okRefresh(m) }
+	var calls int
+	s := NewSource(f.cfg(), Tokens{Access: "A0", Refresh: "R0", Expiry: time.Now().Add(time.Second)},
+		func(context.Context, Tokens) error { calls++; return errors.New("disk full") })
+	tok, err := s.Token(context.Background())
+	if err != nil || tok == "" || tok == "A0" {
+		t.Fatalf("got %q %v", tok, err)
+	}
+	if err := s.Refresh(context.Background()); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+}
+
+// AC2: one warning per failure streak, again only after a success; no tokens in it.
+func TestWarnOncePerFailureStreak(t *testing.T) {
+	var buf bytes.Buffer
+	fail := true
+	s := NewSource(Config{}, Tokens{Access: "ACCESS-SECRET", Refresh: "REFRESH-SECRET", Expiry: time.Now().Add(time.Hour)},
+		func(context.Context, Tokens) error {
+			if fail {
+				return errors.New("disk full")
+			}
+			return nil
+		})
+	s.Log = slog.New(slog.NewTextHandler(&buf, nil))
+	s.dirty = true
+	warns := func() int { return strings.Count(buf.String(), "level=WARN") }
+	ctx := context.Background()
+	_, _ = s.Token(ctx)
+	_, _ = s.Token(ctx)
+	if warns() != 1 || !strings.Contains(buf.String(), "disk full") {
+		t.Fatalf("log %q", buf.String())
+	}
+	fail = false
+	_, _ = s.Token(ctx)
+	if !strings.Contains(buf.String(), "level=INFO") || warns() != 1 {
+		t.Fatalf("log %q", buf.String())
+	}
+	fail, s.dirty = true, true
+	_, _ = s.Token(ctx)
+	if warns() != 2 {
+		t.Fatalf("log %q", buf.String())
+	}
+	if strings.Contains(buf.String(), "SECRET") {
+		t.Fatalf("token in log %q", buf.String())
+	}
+}
+
+// AC3: Flush saves unsaved tokens once and returns the error; nothing unsaved, no call.
+func TestFlush(t *testing.T) {
+	var calls int
+	s := NewSource(Config{}, Tokens{Access: "A", Refresh: "R"}, func(context.Context, Tokens) error {
+		calls++
+		return errors.New("disk full")
+	})
+	if err := s.Flush(context.Background()); err != nil || calls != 0 {
+		t.Fatalf("clean flush err=%v calls=%d", err, calls)
+	}
+	s.dirty = true
+	if err := s.Flush(context.Background()); err == nil || !strings.Contains(err.Error(), "disk full") || calls != 1 {
+		t.Fatalf("err=%v calls=%d", err, calls)
 	}
 }
 
@@ -349,8 +417,8 @@ func TestTokenWaiterHonoursCtx(t *testing.T) {
 	}
 }
 
-// A Refresh that queued behind a refresh whose persist failed must retry the
-// persist and report its error rather than claim success.
+// A Refresh that queued behind a refresh whose save failed retries the save
+// and still succeeds: the refresh itself worked.
 func TestRefreshWaiterRetriesFailedPersist(t *testing.T) {
 	f := newFake(t)
 	started, release := make(chan struct{}), make(chan struct{})
@@ -369,7 +437,7 @@ func TestRefreshWaiterRetriesFailedPersist(t *testing.T) {
 	time.Sleep(100 * time.Millisecond) // let the second caller queue on the lock
 	close(release)
 	for i := 0; i < 2; i++ {
-		if err := <-errs; err == nil || !strings.Contains(err.Error(), "disk full") {
+		if err := <-errs; err != nil {
 			t.Fatalf("err=%v", err)
 		}
 	}
