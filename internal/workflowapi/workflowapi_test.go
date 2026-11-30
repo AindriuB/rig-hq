@@ -222,3 +222,47 @@ func TestHTTPContract(t *testing.T) {
 		t.Fatalf("etag %d", c)
 	}
 }
+
+func TestUnauthenticated(t *testing.T) {
+	_, h := server(t, config.FinalStates{})
+	req := httptest.NewRequest("GET", "/v1/workflows", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 401 {
+		t.Fatalf("%d", rec.Code)
+	}
+}
+
+func TestNoWorkflowsIsEmptyList(t *testing.T) {
+	_, h := server(t, config.FinalStates{})
+	rec := do(h, "admin", "/v1/workflows")
+	if got := decode(t, rec); got.Items == nil || len(got.Items) != 0 {
+		t.Fatalf("%s", rec.Body)
+	}
+}
+
+func TestSelfLoopKept(t *testing.T) {
+	s, h := server(t, config.FinalStates{})
+	addTask(t, s, config.FinalStates{}, "r", "A", "w", 1, "planned", "planned", "planned")
+	got := decode(t, do(h, "admin", "/v1/workflows"))
+	if !reflect.DeepEqual(got.Items[0].Edges, []workflowapi.Edge{{"planned", "planned", 2}}) {
+		t.Fatalf("%+v", got)
+	}
+}
+
+func TestEmptyArraysSerialiseAsBrackets(t *testing.T) {
+	g := workflowapi.Graph{Name: "w", States: []workflowapi.State{}, Edges: []workflowapi.Edge{}}
+	b, _ := json.Marshal(g)
+	if string(b) != `{"name":"w","version":null,"states":[],"edges":[]}` {
+		t.Fatalf("%s", b)
+	}
+}
+
+func TestETagChangesWithData(t *testing.T) {
+	s, h := server(t, config.FinalStates{})
+	before := do(h, "admin", "/v1/workflows").Header().Get("ETag")
+	addTask(t, s, config.FinalStates{}, "r", "A", "w", 1, "planned")
+	if after := do(h, "admin", "/v1/workflows").Header().Get("ETag"); after == before {
+		t.Fatal("etag unchanged")
+	}
+}
