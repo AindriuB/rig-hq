@@ -2,7 +2,6 @@ package postgres_test
 
 import (
 	"encoding/json"
-	"github.com/jackc/pgx/v5"
 	"reflect"
 	"strings"
 	"testing"
@@ -11,6 +10,7 @@ import (
 	"github.com/AindriuB/rig-eventlog"
 	"github.com/AindriuB/rig-hq/internal/store/postgres"
 	"github.com/AindriuB/rig-hq/internal/store/postgres/pgtest"
+	"github.com/jackc/pgx/v5"
 )
 
 var tqBase = time.Date(2026, 11, 28, 10, 0, 0, 0, time.UTC)
