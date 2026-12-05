@@ -105,7 +105,7 @@ const rigScript = `#!/bin/sh
 D="$(dirname "$0")"
 case "$1" in
 workflow)
-  echo '{"workflow":{"name":"kit-loop","version":3}}'; exit 0;;
+  if [ -f "$D/workflow" ]; then cat "$D/workflow"; else echo '{"workflow":{"name":"kit-loop","version":3}}'; fi; exit 0;;
 events)
   echo "$*" >> "$D/calls"
   while [ $# -gt 0 ]; do
@@ -255,6 +255,37 @@ func TestSourceCarriesRepoCloneAndWorkflow(t *testing.T) {
 	wf, _ := src["workflow"].(map[string]any)
 	if src["repo"] != "github.com/Org/Repo" || src["clone"] != string(cloneID) || wf["name"] != "kit-loop" || wf["version"] != float64(3) {
 		t.Fatalf("source %v", src)
+	}
+}
+
+const wfJSON = `{"workflow":{"name":"kit-loop","version":3,"initial":"a","states":{"z":{"final":true}},"transitions":[{"from":["*"],"to":"z"},{"from":["a"],"to":"b"}]}}`
+
+// AC3/AC4: the start line and the posted member, with and without a definition.
+func TestDefinitionStartLineAndBody(t *testing.T) {
+	for _, tc := range []struct {
+		name, out, line string
+		sent            bool
+	}{
+		{"sent", wfJSON, "definition=sent", true},
+		{"none", `{"workflow":{"name":"kit-loop","version":3,"states":[]}}`, "definition=none reason=", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, in := newEnv(t), newIngest(t)
+			e.write(filepath.Join(e.rigDir, "workflow"), tc.out, 0o644)
+			e.login(in.srv.URL, patSentinel)
+			code, _, errOut := e.do(context.Background(), "", e.runArgs(in.srv.URL, "--once")...)
+			if code != 0 {
+				t.Fatalf("exit %d: %s", code, errOut)
+			}
+			if !strings.Contains(errOut, "workflow=kit-loop version=3 "+tc.line) {
+				t.Fatalf("start line missing %q: %s", tc.line, errOut)
+			}
+			wf, _ := in.reqs[0].source["workflow"].(map[string]any)
+			def, has := wf["definition"].(map[string]any)
+			if has != tc.sent || (has && def["initial"] != "a") {
+				t.Fatalf("workflow member %v", wf)
+			}
+		})
 	}
 }
 

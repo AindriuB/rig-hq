@@ -1,6 +1,7 @@
 package client
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 )
@@ -80,15 +81,22 @@ const bodySuffix = "]}"
 
 func bodyPrefix(src Source) []byte {
 	type wf struct {
-		Name    string `json:"name"`
-		Version int    `json:"version"`
+		Name       string          `json:"name"`
+		Version    int             `json:"version"`
+		Definition json.RawMessage `json:"definition,omitempty"`
 	}
-	s, _ := json.Marshal(struct {
+	// HTML escaping is off so a raw definition keeps its canonical bytes:
+	// json.Marshal would rewrite <, > and & inside it as 6-byte \u escapes.
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(struct {
 		Repo        string `json:"repo"`
 		Clone       string `json:"clone"`
 		Environment string `json:"environment,omitempty"`
 		Workflow    wf     `json:"workflow"`
-	}{src.Repo, src.Clone, src.Environment, wf{src.WorkflowName, src.WorkflowVersion}})
+	}{src.Repo, src.Clone, src.Environment, wf{src.WorkflowName, src.WorkflowVersion, src.Definition}})
+	s := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
 	return append(append([]byte(`{"source":`), s...), `,"events":[`...)
 }
 

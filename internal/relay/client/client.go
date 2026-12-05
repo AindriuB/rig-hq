@@ -30,6 +30,9 @@ type Source struct {
 	WorkflowVersion           int
 	// Environment labels the machine; empty means no label and the member is omitted.
 	Environment string
+	// Definition is the encoded workflow definition, embedded verbatim as raw
+	// JSON; nil means the member is omitted.
+	Definition json.RawMessage
 }
 
 // Item is one event; an empty Task is a repo note. Event is sent untouched.

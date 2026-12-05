@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/AindriuB/rig-hq/internal/workflowdef"
 )
 
 // ErrFormat marks an event line whose format is not 1.
@@ -178,11 +180,14 @@ func (r Runner) Scan(ctx context.Context, cursorFile string, fromStart bool, fn 
 	return nil
 }
 
-// Workflow returns the workflow name and version rig reports.
-func (r Runner) Workflow(ctx context.Context) (string, int, error) {
+// Workflow returns the workflow name and version rig reports, and the
+// declared definition in its canonical encoding. A definition rig does not
+// give or that workflowdef refuses is nil with a short reason; it is never an
+// error, only the name and version are required.
+func (r Runner) Workflow(ctx context.Context) (name string, version int, definition json.RawMessage, reason string, err error) {
 	out, err := r.run(ctx, r.bin(), "workflow", "show", "--json", "--repo", r.Repo)
 	if err != nil {
-		return "", 0, err
+		return "", 0, nil, "", err
 	}
 	var v struct {
 		Workflow struct {
@@ -191,12 +196,45 @@ func (r Runner) Workflow(ctx context.Context) (string, int, error) {
 		} `json:"workflow"`
 	}
 	if err := json.Unmarshal(out, &v); err != nil {
-		return "", 0, fmt.Errorf("rig workflow show: %w", err)
+		return "", 0, nil, "", fmt.Errorf("rig workflow show: %w", err)
 	}
 	if v.Workflow.Name == "" || v.Workflow.Version < 1 {
-		return "", 0, fmt.Errorf("rig workflow show: name %q version %d is not a workflow", v.Workflow.Name, v.Workflow.Version)
+		return "", 0, nil, "", fmt.Errorf("rig workflow show: name %q version %d is not a workflow", v.Workflow.Name, v.Workflow.Version)
 	}
-	return v.Workflow.Name, v.Workflow.Version, nil
+	def, reason := definitionOf(out)
+	return v.Workflow.Name, v.Workflow.Version, def, reason, nil
+}
+
+func definitionOf(out []byte) (json.RawMessage, string) {
+	var v struct {
+		Workflow struct {
+			Initial     string `json:"initial"`
+			Transitions []struct {
+				From []string `json:"from"`
+				To   string   `json:"to"`
+			} `json:"transitions"`
+			States map[string]struct {
+				Final bool `json:"final"`
+			} `json:"states"`
+		} `json:"workflow"`
+	}
+	if err := json.Unmarshal(out, &v); err != nil {
+		return nil, "unreadable definition: " + err.Error()
+	}
+	d := workflowdef.Definition{Initial: v.Workflow.Initial, Transitions: []workflowdef.Transition{}, Final: []string{}}
+	for _, t := range v.Workflow.Transitions {
+		d.Transitions = append(d.Transitions, workflowdef.Transition{From: t.From, To: t.To})
+	}
+	for n, st := range v.Workflow.States {
+		if st.Final {
+			d.Final = append(d.Final, n)
+		}
+	}
+	enc, err := d.Encode()
+	if err != nil {
+		return nil, err.Error()
+	}
+	return enc, ""
 }
 
 // RepoKey derives the repo key from the clone's origin remote.
