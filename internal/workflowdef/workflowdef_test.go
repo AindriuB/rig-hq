@@ -9,7 +9,9 @@ import (
 	"testing"
 )
 
-func def(initial string, ts ...Transition) Definition { return Definition{Initial: initial, Transitions: ts} }
+func def(initial string, ts ...Transition) Definition {
+	return Definition{Initial: initial, Transitions: ts}
+}
 
 func tr(to string, from ...string) Transition { return Transition{From: from, To: to} }
 

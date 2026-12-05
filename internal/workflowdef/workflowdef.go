@@ -237,4 +237,3 @@ func (d Definition) EdgeFrom(from, to string) (string, bool) {
 	}
 	return from, false
 }
-

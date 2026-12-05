@@ -23,6 +23,7 @@ import (
 	"github.com/AindriuB/rig-hq/internal/projection"
 	"github.com/AindriuB/rig-hq/internal/repokey"
 	"github.com/AindriuB/rig-hq/internal/store/postgres"
+	"github.com/AindriuB/rig-hq/internal/workflowdef"
 )
 
 const (
@@ -39,6 +40,7 @@ const (
 type Store interface {
 	IngestBatch(ctx context.Context, realm int64, recs []postgres.EventRecord, fold postgres.FoldFunc) (accepted, duplicates int, err error)
 	TouchSource(ctx context.Context, realm int64, src postgres.Source, at time.Time) error
+	PutWorkflowDefinition(ctx context.Context, realm int64, name string, version int, def []byte, at time.Time) error
 	Gaps(ctx context.Context, realm int64, repoKey, taskID string) ([]postgres.SeqRange, error)
 }
 
@@ -84,6 +86,9 @@ type envelope struct {
 		Workflow    struct {
 			Name    string `json:"name"`
 			Version int    `json:"version"`
+			// Definition is optional advisory metadata; absent and null both
+			// mean not given. It is parsed only after the batch is accepted.
+			Definition json.RawMessage `json:"definition"`
 		} `json:"workflow"`
 	} `json:"source"`
 	Events []struct {
@@ -236,14 +241,31 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request) {
 			newest = &t
 		}
 	}
+	now := time.Now()
 	err = h.Store.TouchSource(ctx, p.RealmID, postgres.Source{
 		RepoKey: src.Repo, CloneID: src.Clone, Developer: p.Subject,
 		WorkflowName: src.Workflow.Name, WorkflowVersion: src.Workflow.Version,
 		LastEventAt: newest, Environment: src.Environment,
-	}, time.Now())
+	}, now)
 	if err != nil {
 		httpx.StoreError(w, h.Log, err)
 		return
+	}
+	if raw := bytes.TrimSpace(src.Workflow.Definition); len(raw) > 0 && !bytes.Equal(raw, []byte("null")) {
+		// An invalid definition is dropped, never an error: the events are
+		// committed and a 4xx would stop the relay loop.
+		def, perr := workflowdef.Parse(raw)
+		var enc []byte
+		if perr == nil {
+			enc, perr = def.Encode()
+		}
+		if perr != nil {
+			h.Log.Warn("ingest: workflow definition dropped", "realm", p.RealmID, "repo", src.Repo,
+				"workflow", src.Workflow.Name, "version", src.Workflow.Version, "reason", perr.Error())
+		} else if err := h.Store.PutWorkflowDefinition(ctx, p.RealmID, src.Workflow.Name, src.Workflow.Version, enc, now); err != nil {
+			httpx.StoreError(w, h.Log, err)
+			return
+		}
 	}
 	var logs []string
 	seen := map[string]bool{}

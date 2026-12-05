@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -453,7 +454,13 @@ func TestIngestGaps(t *testing.T) {
 
 type fakeStore struct {
 	appendErr error
+	putErr    error
 	calls     []string
+}
+
+func (f *fakeStore) PutWorkflowDefinition(context.Context, int64, string, int, []byte, time.Time) error {
+	f.calls = append(f.calls, "put")
+	return f.putErr
 }
 
 func (f *fakeStore) IngestBatch(context.Context, int64, []postgres.EventRecord, postgres.FoldFunc) (int, int, error) {
@@ -881,4 +888,164 @@ func TestIngestLogCap(t *testing.T) {
 			t.Fatalf("%d events written", n)
 		}
 	})
+}
+
+func defBody(def string) string {
+	m := ""
+	if def != "" {
+		m = `"definition":` + def + `,`
+	}
+	return `{"source":{"repo":"` + repo + `","clone":"c1","workflow":{` + m + `"name":"kit-loop","version":1}},"events":[` +
+		item("", ev(1, "N1", "note", `{}`)) + `]}`
+}
+
+type defRow struct {
+	def string
+	at  time.Time
+}
+
+func defRows(t *testing.T, s *postgres.Store) map[string]defRow {
+	t.Helper()
+	rows, err := rawPool(t, s).Query(ctx, `select workflow_name||'/'||workflow_version, definition::text, updated_at from workflow_definitions`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	out := map[string]defRow{}
+	for rows.Next() {
+		var k string
+		var r defRow
+		if err := rows.Scan(&k, &r.def, &r.at); err != nil {
+			t.Fatal(err)
+		}
+		out[k] = r
+	}
+	return out
+}
+
+const defA = `{"initial":"a","transitions":[{"from":["b","a","a"],"to":"c"},{"from":["*"],"to":"s"}],"final":["c"],"extra":1}`
+const defAReordered = `{"final":["c"],"transitions":[{"to":"s","from":["*"]},{"to":"c","from":["a","b"]}],"initial":"a"}`
+
+func TestIngestWorkflowDefinitionStored(t *testing.T) {
+	s := newStore(t)
+	srv := newServer(t, ingest.Deps{Store: s}, writer)
+	plain := post(t, newServer(t, ingest.Deps{Store: newStore(t)}, writer), defBody(""), nil)
+	r := post(t, srv, defBody(defA), nil)
+	if r.Status != 200 || string(r.Body) != string(plain.Body) {
+		t.Fatalf("%d %s vs %s", r.Status, r.Body, plain.Body)
+	}
+	rows := defRows(t, s)
+	var want map[string]any
+	_ = json.Unmarshal([]byte(`{"initial":"a","transitions":[{"from":["a","b"],"to":"c"},{"from":["*"],"to":"s"}],"final":["c"]}`), &want)
+	var got map[string]any
+	if row, ok := rows["kit-loop/1"]; !ok || len(rows) != 1 || json.Unmarshal([]byte(row.def), &got) != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("%+v", rows)
+	}
+	first := rows["kit-loop/1"].at
+	if r := post(t, srv, defBody(defAReordered), nil); r.Status != 200 {
+		t.Fatalf("%d %s", r.Status, r.Body)
+	}
+	if at := defRows(t, s)["kit-loop/1"].at; !at.Equal(first) {
+		t.Fatalf("updated_at moved: %v -> %v", first, at)
+	}
+	if r := post(t, srv, defBody(`{"initial":"z"}`), nil); r.Status != 200 {
+		t.Fatalf("%d %s", r.Status, r.Body)
+	}
+	row := defRows(t, s)["kit-loop/1"]
+	if !strings.Contains(row.def, `"z"`) || !row.at.After(first) {
+		t.Fatalf("not replaced: %+v", row)
+	}
+	// Another version is a separate row.
+	other := strings.Replace(defBody(defA), `"version":1`, `"version":2`, 1)
+	if r := post(t, srv, other, nil); r.Status != 200 {
+		t.Fatalf("%d %s", r.Status, r.Body)
+	}
+	if rows := defRows(t, s); len(rows) != 2 || rows["kit-loop/2"].def == "" {
+		t.Fatalf("%+v", rows)
+	}
+	// Another realm is a separate row.
+	p2 := auth.Principal{Subject: "bob", RealmID: 2, Scopes: []string{auth.ScopeEventsWrite}}
+	if _, err := rawPool(t, s).Exec(ctx, `insert into realms (id, name) values (2, 'other')`); err != nil {
+		t.Fatal(err)
+	}
+	srv2 := newServer(t, ingest.Deps{Store: s}, p2)
+	if r := post(t, srv2, defBody(defA), nil); r.Status != 200 {
+		t.Fatalf("%d %s", r.Status, r.Body)
+	}
+	var n int
+	if err := rawPool(t, s).QueryRow(ctx, `select count(*) from workflow_definitions where realm_id=2`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("realm 2 rows %d %v", n, err)
+	}
+}
+
+type lockedBuf struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (l *lockedBuf) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func TestIngestWorkflowDefinitionDropped(t *testing.T) {
+	over := `{"initial":"a","pad":"` + strings.Repeat("x", 16400) + `"}`
+	for _, c := range []struct{ name, def string }{
+		{"number", `5`}, {"empty initial", `{"initial":""}`}, {"over 16384", over}, {"string", `"x"`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s := newStore(t)
+			var buf lockedBuf
+			log := slog.New(slog.NewTextHandler(&buf, nil))
+			srv := newServer(t, ingest.Deps{Store: s, Log: log}, writer)
+			r := post(t, srv, defBody(c.def), nil)
+			if r.Status != 200 || strings.TrimSpace(string(r.Body)) != `{"accepted":1,"duplicates":0,"gaps":[]}` {
+				t.Fatalf("%d %s", r.Status, r.Body)
+			}
+			if n := len(defRows(t, s)); n != 0 {
+				t.Fatalf("%d rows", n)
+			}
+			if got, _ := s.TaskEvents(ctx, 1, repo, ""); len(got) != 1 {
+				t.Fatalf("%d events stored", len(got))
+			}
+			buf.mu.Lock()
+			out := buf.b.String()
+			buf.mu.Unlock()
+			if strings.Count(out, "level=WARN") != 1 || strings.Count(strings.TrimSpace(out), "\n") != 0 {
+				t.Fatalf("log: %q", out)
+			}
+			for _, w := range []string{"realm=1", "repo=" + repo, "workflow=kit-loop", "version=1", "reason="} {
+				if !strings.Contains(out, w) {
+					t.Fatalf("log lacks %s: %q", w, out)
+				}
+			}
+		})
+	}
+}
+
+func TestIngestWorkflowDefinitionNullAndAbsentQuiet(t *testing.T) {
+	s := newStore(t)
+	var buf lockedBuf
+	srv := newServer(t, ingest.Deps{Store: s, Log: slog.New(slog.NewTextHandler(&buf, nil))}, writer)
+	for _, d := range []string{``, `null`} {
+		if r := post(t, srv, defBody(d), nil); r.Status != 200 {
+			t.Fatalf("%d %s", r.Status, r.Body)
+		}
+	}
+	buf.mu.Lock()
+	out := buf.b.String()
+	buf.mu.Unlock()
+	if out != "" || len(defRows(t, s)) != 0 {
+		t.Fatalf("log %q rows %v", out, defRows(t, s))
+	}
+}
+
+func TestIngestWorkflowDefinitionStoreError(t *testing.T) {
+	f := &fakeStore{putErr: &pgconn.PgError{Code: "08006", Message: "down"}}
+	srv := newServer(t, ingest.Deps{Store: f}, writer)
+	assertProblem(t, post(t, srv, defBody(`{"initial":"a"}`), nil), 503, "STORE_UNAVAILABLE")
+	if got := strings.Join(f.calls, ","); got != "ingest,touch,put" {
+		t.Fatalf("calls %s", got)
+	}
 }
