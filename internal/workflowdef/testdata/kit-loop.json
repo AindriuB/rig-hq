@@ -1,0 +1,100 @@
+{
+ "initial": "planned",
+ "transitions": [
+  {
+   "from": [
+    "planned"
+   ],
+   "to": "intake"
+  },
+  {
+   "from": [
+    "intake"
+   ],
+   "to": "planned"
+  },
+  {
+   "from": [
+    "planned"
+   ],
+   "to": "implementing"
+  },
+  {
+   "from": [
+    "changes"
+   ],
+   "to": "implementing"
+  },
+  {
+   "from": [
+    "implementing"
+   ],
+   "to": "reviewed"
+  },
+  {
+   "from": [
+    "implementing",
+    "reviewed",
+    "verified",
+    "pr_open",
+    "ci_green",
+    "ready"
+   ],
+   "to": "changes"
+  },
+  {
+   "from": [
+    "reviewed"
+   ],
+   "to": "verified"
+  },
+  {
+   "from": [
+    "verified"
+   ],
+   "to": "pr_open"
+  },
+  {
+   "from": [
+    "pr_open"
+   ],
+   "to": "ci_green"
+  },
+  {
+   "from": [
+    "ci_green"
+   ],
+   "to": "ready"
+  },
+  {
+   "from": [
+    "verified",
+    "pr_open",
+    "ci_green",
+    "ready"
+   ],
+   "to": "merged"
+  },
+  {
+   "from": [
+    "*"
+   ],
+   "to": "stopped"
+  },
+  {
+   "from": [
+    "stopped"
+   ],
+   "to": "resumed"
+  },
+  {
+   "from": [
+    "resumed"
+   ],
+   "to": "implementing"
+  }
+ ],
+ "final": [
+  "merged"
+ ]
+}
