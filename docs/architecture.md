@@ -36,6 +36,7 @@ Use SSH remotes instead if you push from this host.
 
 - rig writes events locally (git refs). The relay, run by each developer, reads them through the `rig events` CLI and POSTs to `rig-hq` over HTTPS (`POST /v1/events`). The relay calls the server; the server never calls out to developers.
 - rig-relay also sends an optional `source.environment` label for its machine. rig-hq keeps it on `sources` (nullable, never overwritten with null) and joins events to sources at read time to serve task coordinates and `environments`; there is no per-event snapshot, so relabelling a clone relabels its history. rig and rig-eventlog are unchanged; the developer stays derived from the token.
+- rig-relay also sends the workflow's declared definition (`source.workflow.definition`, read once per start from `rig workflow show --json`). rig-hq stores it in `workflow_definitions`, keyed by realm, workflow name and version, last writer wins, and `GET /v1/workflows` uses it for the declared graph.
 - rig-hq nodes share only Postgres; cross-node SSE fan-out uses LISTEN/NOTIFY.
 - The contract is the OpenAPI spec in `docs/`, and the event format owned by rig-eventlog.
 - Consumers (a later dashboard, rig-crew roles) call the read endpoints.
@@ -53,6 +54,8 @@ Use SSH remotes instead if you push from this host.
 ## Decisions worth knowing
 
 See `docs/design.md` (all dated 2026-11-28). Notably: event-log replication was chosen over hook snapshots and over a remote Store backend.
+
+The relay ships the workflow definition, and rig-hq drops an invalid one with a warning instead of refusing the batch. The events are already committed and a 4xx would stop the relay loop; a missing definition only means `/v1/workflows` falls back to the observed graph.
 
 ## Operations
 
