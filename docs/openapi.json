@@ -1602,7 +1602,7 @@
     "/v1/workflows": {
       "get": {
         "summary": "Observed workflow graphs",
-        "description": "Requires scope `rig.read`; visibility is as for `/v1/tasks`: `rig.read:org` and `rig.admin` see every repo, `rig.read` alone sees the repos of the caller's teams. One item per distinct non-empty workflow name among visible tasks, sorted by name; a workflow with no visible task is absent. `version` is the highest workflow version any visible task recorded, `null` when that is 0. The graph is the union over all versions. `states` are every state seen in a visible transition or as a visible task's current state, sorted by name; `count` is the number of visible tasks now in the state (0 when seen only in transitions); `final` follows the configured final states (default `merged` and `done`). A final state seen in no transition and no task is omitted. `edges` are one per distinct (from, to) among visible transitions, excluding the created row; `count` is the number of transitions; self-loops are kept; sorted by from, then to. Takes no parameters.",
+        "description": "Requires scope `rig.read`; visibility is as for `/v1/tasks`: `rig.read:org` and `rig.admin` see every repo, `rig.read` alone sees the repos of the caller's teams. One item per distinct non-empty workflow name among visible tasks, sorted by name; a workflow with no visible task is absent. `version` is the highest workflow version any visible task recorded, `null` when that is 0. The graph is the union over all versions. `states` are every state seen in a visible transition or as a visible task's current state, sorted by name; `count` is the number of visible tasks now in the state (0 when seen only in transitions); `final` follows the configured final states (default `merged` and `done`). A final state seen in no transition and no task is omitted. `edges` are one per distinct (from, to) among visible transitions, excluding the created row; `count` is the number of transitions; self-loops are kept; sorted by from, then to.  Declared shape: when rig-hq holds a definition (sent as `source.workflow.definition` on ingest) for the caller's realm, the item's name and its reported `version`, the item also carries `initial` (the definition's initial state) and is built from it: `states` are the observed states plus every declared state (`count` 0 when no visible task is in it); `final` is true exactly for the definition's final states, and the configured final states are not consulted for that item; each observed edge (excluding the created row) is counted under the declared rule that allows it, an explicit `from` rule beating the wildcard, and a transition allowed only by a `*` rule is folded into one edge with `from` `*`; a transition no rule allows (older version, manual change) stays its own edge; every declared edge nobody has used is listed with `count` 0, so edge counts still sum to the number of visible transitions; edges sort by from then to in byte order, so `*` comes first. Fallback: with no stored definition, a definition only for another version or realm, a `null` `version`, or a stored definition that no longer parses, the item has no `initial` member and is exactly as described above. A definition is realm-wide workflow shape: it applies to any item the caller sees, and never makes a workflow with no visible task appear. Takes no parameters.",
         "tags": [
           "workflows"
         ],
@@ -2539,6 +2539,10 @@
               "null"
             ],
             "description": "Highest recorded workflow version among visible tasks; null when none."
+          },
+          "initial": {
+            "type": "string",
+            "description": "The initial state of the stored definition for this workflow and version; absent when rig-hq holds none."
           },
           "states": {
             "type": "array",

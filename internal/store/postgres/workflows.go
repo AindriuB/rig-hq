@@ -28,11 +28,22 @@ type WorkflowVersion struct {
 	Version  int64
 }
 
+// WorkflowDefinition is the stored definition for one reported workflow
+// version, as the canonical bytes ingest stored.
+type WorkflowDefinition struct {
+	Workflow string
+	Version  int64
+	Raw      []byte
+}
+
 // WorkflowObservations is what the visible tasks show of their workflows.
+// Definitions holds the realm's stored definition, if any, for each visible
+// workflow's reported version.
 type WorkflowObservations struct {
-	Versions []WorkflowVersion
-	States   []WorkflowState
-	Edges    []WorkflowEdge
+	Versions    []WorkflowVersion
+	Definitions []WorkflowDefinition
+	States      []WorkflowState
+	Edges       []WorkflowEdge
 }
 
 // WorkflowObservations reads, on one snapshot, the workflows of the tasks
@@ -65,6 +76,39 @@ func (s *Store) WorkflowObservations(ctx context.Context, realm int64, teams []s
 	rows.Close()
 	if err := rows.Err(); err != nil {
 		return out, fmt.Errorf("workflows: %w", err)
+	}
+
+	if len(out.Versions) > 0 {
+		names := make([]string, 0, len(out.Versions))
+		vers := make([]int64, 0, len(out.Versions))
+		for _, v := range out.Versions {
+			if v.Version > 0 {
+				names = append(names, v.Workflow)
+				vers = append(vers, v.Version)
+			}
+		}
+		rows, err = tx.Query(ctx, `select d.workflow_name, d.workflow_version, d.definition
+			from workflow_definitions d
+			join unnest($2::text[], $3::bigint[]) as w(name, version)
+			  on d.workflow_name = w.name and d.workflow_version = w.version
+			where d.realm_id = $1 order by d.workflow_name`, realm, names, vers)
+		if err != nil {
+			return out, fmt.Errorf("workflows: %w", err)
+		}
+		for rows.Next() {
+			var v WorkflowDefinition
+			var raw string
+			if err := rows.Scan(&v.Workflow, &v.Version, &raw); err != nil {
+				rows.Close()
+				return out, fmt.Errorf("workflows: %w", err)
+			}
+			v.Raw = []byte(raw)
+			out.Definitions = append(out.Definitions, v)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return out, fmt.Errorf("workflows: %w", err)
+		}
 	}
 
 	rows, err = tx.Query(ctx, `select t.workflow_name, t.state, count(*) from tasks t
