@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"mime"
@@ -254,14 +255,19 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request) {
 	if raw := bytes.TrimSpace(src.Workflow.Definition); len(raw) > 0 && !bytes.Equal(raw, []byte("null")) {
 		// An invalid definition is dropped, never an error: the events are
 		// committed and a 4xx would stop the relay loop.
-		def, perr := workflowdef.Parse(raw)
+		var def workflowdef.Definition
+		var perr error
 		var enc []byte
-		if perr == nil {
+		if len(src.Workflow.Name) > workflowdef.MaxName {
+			// The name is a key of the definitions table; an over-long one
+			// would fail the insert and wedge the relay's retry loop.
+			perr = fmt.Errorf("workflow name is over %d bytes", workflowdef.MaxName)
+		} else if def, perr = workflowdef.Parse(raw); perr == nil {
 			enc, perr = def.Encode()
 		}
 		if perr != nil {
 			h.Log.Warn("ingest: workflow definition dropped", "realm", p.RealmID, "repo", src.Repo,
-				"workflow", src.Workflow.Name, "version", src.Workflow.Version, "reason", perr.Error())
+				"workflow", clip(src.Workflow.Name), "version", src.Workflow.Version, "reason", perr.Error())
 		} else if err := h.Store.PutWorkflowDefinition(ctx, p.RealmID, src.Workflow.Name, src.Workflow.Version, enc, now); err != nil {
 			httpx.StoreError(w, h.Log, err)
 			return

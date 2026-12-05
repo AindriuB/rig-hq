@@ -2,6 +2,8 @@ package ingest_test
 
 import (
 	"context"
+	"crypto/md5"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -1021,6 +1023,34 @@ func TestIngestWorkflowDefinitionDropped(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestIngestWorkflowDefinitionLongNameDropped(t *testing.T) {
+	var name strings.Builder
+	for i := 0; name.Len() < 2800; i++ {
+		sum := md5.Sum([]byte{byte(i)})
+		name.WriteString(hex.EncodeToString(sum[:]))
+	}
+	s := newStore(t)
+	var buf lockedBuf
+	srv := newServer(t, ingest.Deps{Store: s, Log: slog.New(slog.NewTextHandler(&buf, nil))}, writer)
+	body := strings.Replace(defBody(defA), `"name":"kit-loop"`, `"name":"`+name.String()+`"`, 1)
+	r := post(t, srv, body, nil)
+	if r.Status != 200 || strings.TrimSpace(string(r.Body)) != `{"accepted":1,"duplicates":0,"gaps":[]}` {
+		t.Fatalf("%d %s", r.Status, r.Body)
+	}
+	if n := len(defRows(t, s)); n != 0 {
+		t.Fatalf("%d rows", n)
+	}
+	if got, _ := s.TaskEvents(ctx, 1, repo, ""); len(got) != 1 {
+		t.Fatalf("%d events stored", len(got))
+	}
+	buf.mu.Lock()
+	out := buf.b.String()
+	buf.mu.Unlock()
+	if strings.Count(out, "level=WARN") != 1 || strings.Count(strings.TrimSpace(out), "\n") != 0 || len(out) > 1000 {
+		t.Fatalf("log: %q", out)
 	}
 }
 

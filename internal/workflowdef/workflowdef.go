@@ -25,6 +25,9 @@ const (
 	MaxBytes = 16384
 )
 
+// MaxName is the byte limit on any name, including the workflow's own.
+const MaxName = maxName
+
 // Definition is a workflow's declared graph.
 type Definition struct {
 	Initial     string       `json:"initial"`
