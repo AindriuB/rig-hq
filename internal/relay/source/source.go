@@ -242,7 +242,7 @@ func definitionOf(out []byte) (json.RawMessage, string) {
 		d.Transitions = append(d.Transitions, workflowdef.Transition{From: from, To: t.To})
 	}
 	for n, st := range v.Workflow.States {
-		if st.Final {
+		if st.Final && !strings.HasPrefix(n, "$") {
 			d.Final = append(d.Final, n)
 		}
 	}

@@ -151,12 +151,32 @@ func (l *Loop) cycle(ctx context.Context) outcome {
 	serr := l.Scanner.Scan(ctx, scratch, fromStart, func(it source.Item) error {
 		ci := client.Item{Task: it.Task, Event: it.Event}
 		if err := p.b.Check(ci); err != nil {
-			l.Log.Error("event too large to send", "event", it.EventID, "err", err)
-			bad = fatal
-			return err
+			// The definition shrinks the room for one event. An event that
+			// fits only without it goes alone in a bare batch.
+			bare := l.Source
+			bare.Definition = nil
+			bb := client.NewBatch(bare, l.MaxEvents, l.MaxBytes)
+			if len(l.Source.Definition) == 0 || bb.Check(ci) != nil {
+				l.Log.Error("event too large to send", "event", it.EventID, "err", err)
+				bad = fatal
+				return err
+			}
+			if o := l.flush(ctx, p, l.Source); o != committed {
+				bad = o
+				return errEnd
+			}
+			l.Log.Warn("sending event without the workflow definition", "event", it.EventID, "definition", "none",
+				"reason", fmt.Sprintf("event does not fit a batch with the %d-byte definition within max bytes %d", len(l.Source.Definition), l.MaxBytes))
+			bb.Add(ci)
+			bp := &pending{b: bb, ids: []string{it.EventID}}
+			if o := l.flush(ctx, bp, bare); o != committed {
+				bad = o
+				return errEnd
+			}
+			return nil
 		}
 		if !p.b.Fits(ci) {
-			if o := l.flush(ctx, p); o != committed {
+			if o := l.flush(ctx, p, l.Source); o != committed {
 				bad = o
 				return errEnd
 			}
@@ -177,7 +197,7 @@ func (l *Loop) cycle(ctx context.Context) outcome {
 		l.Log.Error("scan failed; will retry", "err", serr)
 		return fail(retryScan)
 	}
-	if o := l.flush(ctx, p); o != committed {
+	if o := l.flush(ctx, p, l.Source); o != committed {
 		return fail(o)
 	}
 	if err := l.State.Commit(); err != nil {
@@ -190,14 +210,14 @@ func (l *Loop) cycle(ctx context.Context) outcome {
 var errEnd = errors.New("relay: cycle ended")
 
 // flush posts the batch (if any) until it is acknowledged or fails for good.
-func (l *Loop) flush(ctx context.Context, p *pending) outcome {
+func (l *Loop) flush(ctx context.Context, p *pending, src client.Source) outcome {
 	if p.b.Len() == 0 {
 		return committed
 	}
 	items := append([]client.Item(nil), p.b.Items()...)
 	backoff := minBackoff
 	for {
-		res, err := l.Poster.Post(ctx, l.Source, items)
+		res, err := l.Poster.Post(ctx, src, items)
 		if err == nil {
 			l.logGaps(res)
 			p.b.Reset()

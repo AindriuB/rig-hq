@@ -376,3 +376,13 @@ func TestWorkflowPseudoInitial(t *testing.T) {
 		t.Fatalf("%q %d %s %q %v", n, v, def, reason, err)
 	}
 }
+
+func TestWorkflowDropsPseudoFinalState(t *testing.T) {
+	out := `{"workflow":{"name":"w","version":1,"initial":"a","states":{"a":{"final":false},"$x":{"final":true}},"transitions":[{"from":["a"],"to":"a"}]}}`
+	bin, _ := fakeRig(t, out, "", 0)
+	_, _, def, reason, err := Runner{Bin: bin, Repo: "/r"}.Workflow(context.Background())
+	must(t, err)
+	if reason != "" || strings.Contains(string(def), "$") || !strings.Contains(string(def), `"final":[]`) {
+		t.Fatalf("%q %s", reason, def)
+	}
+}
