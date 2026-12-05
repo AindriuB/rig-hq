@@ -4,6 +4,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/AindriuB/rig-hq/internal/projection"
 )
@@ -44,5 +45,28 @@ func TestWorkflowsSourceShape(t *testing.T) {
 	}
 	if !strings.Contains(string(b), "taskQueryVisible") || !strings.Contains(string(b), "RepeatableRead") {
 		t.Fatal("workflows.go must use the team_repos visibility predicate in a repeatable-read transaction")
+	}
+}
+
+func TestWorkflowObservationsDefinitions(t *testing.T) {
+	s := metricsTask(t)
+	if err := s.PutWorkflowDefinition(ctx, 1, "kit-loop", 1, []byte(`{"initial":"a"}`), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutWorkflowDefinition(ctx, 1, "kit-loop", 2, []byte(`{"initial":"b"}`), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutWorkflowDefinition(ctx, 1, "other", 1, []byte(`{}`), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	obs, err := s.WorkflowObservations(ctx, 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(obs.Versions) != 1 || obs.Versions[0].Workflow != "kit-loop" || obs.Versions[0].Version != 1 {
+		t.Fatalf("%+v", obs.Versions)
+	}
+	if len(obs.Definitions) != 1 || obs.Definitions[0].Version != 1 || string(obs.Definitions[0].Raw) != `{"initial":"a"}` {
+		t.Fatalf("%+v", obs.Definitions)
 	}
 }
