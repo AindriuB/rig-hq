@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -341,5 +342,37 @@ func TestScanSuccessWithStrayChildIsNotAnError(t *testing.T) {
 	err := Runner{Bin: bin, Repo: "/r"}.Scan(context.Background(), "c", false, func(Item) error { return nil })
 	if err != nil || time.Since(start) > 4*time.Second {
 		t.Fatalf("err=%v after %v", err, time.Since(start))
+	}
+}
+
+func TestWorkflowDropsPseudoStates(t *testing.T) {
+	raw, err := os.ReadFile("testdata/basic.json")
+	must(t, err)
+	bin, _ := fakeRig(t, string(raw), "", 0)
+	n, v, def, reason, err := Runner{Bin: bin, Repo: "/r"}.Workflow(context.Background())
+	must(t, err)
+	if n != "basic" || v != 1 || reason != "" || strings.Contains(string(def), "$") {
+		t.Fatalf("%s %d %q %s", n, v, reason, def)
+	}
+	d, err := workflowdef.Parse(def)
+	must(t, err)
+	var got []string
+	for _, tr := range d.Transitions {
+		got = append(got, strings.Join(tr.From, "+")+">"+tr.To)
+	}
+	// Encode canonicalises the rule order, so compare the set.
+	sort.Strings(got)
+	if d.Initial != "open" || strings.Join(d.Final, ",") != "done" ||
+		strings.Join(got, " ") != "*>stopped active>done open>active stopped>open" {
+		t.Fatalf("definition %s", def)
+	}
+}
+
+func TestWorkflowPseudoInitial(t *testing.T) {
+	out := `{"workflow":{"name":"w","version":3,"initial":"$previous","states":{},"transitions":[]}}`
+	bin, _ := fakeRig(t, out, "", 0)
+	n, v, def, reason, err := Runner{Bin: bin, Repo: "/r"}.Workflow(context.Background())
+	if err != nil || n != "w" || v != 3 || def != nil || reason == "" {
+		t.Fatalf("%q %d %s %q %v", n, v, def, reason, err)
 	}
 }

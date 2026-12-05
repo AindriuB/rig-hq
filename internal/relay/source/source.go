@@ -221,9 +221,25 @@ func definitionOf(out []byte) (json.RawMessage, string) {
 	if err := json.Unmarshal(out, &v); err != nil {
 		return nil, "unreadable definition: " + err.Error()
 	}
+	if strings.HasPrefix(v.Workflow.Initial, "$") {
+		return nil, "initial state is a pseudo-state"
+	}
 	d := workflowdef.Definition{Initial: v.Workflow.Initial, Transitions: []workflowdef.Transition{}, Final: []string{}}
 	for _, t := range v.Workflow.Transitions {
-		d.Transitions = append(d.Transitions, workflowdef.Transition{From: t.From, To: t.To})
+		// rig's $ names are pseudo-states (e.g. $previous), never real ones.
+		if strings.HasPrefix(t.To, "$") {
+			continue
+		}
+		from := []string{}
+		for _, f := range t.From {
+			if !strings.HasPrefix(f, "$") {
+				from = append(from, f)
+			}
+		}
+		if len(from) == 0 && len(t.From) > 0 {
+			continue
+		}
+		d.Transitions = append(d.Transitions, workflowdef.Transition{From: from, To: t.To})
 	}
 	for n, st := range v.Workflow.States {
 		if st.Final {
