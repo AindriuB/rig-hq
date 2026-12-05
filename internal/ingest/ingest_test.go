@@ -906,7 +906,7 @@ type defRow struct {
 
 func defRows(t *testing.T, s *postgres.Store) map[string]defRow {
 	t.Helper()
-	rows, err := rawPool(t, s).Query(ctx, `select workflow_name||'/'||workflow_version, definition::text, updated_at from workflow_definitions`)
+	rows, err := rawPool(t, s).Query(ctx, `select workflow_name||'/'||workflow_version, definition, updated_at from workflow_definitions`)
 	if err != nil {
 		t.Fatal(err)
 	}
