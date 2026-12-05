@@ -52,10 +52,12 @@ type fakePoster struct {
 	replies []error // per call; nil = ack; beyond the end = ack
 	res     []client.Result
 	batches [][]client.Item
+	srcs    []client.Source
 }
 
 func (p *fakePoster) Post(ctx context.Context, src client.Source, items []client.Item) (client.Result, error) {
 	n := len(p.batches)
+	p.srcs = append(p.srcs, src)
 	p.batches = append(p.batches, append([]client.Item(nil), items...))
 	var r client.Result
 	if n < len(p.res) {
@@ -344,5 +346,56 @@ func TestLoopSleepsIntervalBetweenCycles(t *testing.T) {
 	r.loop.Run(context.Background())
 	if fmt.Sprint(r.waits) != fmt.Sprint([]time.Duration{7 * time.Second, 7 * time.Second}) || r.st.commits != 2 {
 		t.Fatalf("waits %v commits %d", r.waits, r.st.commits)
+	}
+}
+
+func bigItem(id string, n int) source.Item {
+	return source.Item{Task: "t-1", EventID: id, Event: []byte(fmt.Sprintf(`{"id":%q,"pad":%q}`, id, strings.Repeat("x", n)))}
+}
+
+func defRig(items []source.Item) *rig {
+	r := newRig(0)
+	r.sc.items = items
+	r.loop.MaxEvents = 100
+	r.loop.MaxBytes = 65536
+	r.loop.Source = client.Source{Repo: "r", Clone: "c", WorkflowName: "w", WorkflowVersion: 1,
+		Definition: []byte(`{"pad":"` + strings.Repeat("d", 8192) + `"}`)}
+	return r
+}
+
+func TestOversizeWithDefinitionGoesBare(t *testing.T) {
+	r := defRig([]source.Item{bigItem("e1", 10), bigItem("e2", 60000), bigItem("e3", 10)})
+	if code := r.loop.Run(context.Background()); code != 0 {
+		t.Fatalf("exit %d: %s", code, r.logs)
+	}
+	if len(r.po.batches) != 3 || r.st.commits != 1 {
+		t.Fatalf("%d batches, commits %d: %s", len(r.po.batches), r.st.commits, r.logs)
+	}
+	for i, b := range r.po.batches {
+		if len(b) != 1 || !strings.Contains(string(b[0].Event), fmt.Sprintf(`"e%d"`, i+1)) {
+			t.Fatalf("batch %d out of order: %v", i, b)
+		}
+		if bare := len(r.po.srcs[i].Definition) == 0; bare != (i == 1) {
+			t.Fatalf("batch %d bare=%v", i, bare)
+		}
+	}
+	var warns int
+	for _, line := range strings.Split(r.logs.String(), "\n") {
+		if strings.Contains(line, "level=WARN") && strings.Contains(line, "event=e2") && strings.Contains(line, "definition=none") && !strings.Contains(line, "reason=\"\"") && strings.Contains(line, "reason=") {
+			warns++
+		}
+	}
+	if warns != 1 {
+		t.Fatalf("warn records %d: %s", warns, r.logs)
+	}
+}
+
+func TestOversizeEvenBareStillFatal(t *testing.T) {
+	r := defRig([]source.Item{bigItem("e1", 70000)})
+	if code := r.loop.Run(context.Background()); code != 1 {
+		t.Fatalf("exit %d", code)
+	}
+	if !strings.Contains(r.logs.String(), "event too large to send") || len(r.po.batches) != 0 {
+		t.Fatalf("%s", r.logs)
 	}
 }

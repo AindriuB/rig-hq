@@ -224,6 +224,32 @@ func TestRelayEndToEnd(t *testing.T) {
 		t.Fatalf("sources.environment = %v, err %v", gotEnv, err)
 	}
 
+	// AC5 (70): the declared definition arrives with rig's own initial state.
+	var rigWF struct {
+		Workflow struct {
+			Name    string `json:"name"`
+			Version int    `json:"version"`
+			Initial string `json:"initial"`
+		} `json:"workflow"`
+	}
+	if err := json.Unmarshal([]byte(rig("workflow", "show", "--json")), &rigWF); err != nil || rigWF.Workflow.Initial == "" {
+		t.Fatalf("rig workflow show: %+v %v", rigWF, err)
+	}
+	var defRows int
+	var gotInitial string
+	if err := conn.QueryRow(context.Background(),
+		`select count(*), coalesce(min(definition::jsonb->>'initial'), '') from workflow_definitions where workflow_name = $1 and workflow_version = $2`,
+		rigWF.Workflow.Name, rigWF.Workflow.Version).Scan(&defRows, &gotInitial); err != nil {
+		t.Fatal(err)
+	}
+	var totalRows int
+	if err := conn.QueryRow(context.Background(), `select count(*) from workflow_definitions`).Scan(&totalRows); err != nil {
+		t.Fatal(err)
+	}
+	if defRows != 1 || totalRows != 1 || gotInitial != rigWF.Workflow.Initial {
+		t.Fatalf("workflow_definitions: %d rows (%d total), initial %q, want 1 with %q", defRows, totalRows, gotInitial, rigWF.Workflow.Initial)
+	}
+
 	// AC3: the folded task and its event ids match rig.
 	for _, id := range ids {
 		var want struct{ State, Title string }

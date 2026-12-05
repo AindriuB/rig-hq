@@ -18,6 +18,7 @@ import (
 	"github.com/AindriuB/rig-hq/internal/ingest"
 	"github.com/AindriuB/rig-hq/internal/relay/client"
 	"github.com/AindriuB/rig-hq/internal/store/postgres/pgtest"
+	"github.com/AindriuB/rig-hq/internal/workflowdef"
 )
 
 var ctx = context.Background()
@@ -491,5 +492,95 @@ func TestBatchSizeIncludesEnvironment(t *testing.T) {
 	b = client.NewBatch(s, 0, n-1)
 	if b.Fits(it) {
 		t.Fatal("one byte over must not fit")
+	}
+}
+
+func TestSourceDefinitionMember(t *testing.T) {
+	var got []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got, _ = io.ReadAll(r.Body)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+	it := client.Item{Event: json.RawMessage(`{"a":1}`)}
+	def := json.RawMessage(`{"initial":"<a&b>","transitions":[],"final":[]}`)
+	for _, d := range []json.RawMessage{def, nil} {
+		s := src
+		s.Definition = d
+		if _, err := newClient(srv.URL, &tokens{"t"}).Post(ctx, s, []client.Item{it}); err != nil {
+			t.Fatal(err)
+		}
+		var m struct {
+			Source struct{ Workflow map[string]json.RawMessage }
+		}
+		if err := json.Unmarshal(got, &m); err != nil {
+			t.Fatal(err)
+		}
+		gd, has := m.Source.Workflow["definition"]
+		if d == nil && has {
+			t.Fatalf("member present without a definition: %s", got)
+		}
+		if d != nil && string(gd) != string(d) {
+			t.Fatalf("definition %s, want %s", gd, d)
+		}
+		b := client.NewBatch(s, 0, len(got))
+		if !b.Fits(it) {
+			t.Fatalf("prefix accounting short of the body")
+		}
+		b = client.NewBatch(s, 0, len(got)-1)
+		if b.Fits(it) {
+			t.Fatalf("prefix accounting over the body")
+		}
+	}
+}
+
+// AC7: a near-limit definition full of <, > and & arrives byte-identical.
+func TestNearLimitDefinitionUnescaped(t *testing.T) {
+	names := make([]string, 64)
+	for i := range names {
+		names[i] = fmt.Sprintf("<>&%02d", i) + strings.Repeat("x", 25)
+	}
+	d := workflowdef.Definition{Initial: names[0], Final: []string{}}
+	var enc []byte
+	for n := 0; n < 256 && len(enc) < 16284; n++ {
+		d.Transitions = append(d.Transitions, workflowdef.Transition{From: []string{names[n%64]}, To: names[(n/64+1+n)%64]})
+		var err error
+		if enc, err = d.Encode(); err != nil {
+			t.Fatalf("transition %d: %v", n, err)
+		}
+	}
+	if len(enc) < 16284 || len(enc) > 16384 || bytes.Count(enc, []byte("<"))+bytes.Count(enc, []byte(">"))+bytes.Count(enc, []byte("&")) < 40 {
+		t.Fatalf("fixture is %d bytes", len(enc))
+	}
+	var got []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got, _ = io.ReadAll(r.Body)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+	s := src
+	s.Definition = enc
+	if _, err := newClient(srv.URL, &tokens{"t"}).Post(ctx, s, []client.Item{{Event: json.RawMessage(`{"a":1}`)}}); err != nil {
+		t.Fatal(err)
+	}
+	var m struct {
+		Source struct {
+			Workflow struct{ Definition json.RawMessage }
+		}
+	}
+	if err := json.Unmarshal(got, &m); err != nil {
+		t.Fatal(err)
+	}
+	raw := m.Source.Workflow.Definition
+	if !bytes.Equal(raw, enc) {
+		t.Fatalf("definition differs from Encode output (%d vs %d bytes)", len(raw), len(enc))
+	}
+	for _, esc := range []string{`\u003c`, `\u003e`, `\u0026`} {
+		if bytes.Contains(got, []byte(esc)) {
+			t.Fatalf("body holds %s", esc)
+		}
+	}
+	if _, err := workflowdef.Parse(raw); err != nil {
+		t.Fatal(err)
 	}
 }

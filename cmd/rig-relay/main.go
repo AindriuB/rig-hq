@@ -392,9 +392,14 @@ func runCmd(ctx context.Context, args []string, getenv func(string) string, stde
 	if err != nil {
 		return fail("%v", err)
 	}
-	wfName, wfVersion, err := runner.Workflow(ctx)
+	wfName, wfVersion, wfDef, wfReason, err := runner.Workflow(ctx)
 	if err != nil {
 		return fail("%v", err)
+	}
+	if wfDef != nil {
+		log.Info("workflow", "workflow", wfName, "version", wfVersion, "definition", "sent")
+	} else {
+		log.Info("workflow", "workflow", wfName, "version", wfVersion, "definition", "none", "reason", wfReason)
 	}
 
 	loop := &relay.Loop{
@@ -406,7 +411,7 @@ func runCmd(ctx context.Context, args []string, getenv func(string) string, stde
 			Tokens:    tokens,
 			UserAgent: "rig-relay/" + version,
 		},
-		Source:    client.Source{Repo: repoKey, Clone: cloneID, WorkflowName: wfName, WorkflowVersion: wfVersion, Environment: cfg.Environment},
+		Source:    client.Source{Repo: repoKey, Clone: cloneID, WorkflowName: wfName, WorkflowVersion: wfVersion, Definition: wfDef, Environment: cfg.Environment},
 		MaxEvents: cfg.MaxEvents,
 		MaxBytes:  cfg.MaxBytes,
 		Interval:  cfg.Interval,

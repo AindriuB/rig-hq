@@ -1,0 +1,288 @@
+{
+  "source": {
+    "path": "/x/kit-loop.json"
+  },
+  "workflow": {
+    "name": "kit-loop",
+    "version": 1,
+    "initial": "planned",
+    "branch": "task/{slug}",
+    "states": {
+      "changes": {
+        "action": "fanout"
+      },
+      "ci_green": {
+        "action": "pr-review",
+        "shaBound": true
+      },
+      "implementing": {
+        "action": "review"
+      },
+      "intake": {
+        "action": "plan"
+      },
+      "merged": {
+        "final": true
+      },
+      "planned": {
+        "action": "fanout"
+      },
+      "pr_open": {
+        "action": "wait-ci",
+        "shaBound": true
+      },
+      "ready": {
+        "action": "merge",
+        "who": "human",
+        "shaBound": true
+      },
+      "resumed": {
+        "action": "resume",
+        "who": "human"
+      },
+      "reviewed": {
+        "action": "verify"
+      },
+      "stopped": {
+        "action": "decide",
+        "who": "human"
+      },
+      "verified": {
+        "action": "record",
+        "shaBound": true
+      }
+    },
+    "onNewCommit": "implementing",
+    "transitions": [
+      {
+        "from": [
+          "planned"
+        ],
+        "to": "intake"
+      },
+      {
+        "from": [
+          "intake"
+        ],
+        "to": "planned",
+        "gates": [
+          {
+            "fieldSet": "owns"
+          },
+          {
+            "fieldSet": "spec"
+          }
+        ]
+      },
+      {
+        "from": [
+          "planned"
+        ],
+        "to": "implementing",
+        "gates": [
+          {
+            "dependsIn": [
+              "merged"
+            ]
+          }
+        ]
+      },
+      {
+        "from": [
+          "changes"
+        ],
+        "to": "implementing",
+        "gates": [
+          {
+            "counterBelow": {
+              "counter": "rounds",
+              "max": 4
+            }
+          }
+        ]
+      },
+      {
+        "from": [
+          "implementing"
+        ],
+        "to": "reviewed",
+        "gates": [
+          {
+            "noOpenFindings": {
+              "severity": [
+                "P1",
+                "P2",
+                "STYLE",
+                "SPEC"
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "from": [
+          "implementing",
+          "reviewed",
+          "verified",
+          "pr_open",
+          "ci_green",
+          "ready"
+        ],
+        "to": "changes",
+        "count": "rounds"
+      },
+      {
+        "from": [
+          "reviewed"
+        ],
+        "to": "verified",
+        "takes": "sha",
+        "gates": [
+          {
+            "shaIsHead": true
+          }
+        ]
+      },
+      {
+        "from": [
+          "verified"
+        ],
+        "to": "pr_open",
+        "takes": "pr"
+      },
+      {
+        "from": [
+          "pr_open"
+        ],
+        "to": "ci_green",
+        "takes": "sha",
+        "gates": [
+          {
+            "shaIs": "verified"
+          }
+        ]
+      },
+      {
+        "from": [
+          "ci_green"
+        ],
+        "to": "ready",
+        "gates": [
+          {
+            "noOpenFindings": {
+              "severity": [
+                "P1",
+                "P2",
+                "STYLE",
+                "SPEC"
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "from": [
+          "verified",
+          "pr_open",
+          "ci_green",
+          "ready"
+        ],
+        "to": "merged",
+        "takes": "sha",
+        "gates": [
+          {
+            "shaIs": "verified"
+          }
+        ]
+      },
+      {
+        "from": [
+          "*"
+        ],
+        "to": "stopped",
+        "takes": "reason"
+      },
+      {
+        "from": [
+          "stopped"
+        ],
+        "to": "resumed",
+        "takes": "reason"
+      },
+      {
+        "from": [
+          "resumed"
+        ],
+        "to": "implementing"
+      }
+    ],
+    "fields": {
+      "acceptance": {
+        "type": "list",
+        "context": true
+      },
+      "depends": {
+        "type": "tasks"
+      },
+      "owns": {
+        "type": "paths",
+        "context": true,
+        "owns": true
+      },
+      "spec": {
+        "type": "string",
+        "context": true
+      }
+    },
+    "findings": {
+      "severities": [
+        "P1",
+        "P2",
+        "P3",
+        "STYLE",
+        "SPEC",
+        "NOTE"
+      ],
+      "fields": {
+        "by": {
+          "type": "enum",
+          "values": [
+            "orchestrator",
+            "planner",
+            "implementer",
+            "code-reviewer",
+            "reviewer",
+            "tester",
+            "scribe"
+          ]
+        },
+        "route": {
+          "type": "enum",
+          "values": [
+            "implementer",
+            "orchestrator"
+          ]
+        }
+      }
+    },
+    "counters": [
+      "rounds"
+    ],
+    "tracker": {
+      "intake": {
+        "states": [
+          "intake"
+        ]
+      },
+      "map": {
+        "body": "description",
+        "title": "title"
+      },
+      "report": {
+        "status": {
+          "merged": "closed"
+        }
+      }
+    }
+  }
+}

@@ -7,12 +7,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/AindriuB/rig-hq/internal/repokey"
+	"github.com/AindriuB/rig-hq/internal/workflowdef"
 )
 
 // fakeRig writes a script that records argv to args.txt, prints out.txt to
@@ -193,10 +195,10 @@ func TestScanArgv(t *testing.T) {
 func TestWorkflow(t *testing.T) {
 	ok := `{"source":"x","workflow":{"name":"kit-loop","version":2,"states":[]}}`
 	bin, af := fakeRig(t, ok, "", 0)
-	n, v, err := Runner{Bin: bin, Repo: "/r"}.Workflow(context.Background())
+	n, v, def, reason, err := Runner{Bin: bin, Repo: "/r"}.Workflow(context.Background())
 	must(t, err)
-	if n != "kit-loop" || v != 2 {
-		t.Fatalf("%s %d", n, v)
+	if n != "kit-loop" || v != 2 || def != nil || reason == "" {
+		t.Fatalf("%s %d %s %q", n, v, def, reason)
 	}
 	b, _ := os.ReadFile(af)
 	if string(b) != "workflow\nshow\n--json\n--repo\n/r\n" {
@@ -205,8 +207,48 @@ func TestWorkflow(t *testing.T) {
 	for _, bad := range []string{`{"workflow":{"name":"","version":1}}`, `{"workflow":{"name":"a","version":0}}`, `{}`, `x`} {
 		t.Run(bad, func(t *testing.T) {
 			bin, _ := fakeRig(t, bad, "", 0)
-			if _, _, err := (Runner{Bin: bin, Repo: "/r"}).Workflow(context.Background()); err == nil {
+			if _, _, _, _, err := (Runner{Bin: bin, Repo: "/r"}).Workflow(context.Background()); err == nil {
 				t.Errorf("%s: want error", bad)
+			}
+		})
+	}
+}
+
+func TestWorkflowDefinitionKitLoop(t *testing.T) {
+	raw, err := os.ReadFile("testdata/kit-loop.json")
+	must(t, err)
+	bin, _ := fakeRig(t, string(raw), "", 0)
+	n, v, def, reason, err := Runner{Bin: bin, Repo: "/r"}.Workflow(context.Background())
+	must(t, err)
+	if n != "kit-loop" || v != 1 || reason != "" {
+		t.Fatalf("%s %d %q", n, v, reason)
+	}
+	d, err := workflowdef.Parse(def)
+	must(t, err)
+	star := 0
+	for _, tr := range d.Transitions {
+		if len(tr.From) == 1 && tr.From[0] == "*" && tr.To == "stopped" {
+			star++
+		}
+	}
+	if d.Initial != "planned" || len(d.Transitions) != 14 || star != 1 || strings.Join(d.Final, ",") != "merged" {
+		t.Fatalf("definition %s", def)
+	}
+}
+
+func TestWorkflowUnusableDefinition(t *testing.T) {
+	many := strings.Repeat(`{"from":["a"],"to":"b"},`, 256) + `{"from":["a"],"to":"b"}`
+	for name, out := range map[string]string{
+		"no initial":  `{"workflow":{"name":"w","version":1,"transitions":[],"states":{}}}`,
+		"states list": `{"workflow":{"name":"w","version":1,"initial":"a","states":[],"transitions":[]}}`,
+		"to star":     `{"workflow":{"name":"w","version":1,"initial":"a","states":{},"transitions":[{"from":["a"],"to":"*"}]}}`,
+		"257":         `{"workflow":{"name":"w","version":1,"initial":"a","states":{},"transitions":[` + many + `]}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			bin, _ := fakeRig(t, out, "", 0)
+			n, v, def, reason, err := Runner{Bin: bin, Repo: "/r"}.Workflow(context.Background())
+			if err != nil || n != "w" || v != 1 || def != nil || reason == "" {
+				t.Fatalf("%q %d %s %q %v", n, v, def, reason, err)
 			}
 		})
 	}
@@ -300,5 +342,47 @@ func TestScanSuccessWithStrayChildIsNotAnError(t *testing.T) {
 	err := Runner{Bin: bin, Repo: "/r"}.Scan(context.Background(), "c", false, func(Item) error { return nil })
 	if err != nil || time.Since(start) > 4*time.Second {
 		t.Fatalf("err=%v after %v", err, time.Since(start))
+	}
+}
+
+func TestWorkflowDropsPseudoStates(t *testing.T) {
+	raw, err := os.ReadFile("testdata/basic.json")
+	must(t, err)
+	bin, _ := fakeRig(t, string(raw), "", 0)
+	n, v, def, reason, err := Runner{Bin: bin, Repo: "/r"}.Workflow(context.Background())
+	must(t, err)
+	if n != "basic" || v != 1 || reason != "" || strings.Contains(string(def), "$") {
+		t.Fatalf("%s %d %q %s", n, v, reason, def)
+	}
+	d, err := workflowdef.Parse(def)
+	must(t, err)
+	var got []string
+	for _, tr := range d.Transitions {
+		got = append(got, strings.Join(tr.From, "+")+">"+tr.To)
+	}
+	// Encode canonicalises the rule order, so compare the set.
+	sort.Strings(got)
+	if d.Initial != "open" || strings.Join(d.Final, ",") != "done" ||
+		strings.Join(got, " ") != "*>stopped active>done open>active stopped>open" {
+		t.Fatalf("definition %s", def)
+	}
+}
+
+func TestWorkflowPseudoInitial(t *testing.T) {
+	out := `{"workflow":{"name":"w","version":3,"initial":"$previous","states":{},"transitions":[]}}`
+	bin, _ := fakeRig(t, out, "", 0)
+	n, v, def, reason, err := Runner{Bin: bin, Repo: "/r"}.Workflow(context.Background())
+	if err != nil || n != "w" || v != 3 || def != nil || reason == "" {
+		t.Fatalf("%q %d %s %q %v", n, v, def, reason, err)
+	}
+}
+
+func TestWorkflowDropsPseudoFinalState(t *testing.T) {
+	out := `{"workflow":{"name":"w","version":1,"initial":"a","states":{"a":{"final":false},"$x":{"final":true}},"transitions":[{"from":["a"],"to":"a"}]}}`
+	bin, _ := fakeRig(t, out, "", 0)
+	_, _, def, reason, err := Runner{Bin: bin, Repo: "/r"}.Workflow(context.Background())
+	must(t, err)
+	if reason != "" || strings.Contains(string(def), "$") || !strings.Contains(string(def), `"final":[]`) {
+		t.Fatalf("%q %s", reason, def)
 	}
 }
