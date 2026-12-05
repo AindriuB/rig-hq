@@ -92,6 +92,7 @@ are `application/problem+json` with a stable `code`.
 | `GET /v1/tasks`, `/v1/tasks/{id}`, `/v1/tasks/{id}/events` | `rig.read` |
 | `GET /v1/summary` | `rig.read` |
 | `GET /v1/metrics/flow`, `/v1/metrics/flow/states` | `rig.read` |
+| `GET /v1/workflows` | `rig.read` |
 | `GET /v1/teams`, `/v1/developers`, `/v1/repos` | `rig.read` |
 
 Reads are limited to the caller's teams; a task outside them answers 404. A
@@ -122,6 +123,32 @@ An ingest batch may touch at most 256 distinct task logs; more is a 413
 server-sent events, starting live at the feed head. Each frame's `id` is the feed
 cursor; reconnect with `Last-Event-ID` to resume without gaps, on any node. A
 stream ends after at most 15 minutes and on server shutdown.
+
+## Workflows
+
+`GET /v1/workflows` needs `rig.read` and is scoped to the caller's teams. For
+each workflow name it returns the reported `version` (null when no task
+recorded one), the `states` with their current task counts and `final` flags,
+and the `edges` with transition counts.
+
+Without a stored definition the graph is what was observed: only states and
+edges that tasks have been in or taken appear, and `final` comes from the
+`final_states` configuration.
+
+With a stored definition, chosen by the reported version, the response adds
+`initial` and the graph is the declared one:
+
+- A transition that only a wildcard rule allows is reported with `from` `*`,
+  and an explicit rule wins over a wildcard for the same traffic.
+- Declared states and edges nobody used yet appear with count 0.
+- `final` comes from the definition, not from `final_states`.
+
+A stored definition that no longer parses is ignored and the graph falls back
+to the observed one.
+
+The definition is stored per realm, workflow name and version. The last writer
+wins, so clones that edit a workflow without bumping its version overwrite each
+other's definition.
 
 ## Flow metrics
 
@@ -247,6 +274,17 @@ when the label came from the flag or `RIGHQ_RELAY_ENVIRONMENT`; a label from
 the config file or the hostname is not written, so editing the config file
 takes effect on the running service without a reinstall.
 
+**Workflow definition.** Once per start the relay runs
+`rig workflow show --json`, and sends the workflow name, version and declared
+definition (`initial`, `transitions`, final states) in the ingest envelope's
+`source.workflow`. rig's `$` pseudo-states, such as `$previous`, are left out.
+It logs `workflow ... definition=sent`, or `definition=none reason=...` when
+rig gives no usable definition. A missing or unusable definition never stops
+the relay; only a missing workflow name or version does. rig-hq drops an
+invalid definition with a warning and still commits the events. When one event
+fits a batch only without the definition, it goes alone in a batch without it
+and the relay logs a warning with `definition=none`.
+
 Installing again for the same clone replaces the service with the new settings
 and restarts it, and switching between loop and timer mode removes the other
 mode's files. `rig-relay uninstall --repo DIR` stops and removes the service
@@ -285,6 +323,19 @@ finishes, which takes longer on a large events table. Run it in a quiet period.
 
 Ingest now commits each batch in one transaction. After deploying this build,
 run `rig-hq admin reproject` once.
+
+## Upgrading to 0.5.0
+
+**Upgrade rig-hq before the relays.** A 0.5.0 relay sends a
+`source.workflow.definition` member, and an older rig-hq refuses the whole
+batch with 400 `MALFORMED_BODY`, which stops the relay. Deploy the server
+first, then the relays. Older relays keep working against 0.5.0; they just
+send no definition.
+
+`serve` and `migrate` apply migration 0010, which creates one small table,
+`workflow_definitions`. It locks neither `events` nor `tasks`. No
+`admin reproject` is needed. A definition appears on `/v1/workflows` only after
+each relay has restarted on the new version.
 
 ## Install / releases
 
