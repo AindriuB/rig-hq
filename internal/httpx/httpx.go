@@ -225,15 +225,20 @@ var (
 )
 
 // DecodeBody reads at most max bytes of JSON into v, rejecting unknown fields
-// and trailing data. An empty body is accepted when allowEmpty. It writes
-// nothing to w and returns only nil or one of the Err* sentinels.
+// and trailing data. An empty body is accepted when allowEmpty; any other
+// body must be a JSON object, so null, arrays and scalars are rejected. It
+// writes nothing to w and returns only nil or one of the Err* sentinels.
 func DecodeBody(w http.ResponseWriter, r *http.Request, max int64, allowEmpty bool, v any) error {
 	b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, max))
 	if err != nil {
 		return ErrBodyUnreadable
 	}
-	if allowEmpty && len(bytes.TrimSpace(b)) == 0 {
+	trimmed := bytes.TrimSpace(b)
+	if allowEmpty && len(trimmed) == 0 {
 		return nil
+	}
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return ErrBodyShape
 	}
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.DisallowUnknownFields()

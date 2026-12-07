@@ -218,3 +218,50 @@ func TestNotFound(t *testing.T) {
 }
 
 func discard() *slog.Logger { return slog.New(slog.DiscardHandler) }
+
+func TestDecodeBody(t *testing.T) {
+	type target struct {
+		Team string `json:"team"`
+	}
+	const max = 64
+	cases := []struct {
+		name       string
+		body       string
+		allowEmpty bool
+		want       error
+		wantTeam   string
+	}{
+		{"valid", `{"team":"a"}`, false, nil, "a"},
+		{"valid trailing whitespace", "{\"team\":\"a\"} \n", false, nil, "a"},
+		{"over max", `{"team":"` + strings.Repeat("a", max) + `"}`, false, ErrBodyUnreadable, ""},
+		{"empty allowed", "", true, nil, ""},
+		{"whitespace allowed", " \n\t", true, nil, ""},
+		{"empty not allowed", "", false, ErrBodyShape, ""},
+		{"whitespace not allowed", " \n", false, ErrBodyShape, ""},
+		{"unknown field", `{"team":"a","x":1}`, false, ErrBodyShape, ""},
+		{"malformed", `{"team":`, false, ErrBodyShape, ""},
+		{"null", `null`, false, ErrBodyShape, ""},
+		{"null padded", " null ", true, ErrBodyShape, ""},
+		{"array", `[]`, false, ErrBodyShape, ""},
+		{"scalar", `"a"`, false, ErrBodyShape, ""},
+		{"trailing object", `{}{}`, false, ErrBodyTrailing, ""},
+		{"trailing junk", `{"team":"a"} x`, false, ErrBodyTrailing, ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(c.body))
+			var v target
+			err := DecodeBody(w, r, max, c.allowEmpty, &v)
+			if !errors.Is(err, c.want) || (c.want == nil && err != nil) {
+				t.Fatalf("err = %v, want %v", err, c.want)
+			}
+			if c.want == nil && v.Team != c.wantTeam {
+				t.Fatalf("team = %q, want %q", v.Team, c.wantTeam)
+			}
+			if w.Body.Len() != 0 {
+				t.Fatalf("wrote to w: %q", w.Body.String())
+			}
+		})
+	}
+}
