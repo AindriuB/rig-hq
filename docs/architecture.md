@@ -13,6 +13,7 @@ rig-hq is an optional team view over rig's per-task event logs. The full spec, i
 | ingest and projection | `internal/ingest`, `internal/projection` | n/a | Verbatim idempotent event store and folded task state, including `task_transitions` (with `started_at`, `closed_at`) and `task_counters`. |
 | Postgres store | `internal/store/postgres` | 5432 | The only database; events in jsonb plus typed projection tables. |
 | admin | `internal/admin` | n/a | Teams, membership, repo-to-team mapping, builtin tokens. |
+| team names | `internal/teamname` | n/a | `Valid`, the team-name check (`^[a-z0-9][a-z0-9-]{0,62}$`) shared by the CLI-only `internal/admin` and the HTTP packages, so HTTP packages need not import `admin`. |
 
 ## Repository topology
 
