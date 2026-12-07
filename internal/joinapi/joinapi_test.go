@@ -108,7 +108,8 @@ func TestScopeRequired(t *testing.T) {
 func TestInvalidAndUnknown(t *testing.T) {
 	_, h := server(t)
 	for _, b := range []string{`{`, `{"team":"core","x":1}`, `{"team":"Bad Name"}`, `{}`,
-		`{"team":"core"}{"team":"core"}`, `{"team":"` + strings.Repeat("a", 5000) + `"}`} {
+		`{"team":"core"}{"team":"core"}`, `{"team":"` + strings.Repeat("a", 5000) + `"}`,
+			`{"team":"core"}` + strings.Repeat(" ", 5000)} {
 		code, m := post(h, "ann", b)
 		if code != 422 || m["code"] != "INVALID_JOIN_REQUEST" {
 			t.Fatalf("%.30s: %d %v", b, code, m)
