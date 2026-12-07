@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // Registration outcomes and visibility states.
@@ -84,7 +85,8 @@ func (s *Store) RegisterRepo(ctx context.Context, realm int64, in RegisterInput)
 
 	var reg Registration
 	if member {
-		tag, err := tx.Exec(ctx, `insert into team_repos (realm_id, team, repo_key)
+		var tag pgconn.CommandTag
+		tag, err = tx.Exec(ctx, `insert into team_repos (realm_id, team, repo_key)
 			values ($1,$2,$3) on conflict do nothing`, realm, in.Team, in.RepoKey)
 		if err != nil {
 			return Registration{}, fmt.Errorf("register repo: %w", err)

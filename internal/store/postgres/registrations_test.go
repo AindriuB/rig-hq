@@ -4,6 +4,7 @@ import (
 	"errors"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/AindriuB/rig-hq/internal/store/postgres"
 	"github.com/AindriuB/rig-hq/internal/store/postgres/pgtest"
@@ -13,6 +14,12 @@ import (
 // regSetup returns a migrated store with teams a (member ann) and b, and a
 // counter over repo_registrations rows matching a where clause.
 func regSetup(t *testing.T) (*postgres.Store, func(where string) int) {
+	t.Helper()
+	s, _, count := regSetupDSN(t)
+	return s, count
+}
+
+func regSetupDSN(t *testing.T) (*postgres.Store, string, func(where string) int) {
 	t.Helper()
 	dsn := pgtest.DSN(t)
 	s := pgtest.Open(t, dsn)
@@ -39,7 +46,7 @@ func regSetup(t *testing.T) (*postgres.Store, func(where string) int) {
 	if err := s.AddMember(ctx, 1, "a", "ann"); err != nil {
 		t.Fatal(err)
 	}
-	return s, count
+	return s, dsn, count
 }
 
 func regTeams(t *testing.T, s *postgres.Store, team string) []string {
@@ -63,6 +70,44 @@ func TestRepoRegistrationMemberMaps(t *testing.T) {
 		t.Fatalf("%+v %v", again, err)
 	}
 	if n := count("true"); n != 1 {
+		t.Fatalf("rows %d", n)
+	}
+}
+
+// A concurrent mapper that commits between the pre-check and the insert makes
+// the member call already_mapped with no audit row.
+func TestRepoRegistrationMemberRaceAlreadyMapped(t *testing.T) {
+	s, dsn, count := regSetupDSN(t)
+	c, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close(ctx)
+	tx, err := c.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, `insert into team_repos (realm_id, team, repo_key) values (1,'a','h/x')`); err != nil {
+		t.Fatal(err)
+	}
+	type res struct {
+		r   postgres.Registration
+		err error
+	}
+	done := make(chan res, 1)
+	go func() {
+		r, err := s.RegisterRepo(ctx, 1, postgres.RegisterInput{Team: "a", RepoKey: "h/x", Subject: "ann"})
+		done <- res{r, err}
+	}()
+	time.Sleep(500 * time.Millisecond) // let the call reach the blocked insert
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got := <-done
+	if got.err != nil || got.r.Outcome != postgres.OutcomeAlreadyMapped {
+		t.Fatalf("%+v %v", got.r, got.err)
+	}
+	if n := count("true"); n != 0 {
 		t.Fatalf("rows %d", n)
 	}
 }
