@@ -102,6 +102,7 @@ are `application/problem+json` with a stable `code`.
 | `GET /v1/teams`, `/v1/developers`, `/v1/repos` | `rig.read` |
 | `GET /v1/me` | `rig.read` |
 | `POST /v1/repo-registrations` | `rig.repos:register` |
+| `POST /v1/join-requests` | `rig.teams:join` |
 
 Reads are limited to the caller's teams; a task outside them answers 404. A
 query parameter that is present but empty is a 400 `INVALID_PARAMETER`. A
@@ -134,6 +135,12 @@ at once (201) when the caller is a member of the team. Otherwise it records a
 request (202) and returns the command an admin runs:
 `rig-hq admin repo approve TEAM KEY`. Approval takes effect at once, with no
 relay reinstall. Ingesting events never maps a repo.
+`POST /v1/join-requests` with `{"team": NAME}` records a pending request to join
+a team (202; 200 when already a member). It grants nothing: the request shows in
+`join_requests` on `GET /v1/me` until an admin decides it. Admins list pending
+requests with `rig-hq admin join pending` and `rig-hq admin repo pending`, and
+decide them with `rig-hq admin join approve|reject TEAM SUBJECT` and
+`rig-hq admin repo approve|reject TEAM KEY`.
 
 `GET /v1/events/stream` sends the same visible events as `GET /v1/events` as
 server-sent events, starting live at the feed head. Each frame's `id` is the feed
