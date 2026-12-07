@@ -6,14 +6,14 @@ Agreed 2026-11-28. This is the durable spec the planner reads. Every item under 
 
 rig (`github.com/AindriuB/rig`) is a harness-agnostic CLI for a branch-per-task agentic workflow. Each task is an append-only event log, stored locally as git refs in each developer's clone. Nothing outside that clone sees it.
 
-rig-hq is an optional, self-hosted, read-only team view. Every developer's rig pushes its event logs to one server, so a scrum master or project manager can see what each developer and their agent swarms are working on, and what is in flight, blocked or stale.
+rig-hq is an optional, self-hosted team view. Task state is read-only here; the only human writes are a few narrow, audited ones (see API). Every developer's rig pushes its event logs to one server, so a scrum master or project manager can see what each developer and their agent swarms are working on, and what is in flight, blocked or stale.
 
 Two usage modes, both supported:
 
 1. Beside Jira. A product owner or tech lead creates Jira issues and developers start the loop from them. rig already links a task to a tracker issue (`external`). The breakdown into designs, sub-tasks and findings lives in rig and shows in rig-hq.
 2. Instead of Jira. Planning and tracking happen entirely in rig and are viewed in rig-hq.
 
-This repo is the REST API only. A dashboard UI is a separate, later project that consumes the API. The API offers no human writes in any planned version: the only writer is rig, through the relay.
+This repo is the REST API only. A dashboard UI is a separate, later project that consumes the API. Task state has one writer: rig, through the relay. The API also accepts a few narrowly scoped, audited writes from authenticated developers (join requests, repo registrations, advisory notices; see API), which never change task state.
 
 ## Repositories
 
@@ -58,9 +58,25 @@ Versioned under `/v1`, described by OpenAPI, served at `/openapi.json`.
 | `GET /v1/teams`, `/v1/developers`, `/v1/repos` | Org model listings. | `rig.read` |
 | `GET /v1/metrics/flow` | Flow metrics of tasks closed in a half-open window (default 30 days, at most 366): throughput, cycle time, lead time, time in state; `group_by` team, repo or developer; `bucket` day or week. | `rig.read` |
 | `GET /v1/metrics/flow/states` | Snapshot of open work: per non-final state, count and age percentiles. | `rig.read` |
+| `GET /v1/me` | The caller's subject, realm, scopes, teams and pending join requests; `?repo=KEY` adds a visibility state. | `rig.read` |
+| `POST /v1/join-requests` | Ask to join a team; stored pending until an admin approves. | `rig.teams:join` |
+| `POST /v1/repo-registrations` | A team member maps a repo; anyone else creates a pending request. | `rig.repos:register` |
+| `POST /v1/notices` | Publish an advisory notice to teams. | `rig.notices:write` |
+| `GET /v1/notices?since=` | Notices addressed to the caller's teams. | `rig.read` |
+| `POST /v1/notices/{id}/ack` | Acknowledge a visible notice. | `rig.read` |
 | `/healthz`, `/readyz`, `/metrics`, `/openapi.json` | Ops. Unauthenticated. `/metrics` is Prometheus. | none |
 
-Decided: the ingest path is `/v1/events`, not `/v1/ingest`. Read results are scoped to the caller's teams unless the caller holds org-wide read. Org-wide read is `rig.read` together with `rig.read:org` (or `rig.admin`); `rig.read:org` alone grants nothing. Admin is CLI only in v1 (`rig-hq admin`: teams, membership, repo-to-team mapping, builtin tokens); there is no admin HTTP.
+Decided: the ingest path is `/v1/events`, not `/v1/ingest`. Read results are scoped to the caller's teams unless the caller holds org-wide read. Org-wide read is `rig.read` together with `rig.read:org` (or `rig.admin`); `rig.read:org` alone grants nothing. Admin is CLI only (`rig-hq admin`: teams, membership, repo-to-team mapping, builtin tokens, `repo pending`, `repo approve TEAM KEY`, `repo reject TEAM KEY`, `join pending`, `join approve TEAM SUBJECT`, `join reject TEAM SUBJECT`); there is no admin HTTP.
+
+Amended write rule (approved; it replaces "the API has no human write path"):
+
+- Task state is still written only by folding ingested events. No new route changes task state, the events table, the feed or the SSE stream.
+- The API accepts a human write only on a route with its own narrow scope. The route takes realm and identity from the token and records who did it and when.
+- Admin (teams, membership, tokens, mapping, and approving or rejecting repo registrations and join requests) stays CLI only.
+- A pending repo registration or join request grants no visibility. Only `team_repos` and `team_members`, written by a member's registration or an admin, grant it.
+- A notice is advisory: never a lock, approval or workflow transition.
+
+`rig.teams:join` is its own scope so that `rig.read`, held by dashboards and CI readers, cannot create audit rows, and so an operator can grant it without `rig.repos:register`. None of the three new scopes widens reads, and no read route accepts them in place of `rig.read`.
 
 ## Org model
 
@@ -77,7 +93,7 @@ rig-hq is an OAuth2 resource server. Two modes sit behind one principal model (s
 | `oidc` | Validates JWTs from any standard issuer via discovery and JWKS. Accepted audiences and client IDs are configurable. Authorization comes from the `scope` claim, falling back to `scp` when `scope` is absent (`rig.events:write`, `rig.read`, `rig.admin`). Either claim may be a space-separated string or an array of strings. Team membership is held in rig-hq (admin CLI), not read from tokens. A configurable groups claim is a later option. |
 | `builtin` | The out-of-the-box default, because cost data will later be commercially sensitive. rig-hq issues personal access tokens, stored hashed, scoped and expiring, managed by `rig-hq admin token create\|list\|revoke`. |
 
-Scopes: `rig.events:write`, `rig.read`, `rig.read:org`, `rig.cost:read`, `rig.admin`. `rig.cost:read` guards money and is never implied by a read scope; token counts are not money and stay visible under `rig.read`. No route uses it yet (decided for 0.2.0, DECISIONS.md, 2026-11-29).
+Scopes: `rig.events:write`, `rig.read`, `rig.read:org`, `rig.cost:read`, `rig.admin`, `rig.repos:register` (map a repo or request its mapping), `rig.teams:join` (ask to join a team), `rig.notices:write` (publish a notice). `rig.cost:read` guards money and is never implied by a read scope; token counts are not money and stay visible under `rig.read`. No route uses it yet (decided for 0.2.0, DECISIONS.md, 2026-11-29).
 
 There is no anonymous access in any mode. Production guidance requires TLS.
 
@@ -144,3 +160,4 @@ Token spend and developer time are the same shape from different sources. Pricin
 3. Whether `rig-relay` later folds into rig as `rig sync`.
 4. How rig's own `docs/plan`, kept untracked on whichever machine maintains rig, records the rig-side change.
 5. How the relay is deployed per developer: manual, a systemd/launchd unit, or a rig queued hook. Partly answered in 0.2.0: `rig-relay install` writes a systemd user unit (Linux) or a LaunchAgent (macOS) per clone; a rig queued hook is still open.
+6. Notices: whether a notice may be sent to a team the sender does not belong to, and what key identifies an acknowledgement.

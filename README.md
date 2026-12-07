@@ -56,8 +56,8 @@ Manage them with:
     rig-hq admin token list
     rig-hq admin token revoke ID
 
-Scopes are `rig.events:write`, `rig.read`, `rig.read:org`, `rig.cost:read` and
-`rig.admin`:
+Scopes are `rig.events:write`, `rig.read`, `rig.read:org`, `rig.cost:read`,
+`rig.admin`, `rig.repos:register`, `rig.teams:join` and `rig.notices:write`:
 
 - `rig.read` reads every `GET` route, limited to the caller's teams.
 - `rig.read:org` widens that to every team, but only together with `rig.read`;
@@ -66,6 +66,12 @@ Scopes are `rig.events:write`, `rig.read`, `rig.read:org`, `rig.cost:read` and
   or any other scope. No route uses it yet, because there are no cost endpoints
   (see Usage and cost). Token counts are not money and stay visible under
   `rig.read`.
+- `rig.repos:register` guards mapping a repo to a team (a non-member creates a
+  pending request instead).
+- `rig.teams:join` guards asking to join a team; the request stays pending until
+  an admin approves it.
+- `rig.notices:write` guards publishing an advisory notice to teams.
+  None of the three widens reads.
 
 `--ttl` takes
 `<n>d` or a Go duration; the default is 90 days and the maximum 366 days.
