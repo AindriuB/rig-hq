@@ -4,12 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"regexp"
 	"unicode"
 
 	"github.com/AindriuB/rig-hq/internal/auth"
 	"github.com/AindriuB/rig-hq/internal/repokey"
 	"github.com/AindriuB/rig-hq/internal/store/postgres"
+	"github.com/AindriuB/rig-hq/internal/teamname"
 )
 
 // OrgStore is the part of the Postgres store that org management needs.
@@ -23,15 +23,8 @@ type OrgStore interface {
 	ListTeams(ctx context.Context, realm int64, only []string) ([]postgres.Team, error)
 }
 
-var teamNameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
-
 // ValidTeamName checks name against ^[a-z0-9][a-z0-9-]{0,62}$.
-func ValidTeamName(name string) error {
-	if !teamNameRE.MatchString(name) {
-		return fmt.Errorf("invalid team name %q: want lower-case letters, digits and '-', 1-63 characters, not starting with '-'", name)
-	}
-	return nil
-}
+func ValidTeamName(name string) error { return teamname.Valid(name) }
 
 // ValidSubject checks a subject is 1-256 bytes with no control characters.
 func ValidSubject(s string) error {

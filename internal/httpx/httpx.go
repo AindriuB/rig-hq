@@ -216,3 +216,32 @@ func StoreError(w http.ResponseWriter, log *slog.Logger, err error) {
 var NotFound http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 	Problem(w, http.StatusNotFound, "NOT_FOUND", "not found", nil)
 })
+
+// Errors returned by DecodeBody; callers map them to their own detail text.
+var (
+	ErrBodyUnreadable = errors.New("body unreadable or too large")
+	ErrBodyShape      = errors.New("body is not a valid JSON object of the expected shape")
+	ErrBodyTrailing   = errors.New("trailing data after body")
+)
+
+// DecodeBody reads at most max bytes of JSON into v, rejecting unknown fields
+// and trailing data. An empty body is accepted when allowEmpty. It writes
+// nothing to w and returns only nil or one of the Err* sentinels.
+func DecodeBody(w http.ResponseWriter, r *http.Request, max int64, allowEmpty bool, v any) error {
+	b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, max))
+	if err != nil {
+		return ErrBodyUnreadable
+	}
+	if allowEmpty && len(bytes.TrimSpace(b)) == 0 {
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		return ErrBodyShape
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return ErrBodyTrailing
+	}
+	return nil
+}
