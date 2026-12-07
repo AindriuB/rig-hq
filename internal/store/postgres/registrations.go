@@ -250,6 +250,6 @@ func (s *Store) RejectRegistration(ctx context.Context, realm int64, team, repoK
 	if err != nil {
 		return Registration{}, fmt.Errorf("reject registration: %w", err)
 	}
-	reg.Outcome = "rejected"
+	reg.Outcome = OutcomeRejected
 	return reg, nil
 }
