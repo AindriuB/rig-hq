@@ -26,6 +26,7 @@ import (
 	"github.com/AindriuB/rig-hq/internal/feedapi"
 	"github.com/AindriuB/rig-hq/internal/httpx"
 	"github.com/AindriuB/rig-hq/internal/ingest"
+	"github.com/AindriuB/rig-hq/internal/joinapi"
 	"github.com/AindriuB/rig-hq/internal/meapi"
 	"github.com/AindriuB/rig-hq/internal/metricsapi"
 	"github.com/AindriuB/rig-hq/internal/orgapi"
@@ -56,6 +57,11 @@ commands:
   admin repo map TEAM KEY
   admin repo unmap TEAM KEY
   admin repo approve TEAM KEY
+  admin repo reject TEAM KEY
+  admin repo pending
+  admin join pending
+  admin join approve TEAM SUBJECT
+  admin join reject TEAM SUBJECT
                          manage teams, members and repo mapping (all accept --config FILE)
   admin reproject [--repo KEY]
                          refold every task log (accepts --config FILE)
@@ -191,6 +197,7 @@ func serve(ctx context.Context, args []string, getenv func(string) string, stder
 	routes = append(routes, metricsapi.Routes(metricsapi.Deps{Store: st, Log: log, Now: time.Now, FinalStates: cfg.FinalStates})...)
 	routes = append(routes, workflowapi.Routes(workflowapi.Deps{Store: st, Log: log, FinalStates: cfg.FinalStates})...)
 	routes = append(routes, meapi.Routes(meapi.Deps{Store: st, Log: log})...)
+	routes = append(routes, joinapi.Routes(joinapi.Deps{Store: st, Log: log})...)
 	routes = append(routes, feedapi.Routes(feedapi.Deps{Store: st, Log: log})...)
 	routes = append(routes, feedapi.StreamRoutes(feedapi.StreamDeps{Store: st, Wake: listener, Log: log})...)
 	for i := range routes {
@@ -255,7 +262,7 @@ func (l *listFlag) String() string     { return strings.Join(*l, ",") }
 func (l *listFlag) Set(v string) error { *l = append(*l, v); return nil }
 
 func adminCmd(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) int {
-	if len(args) >= 1 && (args[0] == "team" || args[0] == "member" || args[0] == "repo") {
+	if len(args) >= 1 && (args[0] == "team" || args[0] == "member" || args[0] == "repo" || args[0] == "join") {
 		return adminOrg(ctx, args, getenv, stdout, stderr)
 	}
 	if len(args) >= 1 && args[0] == "reproject" {
@@ -385,6 +392,7 @@ func adminReproject(ctx context.Context, args []string, getenv func(string) stri
 var orgArgs = map[string]int{
 	"team create": 1, "team delete": 1, "team list": 0, "team show": 1,
 	"member add": 2, "member remove": 2, "repo map": 2, "repo unmap": 2, "repo approve": 2,
+	"repo reject": 2, "repo pending": 0, "join pending": 0, "join approve": 2, "join reject": 2,
 }
 
 func adminOrg(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) int {
@@ -410,8 +418,13 @@ func adminOrg(ctx context.Context, args []string, getenv func(string) string, st
 		fmt.Fprintf(stderr, "rig-hq: %s\n", redact(err.Error(), cfg.DatabaseURL))
 		return 1
 	}
-	if name == "repo approve" {
+	switch name {
+	case "repo approve", "repo reject":
 		if err := admin.ValidApproval(pos[0], pos[1]); err != nil {
+			return fail(err)
+		}
+	case "join approve", "join reject":
+		if err := admin.ValidJoinDecision(pos[0], pos[1]); err != nil {
 			return fail(err)
 		}
 	}
@@ -463,6 +476,32 @@ func adminOrg(ctx context.Context, args []string, getenv func(string) string, st
 	case "repo approve":
 		if err = admin.ApproveRegistration(ctx, st, pos[0], pos[1]); err == nil {
 			fmt.Fprintf(stdout, "approved %s for %s\n", pos[1], pos[0])
+		}
+	case "repo reject":
+		if err = admin.RejectRegistration(ctx, st, pos[0], pos[1]); err == nil {
+			fmt.Fprintf(stdout, "rejected %s for %s\n", pos[1], pos[0])
+		}
+	case "repo pending":
+		var rs []postgres.Registration
+		if rs, err = admin.PendingRegistrations(ctx, st); err == nil {
+			for _, r := range rs {
+				fmt.Fprintf(stdout, "%d\t%s\t%s\t%s\t%s\n", r.ID, r.Team, r.RepoKey, r.RequestedBy, r.RequestedAt.UTC().Format(time.RFC3339))
+			}
+		}
+	case "join pending":
+		var js []postgres.JoinRequest
+		if js, err = admin.PendingJoins(ctx, st); err == nil {
+			for _, j := range js {
+				fmt.Fprintf(stdout, "%d\t%s\t%s\t%s\n", j.ID, j.Team, j.RequestedBy, j.RequestedAt.UTC().Format(time.RFC3339))
+			}
+		}
+	case "join approve":
+		if err = admin.ApproveJoin(ctx, st, pos[0], pos[1]); err == nil {
+			fmt.Fprintf(stdout, "approved %s for %s\n", pos[1], pos[0])
+		}
+	case "join reject":
+		if err = admin.RejectJoin(ctx, st, pos[0], pos[1]); err == nil {
+			fmt.Fprintf(stdout, "rejected %s for %s\n", pos[1], pos[0])
 		}
 	case "repo unmap":
 		if err = admin.UnmapRepo(ctx, st, pos[0], pos[1]); err == nil {

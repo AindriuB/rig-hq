@@ -14,6 +14,7 @@ import (
 	"github.com/AindriuB/rig-hq/internal/api"
 	"github.com/AindriuB/rig-hq/internal/feedapi"
 	"github.com/AindriuB/rig-hq/internal/ingest"
+	"github.com/AindriuB/rig-hq/internal/joinapi"
 	"github.com/AindriuB/rig-hq/internal/meapi"
 	"github.com/AindriuB/rig-hq/internal/metricsapi"
 	"github.com/AindriuB/rig-hq/internal/orgapi"
@@ -242,6 +243,7 @@ func routePatterns() []string {
 		patterns(workflowapi.Routes(workflowapi.Deps{})),
 		patterns(feedapi.StreamRoutes(feedapi.StreamDeps{})),
 		patterns(meapi.Routes(meapi.Deps{})),
+		patterns(joinapi.Routes(joinapi.Deps{})),
 	} {
 		out = append(out, rs...)
 	}
@@ -313,6 +315,16 @@ func TestOpenAPIDecisions(t *testing.T) {
 	}
 	if _, ok := schemas["RepoRegistrationPending"].(map[string]any)["properties"].(map[string]any)["approve_command"]; !ok {
 		t.Errorf("202 body lacks approve_command")
+	}
+	joinOK := resp("/v1/join-requests", "post", "202")["content"].(map[string]any)["application/json"].(map[string]any)["schema"].(map[string]any)["$ref"]
+	if joinOK != "#/components/schemas/JoinRequestPending" {
+		t.Errorf("join 202 schema ref %v", joinOK)
+	}
+	if _, ok := schemas["JoinRequestPending"].(map[string]any)["properties"].(map[string]any)["approve_command"]; !ok {
+		t.Errorf("join 202 body lacks approve_command")
+	}
+	if _, ok := schemas["Me"].(map[string]any)["properties"].(map[string]any)["join_requests"]; !ok {
+		t.Errorf("/v1/me lacks join_requests")
 	}
 	st := schemas["Me"].(map[string]any)["properties"].(map[string]any)["repo"].(map[string]any)["properties"].(map[string]any)["state"].(map[string]any)["enum"].([]any)
 	var gotStates []string
