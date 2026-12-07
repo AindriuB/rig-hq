@@ -33,7 +33,8 @@ func TestNoticeMigrationAndPublish(t *testing.T) {
 		t.Fatalf("notice: %+v", n)
 	}
 	got, err := s.ListNotices(ctx, 1, nil, "x", 0, 10)
-	if err != nil || len(got) != 1 || got[0].SubjectDependency != "sdk" || got[0].SubjectRepo != "" {
+	if err != nil || len(got) != 1 || got[0].SubjectDependency != "sdk" || got[0].SubjectRepo != "" ||
+		!reflect.DeepEqual(got[0].Audience, []string{"a", "b"}) {
 		t.Fatalf("list: %+v %v", got, err)
 	}
 }
