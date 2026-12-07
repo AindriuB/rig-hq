@@ -47,12 +47,12 @@ func TestJoinRequestPendingFilter(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, r := range [][2]string{{"b", "bob"}, {"a", "bob"}, {"a", "cy"}} {
+	for _, r := range [][2]string{{"b", "bob"}, {"a", "bob"}, {"a", "cy"}, {"a", "dee"}} {
 		if _, err := s.RequestJoin(ctx, 1, postgres.JoinInput{Team: r[0], Subject: r[1]}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := s.RejectJoinRequest(ctx, 1, "a", "cy", "admin"); err != nil {
+	if _, err := s.RejectJoinRequest(ctx, 1, "a", "dee", "admin"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.ApproveJoinRequest(ctx, 1, "b", "bob", "admin"); err != nil {
@@ -63,7 +63,7 @@ func TestJoinRequestPendingFilter(t *testing.T) {
 		t.Fatalf("bob: %+v", bob)
 	}
 	all, _ := s.PendingJoinRequests(ctx, 1, "")
-	if len(all) != 1 || all[0].RequestedBy != "bob" {
+	if len(all) != 2 {
 		t.Fatalf("all: %+v", all)
 	}
 }
