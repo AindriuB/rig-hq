@@ -1912,6 +1912,120 @@
           }
         }
       }
+    },
+    "/v1/join-requests": {
+      "post": {
+        "summary": "Ask to join a team",
+        "description": "Requires scope `rig.teams:join`. Body: `{\"team\": NAME}` and nothing else, at most 4 KiB. The request is for the token's own subject and grants nothing: it stays pending until an admin runs `rig-hq admin join approve TEAM SUBJECT` (or rejects it), and the approval takes effect at once. A caller who is already a member gets 200. Repeating a pending request returns the same pending request (202). The caller's pending requests appear in `join_requests` on `GET /v1/me`.",
+        "tags": [
+          "me"
+        ],
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/JoinRequestBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The caller is already a member of the team. `state` is `member`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JoinRequestMember"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "A request is pending admin approval. `state` is `pending` and the body carries `approve_command` and `reject_command`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JoinRequestPending"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "`UNAUTHENTICATED` (no token) or `INVALID_TOKEN`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`INSUFFICIENT_SCOPE`: the token lacks `rig.teams:join`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "`TEAM_NOT_FOUND`: the team does not exist.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "`INVALID_JOIN_REQUEST`: the body is unreadable, over 4 KiB, not one JSON object with only `team`, or `team` is not a valid team name.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "`INTERNAL`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`STORE_UNAVAILABLE` or `AUTH_UNAVAILABLE`; retry after the `Retry-After` delay.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -2980,6 +3094,73 @@
           "approve_command": {
             "type": "string",
             "description": "The shell command an admin runs to approve the request."
+          }
+        }
+      },
+      "JoinRequestBody": {
+        "type": "object",
+        "required": [
+          "team"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "team": {
+            "type": "string"
+          }
+        }
+      },
+      "JoinRequestMember": {
+        "type": "object",
+        "required": [
+          "state",
+          "team"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "member"
+            ]
+          },
+          "team": {
+            "type": "string"
+          }
+        }
+      },
+      "JoinRequestPending": {
+        "type": "object",
+        "required": [
+          "state",
+          "team",
+          "id",
+          "requested_at",
+          "approve_command",
+          "reject_command"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "pending"
+            ]
+          },
+          "team": {
+            "type": "string"
+          },
+          "id": {
+            "type": "integer"
+          },
+          "requested_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "approve_command": {
+            "type": "string",
+            "description": "The shell command an admin runs to approve the request."
+          },
+          "reject_command": {
+            "type": "string",
+            "description": "The shell command an admin runs to reject the request."
           }
         }
       }
