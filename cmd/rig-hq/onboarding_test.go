@@ -86,6 +86,21 @@ func TestOnboardingNonMemberPendingThenApproved(t *testing.T) {
 	}
 }
 
+func TestOnboardingRegisterNeedsScope(t *testing.T) {
+	env := map[string]string{"RIGHQ_DATABASE_URL": pgtest.DSN(t)}
+	mustCLI(t, env, "admin", "team", "create", "t")
+	mustCLI(t, env, "admin", "member", "add", "t", "ann")
+	tok := mkToken(t, env, "ann", "rig.read")
+	base, _ := startServe(t, env)
+
+	if c, _, b := call(t, "POST", base+"/v1/repo-registrations", tok, `{"repo":"`+onbRepo+`","team":"t"}`); c != 403 {
+		t.Fatalf("register without scope: %d %s", c, b)
+	}
+	if s := repoState(t, base, tok); s != "not_registered" {
+		t.Fatalf("state: %s", s)
+	}
+}
+
 func TestApproveCLIExitCodes(t *testing.T) {
 	env := map[string]string{"RIGHQ_DATABASE_URL": pgtest.DSN(t)}
 	mustCLI(t, env, "admin", "team", "create", "t")
