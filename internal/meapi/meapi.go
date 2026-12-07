@@ -4,23 +4,20 @@
 package meapi
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
-	"io"
 	"log/slog"
 	"net/http"
 	"slices"
 	"strings"
 
 	"github.com/AindriuB/rig-hq/internal/access"
-	"github.com/AindriuB/rig-hq/internal/admin"
 	"github.com/AindriuB/rig-hq/internal/api"
 	"github.com/AindriuB/rig-hq/internal/auth"
 	"github.com/AindriuB/rig-hq/internal/httpx"
 	"github.com/AindriuB/rig-hq/internal/repokey"
 	"github.com/AindriuB/rig-hq/internal/store/postgres"
+	"github.com/AindriuB/rig-hq/internal/teamname"
 )
 
 // MaxBody is the largest accepted registration body.
@@ -129,35 +126,26 @@ type regBody struct {
 	Team string `json:"team"`
 }
 
-// atEOF reports whether nothing but whitespace follows the decoded value;
-// dec.More() misses a stray } or ].
-func atEOF(dec *json.Decoder) bool {
-	_, err := dec.Token()
-	return err == io.EOF
-}
-
 func invalid(w http.ResponseWriter, detail string) {
 	httpx.Problem(w, http.StatusUnprocessableEntity, "INVALID_REGISTRATION", detail, nil)
 }
 
 func (h *handler) register(w http.ResponseWriter, r *http.Request) {
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxBody))
-	if err != nil {
-		invalid(w, "body unreadable or over 4 KiB")
-		return
-	}
 	var b regBody
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&b); err != nil || !atEOF(dec) {
-		invalid(w, "body must be one JSON object with only repo and team")
+	if err := httpx.DecodeBody(w, r, MaxBody, false, &b); err != nil {
+		switch {
+		case errors.Is(err, httpx.ErrBodyUnreadable):
+			invalid(w, "body unreadable or over 4 KiB")
+		default:
+			invalid(w, "body must be one JSON object with only repo and team")
+		}
 		return
 	}
 	if err := repokey.Valid(b.Repo); err != nil {
 		invalid(w, "repo: "+err.Error())
 		return
 	}
-	if err := admin.ValidTeamName(b.Team); err != nil {
+	if err := teamname.Valid(b.Team); err != nil {
 		invalid(w, "team: "+err.Error())
 		return
 	}
