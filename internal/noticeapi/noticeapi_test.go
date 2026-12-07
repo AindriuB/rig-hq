@@ -221,6 +221,10 @@ func TestPublishRules(t *testing.T) { // AC5
 		{"sdk", `{"title":"x","audience":["api"],"subject":{"repo":"not a key"}}`, "INVALID_NOTICE"},
 		{"sdk", `{"title":"x","body":"` + strings.Repeat("a", 8193) + `"}`, "INVALID_NOTICE"},
 		{"sdk", `not json`, "INVALID_NOTICE"},
+		{"sdk", `{"title":"` + strings.Repeat("a", 201) + `"}`, "INVALID_NOTICE"},
+		{"sdk", `{"title":"x","audience":[` + strings.TrimSuffix(strings.Repeat(`"api",`, 21), ",") + `]}`, "INVALID_NOTICE"},
+		{"sdk", `{"title":"x","subject":{"task":"` + strings.Repeat("a", 201) + `"}}`, "INVALID_NOTICE"},
+		{"sdk", `{"title":"x"}` + strings.Repeat(" ", 64<<10), "INVALID_NOTICE"},
 	}
 	for _, c := range cases {
 		code, m := do(t, h, c.tok, "POST", "/v1/notices", c.body)
@@ -240,5 +244,8 @@ func TestInboxParamsAndAckBody(t *testing.T) {
 	}
 	if code, m := do(t, h, "api", "POST", "/v1/notices/"+id+"/ack", `{"task":"t","extra":1}`); code != 422 {
 		t.Errorf("ack unknown field: %d %v", code, m)
+	}
+	if code, m := do(t, h, "api", "POST", "/v1/notices/"+id+"/ack", `{"task":"a\u0007b"}`); code != 422 || m["code"] != "INVALID_ACK" {
+		t.Errorf("ack control char: %d %v", code, m)
 	}
 }
