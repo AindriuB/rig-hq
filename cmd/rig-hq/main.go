@@ -29,6 +29,7 @@ import (
 	"github.com/AindriuB/rig-hq/internal/joinapi"
 	"github.com/AindriuB/rig-hq/internal/meapi"
 	"github.com/AindriuB/rig-hq/internal/metricsapi"
+	"github.com/AindriuB/rig-hq/internal/noticeapi"
 	"github.com/AindriuB/rig-hq/internal/orgapi"
 	"github.com/AindriuB/rig-hq/internal/projection"
 	"github.com/AindriuB/rig-hq/internal/store/postgres"
@@ -198,6 +199,7 @@ func serve(ctx context.Context, args []string, getenv func(string) string, stder
 	routes = append(routes, workflowapi.Routes(workflowapi.Deps{Store: st, Log: log, FinalStates: cfg.FinalStates})...)
 	routes = append(routes, meapi.Routes(meapi.Deps{Store: st, Log: log})...)
 	routes = append(routes, joinapi.Routes(joinapi.Deps{Store: st, Log: log})...)
+	routes = append(routes, noticeapi.Routes(noticeapi.Deps{Store: st, Log: log})...)
 	routes = append(routes, feedapi.Routes(feedapi.Deps{Store: st, Log: log})...)
 	routes = append(routes, feedapi.StreamRoutes(feedapi.StreamDeps{Store: st, Wake: listener, Log: log})...)
 	for i := range routes {

@@ -17,6 +17,7 @@ import (
 	"github.com/AindriuB/rig-hq/internal/joinapi"
 	"github.com/AindriuB/rig-hq/internal/meapi"
 	"github.com/AindriuB/rig-hq/internal/metricsapi"
+	"github.com/AindriuB/rig-hq/internal/noticeapi"
 	"github.com/AindriuB/rig-hq/internal/orgapi"
 	"github.com/AindriuB/rig-hq/internal/store/postgres/pgtest"
 	"github.com/AindriuB/rig-hq/internal/tasksapi"
@@ -244,6 +245,7 @@ func routePatterns() []string {
 		patterns(feedapi.StreamRoutes(feedapi.StreamDeps{})),
 		patterns(meapi.Routes(meapi.Deps{})),
 		patterns(joinapi.Routes(joinapi.Deps{})),
+		patterns(noticeapi.Routes(noticeapi.Deps{})),
 	} {
 		out = append(out, rs...)
 	}
@@ -334,6 +336,12 @@ func TestOpenAPIDecisions(t *testing.T) {
 	sort.Strings(gotStates)
 	if strings.Join(gotStates, ",") != "not_registered,pending,registered_empty,visible" {
 		t.Errorf("repo state enum %v", gotStates)
+	}
+	if s, _ := resp("/v1/notices", "get", "400")["description"].(string); !strings.Contains(s, "INVALID_PARAMETER") {
+		t.Errorf("GET /v1/notices 400: %q", s)
+	}
+	if s, _ := resp("/v1/notices/{id}/ack", "post", "404")["description"].(string); !strings.Contains(s, "NOT_FOUND") {
+		t.Errorf("ack 404: %q", s)
 	}
 	if s, _ := resp("/v1/events/stream", "get", "400")["description"].(string); !strings.Contains(s, "INVALID_PARAMETER") {
 		t.Errorf("GET /v1/events/stream 400: %q", s)

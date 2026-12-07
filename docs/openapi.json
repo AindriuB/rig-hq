@@ -2026,6 +2026,332 @@
           }
         }
       }
+    },
+    "/v1/notices": {
+      "post": {
+        "summary": "Publish a notice",
+        "description": "Requires scope `rig.notices:write`. A notice is advisory: it never changes task state and writes no events. The sender must belong to a team. `audience` lists the teams to address; when empty it defaults to the sender's only team, and a sender in several teams must name it. The sender need not belong to the audience teams (interim rule).",
+        "tags": [
+          "notices"
+        ],
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NoticeBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "The notice is stored.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoticePublished"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "`UNAUTHENTICATED` (no token) or `INVALID_TOKEN`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`INSUFFICIENT_SCOPE`: the token lacks `rig.notices:write`; or `NOT_A_TEAM_MEMBER`: the sender belongs to no team.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "`INVALID_NOTICE`: the body is unreadable, over 64 KiB, not one JSON object of the documented shape, or a field breaks its limit; `AUDIENCE_REQUIRED`: `audience` is empty and the sender is in several teams; `UNKNOWN_TEAM`: `audience` names a team that does not exist.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "`INTERNAL`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`STORE_UNAVAILABLE` or `AUTH_UNAVAILABLE`; retry after the `Retry-After` delay.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "summary": "Notice inbox",
+        "description": "Requires scope `rig.read`. Notices addressed to the caller's teams, oldest first, each with the caller's own `acked_at`. A notice is advisory. `since` is a client-held cursor: pass the `next_since` of the previous page; the server stores nothing per reader. Re-reading a page returns the same notices once each.",
+        "tags": [
+          "notices"
+        ],
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "since",
+            "in": "query",
+            "required": false,
+            "description": "Client-held cursor: the `pos` after which to read; absent or 0 starts from the beginning.",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "Page size.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 500,
+              "default": 100
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Notices after `since`, oldest first. `next_since` is the `pos` of the last item, or the request's `since` when the page is empty.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoticePage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Unknown parameter: `UNKNOWN_PARAMETER`. Present-but-empty value (`x=`), a `since` that is not a non-negative integer, or a bad `limit`: `INVALID_PARAMETER`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "`UNAUTHENTICATED` (no token) or `INVALID_TOKEN`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`INSUFFICIENT_SCOPE`: the token lacks `rig.read`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "`INTERNAL`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`STORE_UNAVAILABLE` or `AUTH_UNAVAILABLE`; retry after the `Retry-After` delay.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/notices/{id}/ack": {
+      "post": {
+        "summary": "Acknowledge a notice",
+        "description": "Requires scope `rig.notices:write` (not `rig.read`: an acknowledgement is a write), and the notice must be visible to the caller, otherwise 404. A notice is advisory; acknowledging it changes no task state. The acknowledgement is keyed by the token's subject and the notice, so repeating it returns 200 with the original `acked_at`. The body is optional: `{\"task\": REF}` records the task the reader linked it to.",
+        "tags": [
+          "notices"
+        ],
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Notice id.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NoticeAckBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Already acknowledged by this subject; `acked_at` is the first acknowledgement's time.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoticeAck"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "First acknowledgement by this subject.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoticeAck"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "`UNAUTHENTICATED` (no token) or `INVALID_TOKEN`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`INSUFFICIENT_SCOPE`: the token lacks `rig.notices:write`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "`NOT_FOUND`: the notice does not exist or is not addressed to a team the caller can see.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "`INVALID_ACK`: the body is unreadable, over 4 KiB, not a JSON object with only `task`, or `task` is over 4 KiB or has control characters.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "`INTERNAL`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`STORE_UNAVAILABLE` or `AUTH_UNAVAILABLE`; retry after the `Retry-After` delay.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -2033,7 +2359,7 @@
       "bearer": {
         "type": "http",
         "scheme": "bearer",
-        "description": "Bearer token with one or more scopes. rig.events:write posts events. rig.read reads every GET route, limited to the caller's teams. rig.read:org grants nothing alone; together with rig.read it widens reads to all teams. rig.admin reads all teams. rig.cost:read is reserved for future cost endpoints, is never implied by a read scope, and no route uses it yet. rig.repos:register registers a repo for a team."
+        "description": "Bearer token with one or more scopes. rig.events:write posts events. rig.read reads every GET route, limited to the caller's teams. rig.read:org grants nothing alone; together with rig.read it widens reads to all teams. rig.admin reads all teams. rig.cost:read is reserved for future cost endpoints, is never implied by a read scope, and no route uses it yet. rig.repos:register registers a repo for a team. rig.notices:write publishes and acknowledges advisory notices."
       }
     },
     "schemas": {
@@ -3161,6 +3487,181 @@
           "reject_command": {
             "type": "string",
             "description": "The shell command an admin runs to reject the request."
+          }
+        }
+      },
+      "NoticeBody": {
+        "type": "object",
+        "required": [
+          "title"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "audience": {
+            "type": "array",
+            "maxItems": 20,
+            "items": {
+              "type": "string"
+            },
+            "description": "Team names; empty means the sender's only team."
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "Bytes, no control characters."
+          },
+          "body": {
+            "type": "string",
+            "maxLength": 8192,
+            "description": "UTF-8, at most 8 KiB."
+          },
+          "subject": {
+            "$ref": "#/components/schemas/NoticeSubject"
+          }
+        }
+      },
+      "NoticeSubject": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "What the notice is about; each field at most 200 bytes. `repo` is a repo key.",
+        "properties": {
+          "repo": {
+            "type": "string"
+          },
+          "dependency": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          },
+          "task": {
+            "type": "string"
+          }
+        }
+      },
+      "NoticePublished": {
+        "type": "object",
+        "required": [
+          "id",
+          "pos",
+          "created_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "pos": {
+            "type": "integer"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "Notice": {
+        "type": "object",
+        "required": [
+          "id",
+          "pos",
+          "sender",
+          "created_at",
+          "title",
+          "body",
+          "subject",
+          "audience",
+          "acked_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "pos": {
+            "type": "integer",
+            "description": "Position in the inbox order; the cursor value."
+          },
+          "sender": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "title": {
+            "type": "string"
+          },
+          "body": {
+            "type": "string"
+          },
+          "subject": {
+            "$ref": "#/components/schemas/NoticeSubject"
+          },
+          "audience": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "acked_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "The caller's own acknowledgement time, or null."
+          }
+        }
+      },
+      "NoticePage": {
+        "type": "object",
+        "required": [
+          "items",
+          "next_since"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Notice"
+            }
+          },
+          "next_since": {
+            "type": "integer",
+            "description": "Pass as `since` for the next page."
+          }
+        }
+      },
+      "NoticeAckBody": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "task": {
+            "type": "string",
+            "maxLength": 4096
+          }
+        }
+      },
+      "NoticeAck": {
+        "type": "object",
+        "required": [
+          "id",
+          "acked_at",
+          "task"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "acked_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "task": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       }

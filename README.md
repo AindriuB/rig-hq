@@ -70,7 +70,7 @@ Scopes are `rig.events:write`, `rig.read`, `rig.read:org`, `rig.cost:read`,
   pending request instead).
 - `rig.teams:join` guards asking to join a team; the request stays pending until
   an admin approves it.
-- `rig.notices:write` guards publishing an advisory notice to teams.
+- `rig.notices:write` guards publishing an advisory notice to teams and acknowledging one.
   None of the three widens reads.
 
 `--ttl` takes
@@ -103,6 +103,9 @@ are `application/problem+json` with a stable `code`.
 | `GET /v1/me` | `rig.read` |
 | `POST /v1/repo-registrations` | `rig.repos:register` |
 | `POST /v1/join-requests` | `rig.teams:join` |
+| `POST /v1/notices` | `rig.notices:write` |
+| `GET /v1/notices` | `rig.read` |
+| `POST /v1/notices/{id}/ack` | `rig.notices:write` |
 
 Reads are limited to the caller's teams; a task outside them answers 404. A
 query parameter that is present but empty is a 400 `INVALID_PARAMETER`. A

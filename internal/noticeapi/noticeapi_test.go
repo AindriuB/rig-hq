@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/AindriuB/rig-hq/internal/auth"
 	"github.com/AindriuB/rig-hq/internal/noticeapi"
@@ -247,5 +248,27 @@ func TestInboxParamsAndAckBody(t *testing.T) {
 	}
 	if code, m := do(t, h, "api", "POST", "/v1/notices/"+id+"/ack", `{"task":"a\u0007b"}`); code != 422 || m["code"] != "INVALID_ACK" {
 		t.Errorf("ack control char: %d %v", code, m)
+	}
+}
+
+func TestTimestampsAreUTC(t *testing.T) { // AC7
+	old := time.Local
+	time.Local = time.FixedZone("X", 5*3600)
+	defer func() { time.Local = old }()
+	_, h := setup(t)
+	_, pub := do(t, h, "sdk", "POST", "/v1/notices", `{"audience":["api"],"title":"t"}`)
+	id := pub["id"].(string)
+	_, ack := do(t, h, "api", "POST", "/v1/notices/"+id+"/ack", `{}`)
+	_, inbox := do(t, h, "api", "GET", "/v1/notices", "")
+	it := inbox["items"].([]any)[0].(map[string]any)
+	for name, v := range map[string]any{"publish created_at": pub["created_at"], "ack acked_at": ack["acked_at"],
+		"inbox created_at": it["created_at"], "inbox acked_at": it["acked_at"]} {
+		s, _ := v.(string)
+		if !strings.HasSuffix(s, "Z") {
+			t.Errorf("%s not UTC: %q", name, s)
+		}
+	}
+	if ack["acked_at"] != it["acked_at"] {
+		t.Errorf("acked_at differs: %v vs %v", ack["acked_at"], it["acked_at"])
 	}
 }

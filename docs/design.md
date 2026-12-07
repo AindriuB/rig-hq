@@ -63,7 +63,7 @@ Versioned under `/v1`, described by OpenAPI, served at `/openapi.json`.
 | `POST /v1/repo-registrations` | A team member maps a repo; anyone else creates a pending request. | `rig.repos:register` |
 | `POST /v1/notices` | Publish an advisory notice to teams. | `rig.notices:write` |
 | `GET /v1/notices?since=` | Notices addressed to the caller's teams. | `rig.read` |
-| `POST /v1/notices/{id}/ack` | Acknowledge a visible notice. | `rig.read` |
+| `POST /v1/notices/{id}/ack` | Acknowledge a visible notice. | `rig.notices:write` |
 | `/healthz`, `/readyz`, `/metrics`, `/openapi.json` | Ops. Unauthenticated. `/metrics` is Prometheus. | none |
 
 Decided: the ingest path is `/v1/events`, not `/v1/ingest`. Read results are scoped to the caller's teams unless the caller holds org-wide read. Org-wide read is `rig.read` together with `rig.read:org` (or `rig.admin`); `rig.read:org` alone grants nothing. Admin is CLI only (`rig-hq admin`: teams, membership, repo-to-team mapping, builtin tokens, `repo pending`, `repo approve TEAM KEY`, `repo reject TEAM KEY`, `join pending`, `join approve TEAM SUBJECT`, `join reject TEAM SUBJECT`); there is no admin HTTP.
@@ -93,7 +93,7 @@ rig-hq is an OAuth2 resource server. Two modes sit behind one principal model (s
 | `oidc` | Validates JWTs from any standard issuer via discovery and JWKS. Accepted audiences and client IDs are configurable. Authorization comes from the `scope` claim, falling back to `scp` when `scope` is absent (`rig.events:write`, `rig.read`, `rig.admin`). Either claim may be a space-separated string or an array of strings. Team membership is held in rig-hq (admin CLI), not read from tokens. A configurable groups claim is a later option. |
 | `builtin` | The out-of-the-box default, because cost data will later be commercially sensitive. rig-hq issues personal access tokens, stored hashed, scoped and expiring, managed by `rig-hq admin token create\|list\|revoke`. |
 
-Scopes: `rig.events:write`, `rig.read`, `rig.read:org`, `rig.cost:read`, `rig.admin`, `rig.repos:register` (map a repo or request its mapping), `rig.teams:join` (ask to join a team), `rig.notices:write` (publish a notice). `rig.cost:read` guards money and is never implied by a read scope; token counts are not money and stay visible under `rig.read`. No route uses it yet (decided for 0.2.0, DECISIONS.md, 2026-11-29).
+Scopes: `rig.events:write`, `rig.read`, `rig.read:org`, `rig.cost:read`, `rig.admin`, `rig.repos:register` (map a repo or request its mapping), `rig.teams:join` (ask to join a team), `rig.notices:write` (publish or acknowledge a notice). `rig.cost:read` guards money and is never implied by a read scope; token counts are not money and stay visible under `rig.read`. No route uses it yet (decided for 0.2.0, DECISIONS.md, 2026-11-29).
 
 There is no anonymous access in any mode. Production guidance requires TLS.
 
