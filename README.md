@@ -100,6 +100,8 @@ are `application/problem+json` with a stable `code`.
 | `GET /v1/metrics/flow`, `/v1/metrics/flow/states` | `rig.read` |
 | `GET /v1/workflows` | `rig.read` |
 | `GET /v1/teams`, `/v1/developers`, `/v1/repos` | `rig.read` |
+| `GET /v1/me` | `rig.read` |
+| `POST /v1/repo-registrations` | `rig.repos:register` |
 
 Reads are limited to the caller's teams; a task outside them answers 404. A
 query parameter that is present but empty is a 400 `INVALID_PARAMETER`. A
@@ -124,6 +126,14 @@ sends a label.
 
 An ingest batch may touch at most 256 distinct task logs; more is a 413
 `TOO_MANY_LOGS`, so a relay should send smaller batches.
+
+**Onboarding.** `GET /v1/me?repo=KEY` reports a repo as `visible`,
+`registered_empty` (mapped, no events yet), `pending` or `not_registered`.
+`POST /v1/repo-registrations` with `{"repo": KEY, "team": NAME}` maps the repo
+at once (201) when the caller is a member of the team. Otherwise it records a
+request (202) and returns the command an admin runs:
+`rig-hq admin repo approve TEAM KEY`. Approval takes effect at once, with no
+relay reinstall. Ingesting events never maps a repo.
 
 `GET /v1/events/stream` sends the same visible events as `GET /v1/events` as
 server-sent events, starting live at the feed head. Each frame's `id` is the feed
