@@ -94,11 +94,12 @@ func TestApproveCLIExitCodes(t *testing.T) {
 		t.Errorf("nothing pending: %d %q", c, errs)
 	}
 	bad := map[string]string{"RIGHQ_DATABASE_URL": "postgres://127.0.0.1:1/none"}
-	if c, _, _ := cli(t, bad, "admin", "repo", "approve", "Bad", onbRepo); c != 1 {
-		t.Errorf("bad team: %d", c)
+	// An unreachable DSN proves validation runs before the store opens.
+	if c, _, e := cli(t, bad, "admin", "repo", "approve", "Bad", onbRepo); c != 1 || strings.Contains(e, "connect") {
+		t.Errorf("bad team: %d %q", c, e)
 	}
-	if c, _, _ := cli(t, bad, "admin", "repo", "approve", "t", "no key"); c != 1 {
-		t.Errorf("bad key: %d", c)
+	if c, _, e := cli(t, bad, "admin", "repo", "approve", "t", "no key"); c != 1 || strings.Contains(e, "connect") {
+		t.Errorf("bad key: %d %q", c, e)
 	}
 	if c, _, _ := cli(t, env, "admin", "repo", "approve", "t"); c != 2 {
 		t.Errorf("arg count: %d", c)

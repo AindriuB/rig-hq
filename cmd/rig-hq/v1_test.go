@@ -307,6 +307,10 @@ func TestOpenAPIDecisions(t *testing.T) {
 		t.Errorf("POST /v1/repo-registrations 202 lacks a body")
 	}
 	schemas := d["components"].(map[string]any)["schemas"].(map[string]any)
+	regRef := resp("/v1/repo-registrations", "post", "202")["content"].(map[string]any)["application/json"].(map[string]any)["schema"].(map[string]any)["$ref"]
+	if regRef != "#/components/schemas/RepoRegistrationPending" {
+		t.Errorf("202 schema ref %v", regRef)
+	}
 	if _, ok := schemas["RepoRegistrationPending"].(map[string]any)["properties"].(map[string]any)["approve_command"]; !ok {
 		t.Errorf("202 body lacks approve_command")
 	}
