@@ -283,3 +283,21 @@ func TestRegisterRecordsTokenIdentity(t *testing.T) {
 		t.Fatalf("%+v", c.in)
 	}
 }
+
+// A non-member must not learn that a repo is already mapped to a team.
+func TestRegisterNonMemberMappedRepoStaysPending(t *testing.T) {
+	s, h := server(t)
+	if code, m := reg(t, h, "ann", `{"repo":"h/y","team":"a"}`); code != 201 {
+		t.Fatalf("%d %v", code, m)
+	}
+	code, m := reg(t, h, "cat", `{"repo":"h/y","team":"a"}`)
+	if code != 202 || m["state"] != "pending" || m["approve_command"] == nil {
+		t.Fatalf("%d %v", code, m)
+	}
+	if code, m = reg(t, h, "ann", `{"repo":"h/y","team":"a"}`); code != 200 || m["state"] != "mapped" {
+		t.Fatalf("%d %v", code, m)
+	}
+	if n := rowCount(t, s, "h/y"); n != 1 {
+		t.Fatalf("mapped %d", n)
+	}
+}
