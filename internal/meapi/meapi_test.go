@@ -113,8 +113,8 @@ func TestMeIdentity(t *testing.T) {
 	if code, m := do(t, h, "GET", "ann", "/v1/me?repo=bad", ""); code != 400 || m["code"] != "INVALID_PARAMETER" {
 		t.Fatalf("%d %v", code, m)
 	}
-	if code, _ := do(t, h, "GET", "ann", "/v1/me?x=1", ""); code != 400 {
-		t.Fatalf("%d", code)
+	if code, m := do(t, h, "GET", "ann", "/v1/me?x=1", ""); code != 400 || m["code"] != "UNKNOWN_PARAMETER" {
+		t.Fatalf("%d %v", code, m)
 	}
 }
 
@@ -195,7 +195,9 @@ func TestRegisterInvalid(t *testing.T) {
 	for name, body := range map[string]string{
 		"bad json": `{`, "unknown field": `{"repo":"h/x","team":"a","x":1}`,
 		"bad key": `{"repo":"nope","team":"a"}`, "bad team": `{"repo":"h/x","team":"A!"}`,
-		"too big": `{"repo":"h/x","team":"a","pad":"` + strings.Repeat("x", 5000) + `"}`,
+		"too big":        `{"repo":"h/x","team":"a"}` + strings.Repeat(" ", 5000),
+		"trailing brace": `{"repo":"h/x","team":"a"}}`, "trailing bracket": `{"repo":"h/x","team":"a"}]`,
+		"two objects": `{"repo":"h/x","team":"a"}{}`,
 	} {
 		if code, m := reg(t, h, "ann", body); code != 422 || m["code"] != "INVALID_REGISTRATION" {
 			t.Fatalf("%s: %d %v", name, code, m)

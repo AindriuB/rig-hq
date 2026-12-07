@@ -128,6 +128,13 @@ type regBody struct {
 	Team string `json:"team"`
 }
 
+// atEOF reports whether nothing but whitespace follows the decoded value;
+// dec.More() misses a stray } or ].
+func atEOF(dec *json.Decoder) bool {
+	_, err := dec.Token()
+	return err == io.EOF
+}
+
 func invalid(w http.ResponseWriter, detail string) {
 	httpx.Problem(w, http.StatusUnprocessableEntity, "INVALID_REGISTRATION", detail, nil)
 }
@@ -141,7 +148,7 @@ func (h *handler) register(w http.ResponseWriter, r *http.Request) {
 	var b regBody
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&b); err != nil || dec.More() {
+	if err := dec.Decode(&b); err != nil || !atEOF(dec) {
 		invalid(w, "body must be one JSON object with only repo and team")
 		return
 	}
