@@ -182,7 +182,7 @@ func (h *handler) publish(w http.ResponseWriter, r *http.Request) {
 		httpx.StoreError(w, h.d.Log, err)
 		return
 	}
-	httpx.JSON(w, http.StatusCreated, map[string]any{"id": n.ID, "pos": n.Pos, "created_at": n.CreatedAt})
+	httpx.JSON(w, http.StatusCreated, map[string]any{"id": n.ID, "pos": n.Pos, "created_at": n.CreatedAt.UTC().Format(time.RFC3339Nano)})
 }
 
 func (h *handler) scope(w http.ResponseWriter, r *http.Request) (auth.Principal, access.Scope, bool) {
@@ -240,7 +240,7 @@ func (h *handler) inbox(w http.ResponseWriter, r *http.Request) {
 			acked = n.AckedAt.UTC().Format(time.RFC3339Nano)
 		}
 		items = append(items, map[string]any{"id": n.ID, "pos": n.Pos, "sender": n.Sender,
-			"created_at": n.CreatedAt, "title": n.Title, "body": n.Body, "subject": subj,
+			"created_at": n.CreatedAt.UTC().Format(time.RFC3339Nano), "title": n.Title, "body": n.Body, "subject": subj,
 			"audience": aud, "acked_at": acked})
 		next = n.Pos
 	}
@@ -281,5 +281,5 @@ func (h *handler) ack(w http.ResponseWriter, r *http.Request) {
 	if a.Task != "" {
 		task = a.Task
 	}
-	httpx.JSON(w, status, map[string]any{"id": a.NoticeID, "acked_at": a.AckedAt, "task": task})
+	httpx.JSON(w, status, map[string]any{"id": a.NoticeID, "acked_at": a.AckedAt.UTC().Format(time.RFC3339Nano), "task": task})
 }
