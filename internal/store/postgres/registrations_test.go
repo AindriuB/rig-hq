@@ -170,3 +170,32 @@ func TestRepoRegistrationVisibility(t *testing.T) {
 		t.Fatalf("other: %+v", v)
 	}
 }
+
+func TestRepoRegistrationPendingAndReject(t *testing.T) {
+	s, _ := regSetup(t)
+	if _, err := s.RejectRegistration(ctx, 1, "a", "h/x", "root"); !errors.Is(err, postgres.ErrNotFound) {
+		t.Fatalf("no pending: %v", err)
+	}
+	for _, k := range []string{"h/x", "h/y"} {
+		if _, err := s.RegisterRepo(ctx, 1, postgres.RegisterInput{Team: "a", RepoKey: k, Subject: "bob"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p, err := s.PendingRegistrations(ctx, 1)
+	if err != nil || len(p) != 2 || p[0].RepoKey != "h/x" || p[1].RepoKey != "h/y" {
+		t.Fatalf("%+v %v", p, err)
+	}
+	r, err := s.RejectRegistration(ctx, 1, "a", "h/x", "root")
+	if err != nil || r.Status != "rejected" || r.DecidedBy == nil || *r.DecidedBy != "root" || r.DecidedAt == nil {
+		t.Fatalf("%+v %v", r, err)
+	}
+	if got := regTeams(t, s, "a"); len(got) != 0 {
+		t.Fatalf("mapped: %v", got)
+	}
+	if p, _ := s.PendingRegistrations(ctx, 1); len(p) != 1 || p[0].RepoKey != "h/y" {
+		t.Fatalf("%+v", p)
+	}
+	if v, err := s.RepoVisibility(ctx, 1, "h/x", "ann", nil); err != nil || v.State != postgres.VisNotRegistered {
+		t.Fatalf("%+v %v", v, err)
+	}
+}

@@ -6,7 +6,7 @@ create table repo_registrations (
     requested_by text not null,
     token_id     text null,
     requested_at timestamptz not null default now(),
-    status       text not null check (status in ('pending', 'mapped', 'approved')),
+    status       text not null check (status in ('pending', 'mapped', 'approved', 'rejected')),
     decided_by   text null,
     decided_at   timestamptz null
 );

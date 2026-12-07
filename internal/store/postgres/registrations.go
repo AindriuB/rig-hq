@@ -207,3 +207,43 @@ func (s *Store) RepoVisibility(ctx context.Context, realm int64, repoKey, subjec
 	}
 	return v, nil
 }
+
+// PendingRegistrations lists the realm's pending requests, oldest first.
+func (s *Store) PendingRegistrations(ctx context.Context, realm int64) ([]Registration, error) {
+	rows, err := s.pool.Query(ctx, `select `+regCols+` from repo_registrations
+		where realm_id=$1 and status='pending' order by requested_at, id`, realm)
+	if err != nil {
+		return nil, fmt.Errorf("pending registrations: %w", err)
+	}
+	defer rows.Close()
+	out := []Registration{}
+	for rows.Next() {
+		r, err := scanReg(rows)
+		if err != nil {
+			return nil, fmt.Errorf("pending registrations: %w", err)
+		}
+		r.Outcome = OutcomePending
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("pending registrations: %w", err)
+	}
+	return out, nil
+}
+
+// RejectRegistration marks the pending (team, repoKey) request rejected and
+// maps nothing. No pending row is ErrNotFound.
+func (s *Store) RejectRegistration(ctx context.Context, realm int64, team, repoKey, actor string) (Registration, error) {
+	reg, err := scanReg(s.pool.QueryRow(ctx, `update repo_registrations
+		set status='rejected', decided_by=$4, decided_at=now()
+		where realm_id=$1 and team=$2 and repo_key=$3 and status='pending'
+		returning `+regCols, realm, team, repoKey, actor))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Registration{}, ErrNotFound
+	}
+	if err != nil {
+		return Registration{}, fmt.Errorf("reject registration: %w", err)
+	}
+	reg.Outcome = "rejected"
+	return reg, nil
+}
