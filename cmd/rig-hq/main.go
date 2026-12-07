@@ -26,6 +26,7 @@ import (
 	"github.com/AindriuB/rig-hq/internal/feedapi"
 	"github.com/AindriuB/rig-hq/internal/httpx"
 	"github.com/AindriuB/rig-hq/internal/ingest"
+	"github.com/AindriuB/rig-hq/internal/meapi"
 	"github.com/AindriuB/rig-hq/internal/metricsapi"
 	"github.com/AindriuB/rig-hq/internal/orgapi"
 	"github.com/AindriuB/rig-hq/internal/projection"
@@ -54,6 +55,7 @@ commands:
   admin member remove TEAM SUBJECT
   admin repo map TEAM KEY
   admin repo unmap TEAM KEY
+  admin repo approve TEAM KEY
                          manage teams, members and repo mapping (all accept --config FILE)
   admin reproject [--repo KEY]
                          refold every task log (accepts --config FILE)
@@ -188,6 +190,7 @@ func serve(ctx context.Context, args []string, getenv func(string) string, stder
 	routes = append(routes, orgapi.Routes(orgapi.Deps{Store: st, Log: log, Now: time.Now, FinalStates: cfg.FinalStates})...)
 	routes = append(routes, metricsapi.Routes(metricsapi.Deps{Store: st, Log: log, Now: time.Now, FinalStates: cfg.FinalStates})...)
 	routes = append(routes, workflowapi.Routes(workflowapi.Deps{Store: st, Log: log, FinalStates: cfg.FinalStates})...)
+	routes = append(routes, meapi.Routes(meapi.Deps{Store: st, Log: log})...)
 	routes = append(routes, feedapi.Routes(feedapi.Deps{Store: st, Log: log})...)
 	routes = append(routes, feedapi.StreamRoutes(feedapi.StreamDeps{Store: st, Wake: listener, Log: log})...)
 	for i := range routes {
@@ -381,7 +384,7 @@ func adminReproject(ctx context.Context, args []string, getenv func(string) stri
 // subcommand.
 var orgArgs = map[string]int{
 	"team create": 1, "team delete": 1, "team list": 0, "team show": 1,
-	"member add": 2, "member remove": 2, "repo map": 2, "repo unmap": 2,
+	"member add": 2, "member remove": 2, "repo map": 2, "repo unmap": 2, "repo approve": 2,
 }
 
 func adminOrg(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) int {
@@ -406,6 +409,11 @@ func adminOrg(ctx context.Context, args []string, getenv func(string) string, st
 	fail := func(err error) int {
 		fmt.Fprintf(stderr, "rig-hq: %s\n", redact(err.Error(), cfg.DatabaseURL))
 		return 1
+	}
+	if name == "repo approve" {
+		if err := admin.ValidApproval(pos[0], pos[1]); err != nil {
+			return fail(err)
+		}
 	}
 	st, _, err := openStore(ctx, cfg)
 	if err != nil {
@@ -451,6 +459,10 @@ func adminOrg(ctx context.Context, args []string, getenv func(string) string, st
 	case "repo map":
 		if err = admin.MapRepo(ctx, st, pos[0], pos[1]); err == nil {
 			fmt.Fprintf(stdout, "mapped %s to %s\n", pos[1], pos[0])
+		}
+	case "repo approve":
+		if err = admin.ApproveRegistration(ctx, st, pos[0], pos[1]); err == nil {
+			fmt.Fprintf(stdout, "approved %s for %s\n", pos[1], pos[0])
 		}
 	case "repo unmap":
 		if err = admin.UnmapRepo(ctx, st, pos[0], pos[1]); err == nil {

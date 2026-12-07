@@ -1693,6 +1693,225 @@
           }
         }
       }
+    },
+    "/v1/me": {
+      "get": {
+        "summary": "Who the caller is, and optionally a repo's state",
+        "description": "Requires scope `rig.read`. Returns the caller's `subject`, `realm`, auth `mode`, sorted `scopes`, sorted `teams` and `join_requests` (the caller's pending team-join requests, by team). With `?repo=KEY` the body also carries `repo`: `key`, `state`, `teams` (the teams in the caller's view that the repo is mapped to) and `pending_team` (the team of the caller's own pending registration, else `null`). `state` is one of four values. `visible`: the repo is mapped to one of the caller's teams (or the caller reads org-wide) and has events. `registered_empty`: mapped but no event stored yet. `pending`: the repo is not mapped in the caller's view and a registration request for it awaits admin approval, either made by the caller or for one of the caller's teams. `not_registered`: none of these; a repo mapped only to other teams also reads `not_registered`. Ingesting events never maps a repo.",
+        "tags": [
+          "me"
+        ],
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "description": "A repo key (`host/owner/name`). Present but empty or malformed is a 400 `INVALID_PARAMETER`.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The caller.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Me"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`INVALID_PARAMETER` (`repo` empty or not a valid repo key) or `UNKNOWN_PARAMETER`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "`UNAUTHENTICATED` (no token) or `INVALID_TOKEN`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`INSUFFICIENT_SCOPE`: the token lacks `rig.read`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "`INTERNAL`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`STORE_UNAVAILABLE` or `AUTH_UNAVAILABLE`; retry after the `Retry-After` delay.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/repo-registrations": {
+      "post": {
+        "summary": "Register a repo for a team",
+        "description": "Requires scope `rig.repos:register`. Body: `{\"repo\": KEY, \"team\": NAME}` and nothing else, at most 4 KiB. A caller who is a member of `team` maps the repo at once (201). Anyone else records a pending request that an admin approves with `rig-hq admin repo approve TEAM KEY` (202, whose body carries that command); no relay reinstall is needed afterwards. A member repeating a registration of a repo already mapped to the team gets 200. Repeating a pending request returns the same pending request (202).",
+        "tags": [
+          "me"
+        ],
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RepoRegistrationRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Already mapped to the team. `state` is `mapped`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepoRegistration"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "The repo is now mapped to the team. `state` is `mapped`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepoRegistration"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "The caller is not a member of the team: a request is pending admin approval. `state` is `pending` and the body carries `approve_command`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepoRegistrationPending"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "`UNAUTHENTICATED` (no token) or `INVALID_TOKEN`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`INSUFFICIENT_SCOPE`: the token lacks `rig.repos:register`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "`TEAM_NOT_FOUND`: the team does not exist.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "`INVALID_REGISTRATION`: the body is unreadable, over 4 KiB, not one JSON object with only `repo` and `team`, or `repo` or `team` is not valid.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "`INTERNAL`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`STORE_UNAVAILABLE` or `AUTH_UNAVAILABLE`; retry after the `Retry-After` delay.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -1700,7 +1919,7 @@
       "bearer": {
         "type": "http",
         "scheme": "bearer",
-        "description": "Bearer token with one or more scopes. rig.events:write posts events. rig.read reads every GET route, limited to the caller's teams. rig.read:org grants nothing alone; together with rig.read it widens reads to all teams. rig.admin reads all teams. rig.cost:read is reserved for future cost endpoints, is never implied by a read scope, and no route uses it yet."
+        "description": "Bearer token with one or more scopes. rig.events:write posts events. rig.read reads every GET route, limited to the caller's teams. rig.read:org grants nothing alone; together with rig.read it widens reads to all teams. rig.admin reads all teams. rig.cost:read is reserved for future cost endpoints, is never implied by a read scope, and no route uses it yet. rig.repos:register registers a repo for a team."
       }
     },
     "schemas": {
@@ -2597,6 +2816,172 @@
           "states",
           "edges"
         ]
+      },
+      "Me": {
+        "type": "object",
+        "required": [
+          "subject",
+          "realm",
+          "mode",
+          "scopes",
+          "teams",
+          "join_requests"
+        ],
+        "properties": {
+          "subject": {
+            "type": "string"
+          },
+          "realm": {
+            "type": "integer"
+          },
+          "mode": {
+            "type": "string"
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "teams": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "join_requests": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "id",
+                "team",
+                "requested_at"
+              ],
+              "properties": {
+                "id": {
+                  "type": "integer"
+                },
+                "team": {
+                  "type": "string"
+                },
+                "requested_at": {
+                  "type": "string",
+                  "format": "date-time"
+                }
+              }
+            }
+          },
+          "repo": {
+            "type": "object",
+            "description": "Present only with `?repo=`.",
+            "required": [
+              "key",
+              "state",
+              "teams",
+              "pending_team"
+            ],
+            "properties": {
+              "key": {
+                "type": "string"
+              },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "visible",
+                  "registered_empty",
+                  "pending",
+                  "not_registered"
+                ]
+              },
+              "teams": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "pending_team": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "RepoRegistrationRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "repo",
+          "team"
+        ],
+        "properties": {
+          "repo": {
+            "type": "string"
+          },
+          "team": {
+            "type": "string"
+          }
+        }
+      },
+      "RepoRegistration": {
+        "type": "object",
+        "required": [
+          "state",
+          "repo",
+          "team"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "mapped"
+            ]
+          },
+          "repo": {
+            "type": "string"
+          },
+          "team": {
+            "type": "string"
+          },
+          "id": {
+            "type": "integer",
+            "description": "The registration id; absent when the repo was already mapped."
+          }
+        }
+      },
+      "RepoRegistrationPending": {
+        "type": "object",
+        "required": [
+          "state",
+          "repo",
+          "team",
+          "id",
+          "approve_command"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "pending"
+            ]
+          },
+          "repo": {
+            "type": "string"
+          },
+          "team": {
+            "type": "string"
+          },
+          "id": {
+            "type": "integer"
+          },
+          "approve_command": {
+            "type": "string",
+            "description": "The shell command an admin runs to approve the request."
+          }
+        }
       }
     }
   }
