@@ -68,19 +68,21 @@ func (s *Store) RegisterRepo(ctx context.Context, realm int64, in RegisterInput)
 		return Registration{}, fmt.Errorf("register repo: %w", err)
 	}
 
-	err = tx.QueryRow(ctx, `select 1 from team_repos where realm_id=$1 and team=$2 and repo_key=$3`,
-		realm, in.Team, in.RepoKey).Scan(&one)
-	if err == nil {
-		return Registration{Team: in.Team, RepoKey: in.RepoKey, Status: OutcomeMapped, Outcome: OutcomeAlreadyMapped}, nil
-	}
-	if !errors.Is(err, pgx.ErrNoRows) {
-		return Registration{}, fmt.Errorf("register repo: %w", err)
-	}
-
 	var member bool
 	if err := tx.QueryRow(ctx, `select exists (select 1 from team_members
 		where realm_id=$1 and team=$2 and subject=$3)`, realm, in.Team, in.Subject).Scan(&member); err != nil {
 		return Registration{}, fmt.Errorf("register repo: %w", err)
+	}
+
+	if member {
+		err = tx.QueryRow(ctx, `select 1 from team_repos where realm_id=$1 and team=$2 and repo_key=$3`,
+			realm, in.Team, in.RepoKey).Scan(&one)
+		if err == nil {
+			return Registration{Team: in.Team, RepoKey: in.RepoKey, Status: OutcomeMapped, Outcome: OutcomeAlreadyMapped}, nil
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return Registration{}, fmt.Errorf("register repo: %w", err)
+		}
 	}
 
 	var reg Registration

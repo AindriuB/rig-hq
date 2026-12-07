@@ -130,6 +130,17 @@ func TestRepoRegistrationNonMemberPending(t *testing.T) {
 	}
 }
 
+func TestRepoRegistrationNonMemberOfMappedRepoPending(t *testing.T) {
+	s, _ := regSetup(t)
+	if _, err := s.RegisterRepo(ctx, 1, postgres.RegisterInput{Team: "a", RepoKey: "h/x", Subject: "ann"}); err != nil {
+		t.Fatal(err)
+	}
+	r, err := s.RegisterRepo(ctx, 1, postgres.RegisterInput{Team: "a", RepoKey: "h/x", Subject: "bob"})
+	if err != nil || r.Outcome != postgres.OutcomePending {
+		t.Fatalf("%+v %v", r, err)
+	}
+}
+
 func TestRepoRegistrationUnknownTeam(t *testing.T) {
 	s, count := regSetup(t)
 	if _, err := s.RegisterRepo(ctx, 1, postgres.RegisterInput{Team: "zz", RepoKey: "h/x", Subject: "ann"}); !errors.Is(err, postgres.ErrNotFound) {
