@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net/http"
 	"slices"
+	"strings"
 
 	"github.com/AindriuB/rig-hq/internal/access"
 	"github.com/AindriuB/rig-hq/internal/admin"
@@ -181,10 +182,15 @@ func (h *handler) register(w http.ResponseWriter, r *http.Request) {
 		httpx.JSON(w, http.StatusCreated, body)
 	case postgres.OutcomePending:
 		body["id"] = reg.ID
-		body["approve_command"] = "rig-hq admin repo approve " + b.Team + " " + b.Repo
+		body["approve_command"] = "rig-hq admin repo approve " + shQuote(b.Team) + " " + shQuote(b.Repo)
 		httpx.JSON(w, http.StatusAccepted, body)
 	default: // already mapped
 		body["state"] = postgres.OutcomeMapped
 		httpx.JSON(w, http.StatusOK, body)
 	}
+}
+
+// shQuote wraps s in single quotes for a POSIX shell, writing each ' as '\”.
+func shQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }

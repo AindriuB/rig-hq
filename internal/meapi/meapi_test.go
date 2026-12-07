@@ -173,7 +173,7 @@ func TestRegisterMemberMapped(t *testing.T) {
 func TestRegisterNonMemberPending(t *testing.T) {
 	s, h := server(t)
 	code, m := reg(t, h, "bob", `{"repo":"h/x","team":"a"}`)
-	if code != 202 || m["state"] != "pending" || m["id"] == nil || m["approve_command"] != "rig-hq admin repo approve a h/x" {
+	if code != 202 || m["state"] != "pending" || m["id"] == nil || m["approve_command"] != "rig-hq admin repo approve 'a' 'h/x'" {
 		t.Fatalf("%d %v", code, m)
 	}
 	if n := rowCount(t, s, "h/x"); n != 0 {
@@ -243,5 +243,43 @@ func TestMeJoinRequests(t *testing.T) {
 	jr = m["join_requests"].([]any)
 	if len(jr) != 1 || jr[0].(map[string]any)["team"] != "b" || !reflect.DeepEqual(m["teams"], []any{"a"}) {
 		t.Fatalf("%v", m)
+	}
+}
+
+func TestRegisterApproveCommandQuoted(t *testing.T) {
+	_, h := server(t)
+	code, m := reg(t, h, "bob", `{"repo":"h/x;id|$(y)'z","team":"a"}`)
+	want := `rig-hq admin repo approve 'a' 'h/x;id|$(y)'\''z'`
+	if code != 202 || m["approve_command"] != want {
+		t.Fatalf("%d %v", code, m)
+	}
+}
+
+// capture records what the handler passes to RegisterRepo.
+type capture struct {
+	meapi.Store
+	in postgres.RegisterInput
+}
+
+func (c *capture) RegisterRepo(ctx context.Context, realm int64, in postgres.RegisterInput) (postgres.Registration, error) {
+	c.in = in
+	return c.Store.RegisterRepo(ctx, realm, in)
+}
+
+func TestRegisterRecordsTokenIdentity(t *testing.T) {
+	s, _ := server(t)
+	c := &capture{Store: s}
+	mux := http.NewServeMux()
+	for _, r := range meapi.Routes(meapi.Deps{Store: c, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}) {
+		mux.Handle(r.Pattern, r.Handler)
+	}
+	h := auth.Middleware(authn{})(mux)
+	reg(t, h, "ann", `{"repo":"h/x","team":"a"}`)
+	if c.in.Subject != "ann" || c.in.TokenID == nil || *c.in.TokenID != "tok-ann" {
+		t.Fatalf("%+v", c.in)
+	}
+	reg(t, h, "cat", `{"repo":"h/y","team":"b"}`)
+	if c.in.Subject != "cat" || c.in.TokenID != nil {
+		t.Fatalf("%+v", c.in)
 	}
 }
