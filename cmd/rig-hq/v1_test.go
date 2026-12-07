@@ -14,6 +14,7 @@ import (
 	"github.com/AindriuB/rig-hq/internal/api"
 	"github.com/AindriuB/rig-hq/internal/feedapi"
 	"github.com/AindriuB/rig-hq/internal/ingest"
+	"github.com/AindriuB/rig-hq/internal/meapi"
 	"github.com/AindriuB/rig-hq/internal/metricsapi"
 	"github.com/AindriuB/rig-hq/internal/orgapi"
 	"github.com/AindriuB/rig-hq/internal/store/postgres/pgtest"
@@ -240,6 +241,7 @@ func routePatterns() []string {
 		patterns(orgapi.Routes(orgapi.Deps{})), patterns(metricsapi.Routes(metricsapi.Deps{})), patterns(feedapi.Routes(feedapi.Deps{})),
 		patterns(workflowapi.Routes(workflowapi.Deps{})),
 		patterns(feedapi.StreamRoutes(feedapi.StreamDeps{})),
+		patterns(meapi.Routes(meapi.Deps{})),
 	} {
 		out = append(out, rs...)
 	}
@@ -300,6 +302,22 @@ func TestOpenAPIDecisions(t *testing.T) {
 		if s, _ := resp(p, "get", "400")["description"].(string); !strings.Contains(s, "INVALID_PARAMETER") {
 			t.Errorf("GET %s 400: %q", p, s)
 		}
+	}
+	if _, ok := resp("/v1/repo-registrations", "post", "202")["content"].(map[string]any)["application/json"]; !ok {
+		t.Errorf("POST /v1/repo-registrations 202 lacks a body")
+	}
+	schemas := d["components"].(map[string]any)["schemas"].(map[string]any)
+	if _, ok := schemas["RepoRegistrationPending"].(map[string]any)["properties"].(map[string]any)["approve_command"]; !ok {
+		t.Errorf("202 body lacks approve_command")
+	}
+	st := schemas["Me"].(map[string]any)["properties"].(map[string]any)["repo"].(map[string]any)["properties"].(map[string]any)["state"].(map[string]any)["enum"].([]any)
+	var gotStates []string
+	for _, v := range st {
+		gotStates = append(gotStates, v.(string))
+	}
+	sort.Strings(gotStates)
+	if strings.Join(gotStates, ",") != "not_registered,pending,registered_empty,visible" {
+		t.Errorf("repo state enum %v", gotStates)
 	}
 	if s, _ := resp("/v1/events/stream", "get", "400")["description"].(string); !strings.Contains(s, "INVALID_PARAMETER") {
 		t.Errorf("GET /v1/events/stream 400: %q", s)
