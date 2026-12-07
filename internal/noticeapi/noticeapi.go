@@ -3,11 +3,8 @@
 package noticeapi
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
-	"io"
 	"log/slog"
 	"net/http"
 	"slices"
@@ -17,12 +14,12 @@ import (
 	"unicode/utf8"
 
 	"github.com/AindriuB/rig-hq/internal/access"
-	"github.com/AindriuB/rig-hq/internal/admin"
 	"github.com/AindriuB/rig-hq/internal/api"
 	"github.com/AindriuB/rig-hq/internal/auth"
 	"github.com/AindriuB/rig-hq/internal/httpx"
 	"github.com/AindriuB/rig-hq/internal/repokey"
 	"github.com/AindriuB/rig-hq/internal/store/postgres"
+	"github.com/AindriuB/rig-hq/internal/teamname"
 )
 
 const (
@@ -74,25 +71,16 @@ type publishReq struct {
 	} `json:"subject"`
 }
 
-// decode reads at most max bytes of JSON into v, rejecting unknown fields and
-// trailing data. An empty body is accepted when allowEmpty.
-func decode(r *http.Request, w http.ResponseWriter, max int64, allowEmpty bool, v any) error {
-	b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, max))
-	if err != nil {
-		return errors.New("body unreadable or too large")
+// decodeDetail maps a DecodeBody sentinel to the detail sent to the client.
+func decodeDetail(err error) string {
+	switch {
+	case errors.Is(err, httpx.ErrBodyUnreadable):
+		return "body unreadable or too large"
+	case errors.Is(err, httpx.ErrBodyTrailing):
+		return "trailing data after body"
+	default:
+		return "body is not a valid JSON object of the expected shape"
 	}
-	if allowEmpty && len(bytes.TrimSpace(b)) == 0 {
-		return nil
-	}
-	dec := json.NewDecoder(bytes.NewReader(b))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(v); err != nil {
-		return errors.New("body is not a valid JSON object of the expected shape")
-	}
-	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
-		return errors.New("trailing data after body")
-	}
-	return nil
 }
 
 func noControl(s string) bool {
@@ -121,8 +109,8 @@ func invalid(w http.ResponseWriter, code, detail string) {
 func (h *handler) publish(w http.ResponseWriter, r *http.Request) {
 	p, _ := auth.FromContext(r.Context())
 	var req publishReq
-	if err := decode(r, w, maxPublishBody, false, &req); err != nil {
-		invalid(w, "INVALID_NOTICE", err.Error())
+	if err := httpx.DecodeBody(w, r, maxPublishBody, false, &req); err != nil {
+		invalid(w, "INVALID_NOTICE", decodeDetail(err))
 		return
 	}
 	sub := req.Subject
@@ -138,7 +126,7 @@ func (h *handler) publish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for _, t := range req.Audience {
-		if err := admin.ValidTeamName(t); err != nil {
+		if err := teamname.Valid(t); err != nil {
 			invalid(w, "INVALID_NOTICE", err.Error())
 			return
 		}
@@ -251,8 +239,8 @@ func (h *handler) ack(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Task string `json:"task"`
 	}
-	if err := decode(r, w, maxAckBody, true, &req); err != nil {
-		invalid(w, "INVALID_ACK", err.Error())
+	if err := httpx.DecodeBody(w, r, maxAckBody, true, &req); err != nil {
+		invalid(w, "INVALID_ACK", decodeDetail(err))
 		return
 	}
 	if len(req.Task) > maxAckBody || !noControl(req.Task) {
