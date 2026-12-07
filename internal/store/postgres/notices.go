@@ -75,55 +75,65 @@ func (s *Store) PublishNotice(ctx context.Context, realm int64, in NoticeInput) 
 		SubjectRepo: in.SubjectRepo, SubjectDependency: in.SubjectDependency,
 		SubjectVersion: in.SubjectVersion, SubjectTask: in.SubjectTask, Audience: aud,
 	}
-	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `select pg_advisory_xact_lock($1)`, noticeLockKey); err != nil {
-			return err
-		}
-		rows, err := tx.Query(ctx, `select name from teams where realm_id=$1 and name = any($2)`, realm, aud)
-		if err != nil {
-			return err
-		}
-		have := map[string]bool{}
-		for rows.Next() {
-			var name string
-			if err := rows.Scan(&name); err != nil {
-				rows.Close()
-				return err
-			}
-			have[name] = true
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return err
-		}
-		var missing []string
-		for _, t := range aud {
-			if !have[t] {
-				missing = append(missing, t)
-			}
-		}
-		if len(missing) > 0 {
-			return fmt.Errorf("%w: %s", ErrUnknownTeam, strings.Join(missing, ", "))
-		}
-		if err := tx.QueryRow(ctx, `insert into notices
-			(realm_id, id, sender, token_id, title, body, subject_repo, subject_dependency, subject_version, subject_task)
-			values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) returning pos, created_at`,
-			realm, n.ID, in.Sender, nullStr(in.TokenID), in.Title, in.Body,
-			nullStr(in.SubjectRepo), nullStr(in.SubjectDependency), nullStr(in.SubjectVersion), nullStr(in.SubjectTask),
-		).Scan(&n.Pos, &n.CreatedAt); err != nil {
-			return err
-		}
-		_, err = tx.Exec(ctx, `insert into notice_audience (realm_id, notice_id, team)
-			select $1, $2, unnest($3::text[])`, realm, n.ID, aud)
-		return err
-	})
-	if errors.Is(err, ErrUnknownTeam) {
-		return Notice{}, err
-	}
+	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return Notice{}, fmt.Errorf("publish notice: %w", err)
 	}
+	defer tx.Rollback(context.WithoutCancel(ctx))
+	if err := s.publishNoticeTx(ctx, tx, realm, in, aud, &n); err != nil {
+		if errors.Is(err, ErrUnknownTeam) {
+			return Notice{}, err
+		}
+		return Notice{}, fmt.Errorf("publish notice: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Notice{}, fmt.Errorf("publish notice: %w", err)
+	}
 	return n, nil
+}
+
+// publishNoticeTx runs the locked insert steps of PublishNotice.
+func (s *Store) publishNoticeTx(ctx context.Context, tx pgx.Tx, realm int64, in NoticeInput, aud []string, n *Notice) error {
+	if _, err := tx.Exec(ctx, `select pg_advisory_xact_lock($1)`, noticeLockKey); err != nil {
+		return err
+	}
+	rows, err := tx.Query(ctx, `select name from teams where realm_id=$1 and name = any($2)`, realm, aud)
+	if err != nil {
+		return err
+	}
+	have := map[string]bool{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			rows.Close()
+			return err
+		}
+		have[name] = true
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	var missing []string
+	for _, t := range aud {
+		if !have[t] {
+			missing = append(missing, t)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("%w: %s", ErrUnknownTeam, strings.Join(missing, ", "))
+	}
+	if err := tx.QueryRow(ctx, `insert into notices
+		(realm_id, id, sender, token_id, title, body, subject_repo, subject_dependency, subject_version, subject_task)
+		values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) returning pos, created_at`,
+		realm, n.ID, in.Sender, nullStr(in.TokenID), in.Title, in.Body,
+		nullStr(in.SubjectRepo), nullStr(in.SubjectDependency), nullStr(in.SubjectVersion), nullStr(in.SubjectTask),
+	).Scan(&n.Pos, &n.CreatedAt); err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `insert into notice_audience (realm_id, notice_id, team)
+		select $1, $2, unnest($3::text[])`, realm, n.ID, aud)
+	return err
 }
 
 func dedupSorted(in []string) []string {
