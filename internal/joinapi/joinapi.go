@@ -4,19 +4,17 @@ package joinapi
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"io"
 	"log/slog"
 	"net/http"
 	"regexp"
 	"strings"
 
-	"github.com/AindriuB/rig-hq/internal/admin"
 	"github.com/AindriuB/rig-hq/internal/api"
 	"github.com/AindriuB/rig-hq/internal/auth"
 	"github.com/AindriuB/rig-hq/internal/httpx"
 	"github.com/AindriuB/rig-hq/internal/store/postgres"
+	"github.com/AindriuB/rig-hq/internal/teamname"
 )
 
 // MaxBody is the largest accepted request body.
@@ -52,17 +50,17 @@ func invalid(w http.ResponseWriter, field, detail string) {
 
 func (h *handler) join(w http.ResponseWriter, r *http.Request) {
 	var b body
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxBody))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&b); err != nil {
-		invalid(w, "body", "body must be a JSON object with only a team field, at most 4 KiB")
-		return
-	}
-	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+	const shape = "body must be a JSON object with only a team field, at most 4 KiB"
+	switch err := httpx.DecodeBody(w, r, MaxBody, false, &b); {
+	case err == nil:
+	case errors.Is(err, httpx.ErrBodyTrailing):
 		invalid(w, "body", "body must be a single JSON object")
 		return
+	default: // ErrBodyUnreadable, ErrBodyShape
+		invalid(w, "body", shape)
+		return
 	}
-	if admin.ValidTeamName(b.Team) != nil {
+	if teamname.Valid(b.Team) != nil {
 		invalid(w, "team", "team is not a valid team name")
 		return
 	}
