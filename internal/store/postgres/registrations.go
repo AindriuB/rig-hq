@@ -14,6 +14,7 @@ const (
 	OutcomeMapped        = "mapped"
 	OutcomePending       = "pending"
 	OutcomeAlreadyMapped = "already_mapped"
+	OutcomeRejected      = "rejected"
 
 	VisVisible         = "visible"
 	VisRegisteredEmpty = "registered_empty"
@@ -83,9 +84,14 @@ func (s *Store) RegisterRepo(ctx context.Context, realm int64, in RegisterInput)
 
 	var reg Registration
 	if member {
-		if _, err := tx.Exec(ctx, `insert into team_repos (realm_id, team, repo_key)
-			values ($1,$2,$3) on conflict do nothing`, realm, in.Team, in.RepoKey); err != nil {
+		tag, err := tx.Exec(ctx, `insert into team_repos (realm_id, team, repo_key)
+			values ($1,$2,$3) on conflict do nothing`, realm, in.Team, in.RepoKey)
+		if err != nil {
 			return Registration{}, fmt.Errorf("register repo: %w", err)
+		}
+		if tag.RowsAffected() == 0 {
+			// A concurrent call mapped it first.
+			return Registration{Team: in.Team, RepoKey: in.RepoKey, Status: OutcomeMapped, Outcome: OutcomeAlreadyMapped}, nil
 		}
 		reg, err = scanReg(tx.QueryRow(ctx, `update repo_registrations
 			set status='mapped', decided_by=$4, decided_at=now()
