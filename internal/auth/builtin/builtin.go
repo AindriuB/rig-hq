@@ -78,7 +78,7 @@ func ValidateScopes(scopes []string) error {
 	if len(scopes) == 0 {
 		return errors.New("at least one scope is required")
 	}
-	known := []string{auth.ScopeEventsWrite, auth.ScopeRead, auth.ScopeAdmin, auth.ScopeReadOrg, auth.ScopeCostRead}
+	known := []string{auth.ScopeEventsWrite, auth.ScopeRead, auth.ScopeAdmin, auth.ScopeReadOrg, auth.ScopeCostRead, auth.ScopeReposRegister, auth.ScopeTeamsJoin, auth.ScopeNoticesWrite}
 	seen := map[string]bool{}
 	for _, s := range scopes {
 		if !slices.Contains(known, s) {
