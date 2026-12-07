@@ -191,3 +191,20 @@ func TestValidateScopesOrgCost(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateScopesWrite(t *testing.T) {
+	all := []string{"rig.events:write", "rig.read", "rig.read:org", "rig.cost:read", "rig.admin"}
+	for _, s := range []string{"rig.repos:register", "rig.teams:join", "rig.notices:write"} {
+		if err := ValidateScopes([]string{s}); err != nil {
+			t.Errorf("%q: %v", s, err)
+		}
+		if err := ValidateScopes(append([]string{s}, all...)); err != nil {
+			t.Errorf("%q with existing: %v", s, err)
+		}
+	}
+	for _, s := range []string{"rig.repos", "rig.teams", "rig.teams:Join", "rig.notices:Write", "rig.notices:write "} {
+		if err := ValidateScopes([]string{s}); err == nil {
+			t.Errorf("%q accepted", s)
+		}
+	}
+}

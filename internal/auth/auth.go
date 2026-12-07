@@ -18,6 +18,10 @@ const (
 	ScopeAdmin       = "rig.admin"
 	ScopeReadOrg     = "rig.read:org"
 	ScopeCostRead    = "rig.cost:read"
+
+	ScopeReposRegister = "rig.repos:register"
+	ScopeTeamsJoin     = "rig.teams:join"
+	ScopeNoticesWrite  = "rig.notices:write"
 )
 
 // DefaultRealmID is the single realm used until multi-realm support lands.

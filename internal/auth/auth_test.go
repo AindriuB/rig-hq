@@ -146,3 +146,9 @@ func TestScopeNamesOrgCost(t *testing.T) {
 		t.Fatal(ScopeReadOrg, ScopeCostRead)
 	}
 }
+
+func TestScopeNamesWrite(t *testing.T) {
+	if ScopeReposRegister != "rig.repos:register" || ScopeTeamsJoin != "rig.teams:join" || ScopeNoticesWrite != "rig.notices:write" {
+		t.Fatal(ScopeReposRegister, ScopeTeamsJoin, ScopeNoticesWrite)
+	}
+}
