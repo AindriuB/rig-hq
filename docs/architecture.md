@@ -1,6 +1,6 @@
 # Architecture
 
-rig-hq is an optional, read-only team view over rig's per-task event logs. The full spec, including decisions and open questions, is `docs/design.md`; this file only orients.
+rig-hq is an optional team view over rig's per-task event logs. The full spec, including decisions and open questions, is `docs/design.md`; this file only orients.
 
 ## Components
 

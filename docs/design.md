@@ -6,7 +6,7 @@ Agreed 2026-11-28. This is the durable spec the planner reads. Every item under 
 
 rig (`github.com/AindriuB/rig`) is a harness-agnostic CLI for a branch-per-task agentic workflow. Each task is an append-only event log, stored locally as git refs in each developer's clone. Nothing outside that clone sees it.
 
-rig-hq is an optional, self-hosted, read-only team view. Every developer's rig pushes its event logs to one server, so a scrum master or project manager can see what each developer and their agent swarms are working on, and what is in flight, blocked or stale.
+rig-hq is an optional, self-hosted team view. Task state is read-only here; the only human writes are a few narrow, audited ones (see API). Every developer's rig pushes its event logs to one server, so a scrum master or project manager can see what each developer and their agent swarms are working on, and what is in flight, blocked or stale.
 
 Two usage modes, both supported:
 
