@@ -13,7 +13,7 @@ Two usage modes, both supported:
 1. Beside Jira. A product owner or tech lead creates Jira issues and developers start the loop from them. rig already links a task to a tracker issue (`external`). The breakdown into designs, sub-tasks and findings lives in rig and shows in rig-hq.
 2. Instead of Jira. Planning and tracking happen entirely in rig and are viewed in rig-hq.
 
-This repo is the REST API only. A dashboard UI is a separate, later project that consumes the API. Task state has one writer: rig, through the relay. The API also accepts a few narrowly scoped, audited writes from authenticated developers (join requests, repo registrations, advisory notices; see API), which never change task state.
+This repo is the REST API only. A dashboard UI is a separate, later project that consumes the API. Task state has one writer: rig, through the relay. The API also accepts a few narrowly scoped, audited writes from authenticated developers (join requests, repo registrations, advisory notices, topic subscriptions; see API), which never change task state.
 
 ## Repositories
 
@@ -102,7 +102,7 @@ rig-hq is an OAuth2 resource server. Two modes sit behind one principal model (s
 | `oidc` | Validates JWTs from any standard issuer via discovery and JWKS. Accepted audiences and client IDs are configurable. Authorization comes from the `scope` claim, falling back to `scp` when `scope` is absent (`rig.events:write`, `rig.read`, `rig.admin`). Either claim may be a space-separated string or an array of strings. Team membership is held in rig-hq (admin CLI), not read from tokens. A configurable groups claim is a later option. |
 | `builtin` | The out-of-the-box default, because cost data will later be commercially sensitive. rig-hq issues personal access tokens, stored hashed, scoped and expiring, managed by `rig-hq admin token create\|list\|revoke`. |
 
-Scopes: `rig.events:write`, `rig.read`, `rig.read:org`, `rig.cost:read`, `rig.admin`, `rig.repos:register` (map a repo or request its mapping), `rig.teams:join` (ask to join a team), `rig.notices:write` (publish or acknowledge a notice). `rig.cost:read` guards money and is never implied by a read scope; token counts are not money and stay visible under `rig.read`. No route uses it yet (decided for 0.2.0, DECISIONS.md, 2026-11-29).
+Scopes: `rig.events:write`, `rig.read`, `rig.read:org`, `rig.cost:read`, `rig.admin`, `rig.repos:register` (map a repo or request its mapping), `rig.teams:join` (ask to join a team), `rig.notices:write` (publish or acknowledge a notice, subscribe a team to a topic). `rig.cost:read` guards money and is never implied by a read scope; token counts are not money and stay visible under `rig.read`. No route uses it yet (decided for 0.2.0, DECISIONS.md, 2026-11-29).
 
 There is no anonymous access in any mode. Production guidance requires TLS.
 
