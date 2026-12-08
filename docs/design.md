@@ -61,12 +61,17 @@ Versioned under `/v1`, described by OpenAPI, served at `/openapi.json`.
 | `GET /v1/me` | The caller's subject, realm, scopes, teams and pending join requests; `?repo=KEY` adds a visibility state. | `rig.read` |
 | `POST /v1/join-requests` | Ask to join a team; stored pending until an admin approves. | `rig.teams:join` |
 | `POST /v1/repo-registrations` | A team member maps a repo; anyone else creates a pending request. | `rig.repos:register` |
-| `POST /v1/notices` | Publish an advisory notice to teams. | `rig.notices:write` |
-| `GET /v1/notices?since=` | Notices addressed to the caller's teams. | `rig.read` |
+| `POST /v1/notices` | Publish an advisory notice to addresses (`team/<team>`, `topic/<name>`) given in `to`; with none given it goes to the sender's team (the repo's team when the sender is in several). `audience` (team names) is deprecated and cannot be sent with `to`. Posting to a team needs membership of it. | `rig.notices:write` |
+| `GET /v1/notices?since=` | The caller's address set: their teams and the topics they or their teams subscribe to. The response lists `addresses`; each notice carries `to` and `via`. `?address=ADDR` reads one address instead, whatever the caller subscribes to (a team address needs membership; org-wide readers may read any). | `rig.read` |
 | `POST /v1/notices/{id}/ack` | Acknowledge a visible notice. | `rig.notices:write` |
+| `GET /v1/topics` | Live topics in the realm, with whether the caller and their teams subscribe. | `rig.read` |
+| `PUT /v1/me/topics/{name}` | Subscribe yourself to a topic. Idempotent. | `rig.notices:write` |
+| `DELETE /v1/me/topics/{name}` | Unsubscribe yourself. Idempotent. | `rig.notices:write` |
+| `PUT /v1/teams/{team}/topics/{name}` | Subscribe a team to a topic; the caller must be a member. Records `subscribed_by`. Idempotent. | `rig.notices:write` |
+| `DELETE /v1/teams/{team}/topics/{name}` | Unsubscribe a team; the caller must be a member. Idempotent. | `rig.notices:write` |
 | `/healthz`, `/readyz`, `/metrics`, `/openapi.json` | Ops. Unauthenticated. `/metrics` is Prometheus. | none |
 
-Decided: the ingest path is `/v1/events`, not `/v1/ingest`. Read results are scoped to the caller's teams unless the caller holds org-wide read. Org-wide read is `rig.read` together with `rig.read:org` (or `rig.admin`); `rig.read:org` alone grants nothing. Admin is CLI only (`rig-hq admin`: teams, membership, repo-to-team mapping, builtin tokens, `repo pending`, `repo approve TEAM KEY`, `repo reject TEAM KEY`, `join pending`, `join approve TEAM SUBJECT`, `join reject TEAM SUBJECT`); there is no admin HTTP.
+Decided: the ingest path is `/v1/events`, not `/v1/ingest`. Read results are scoped to the caller's teams unless the caller holds org-wide read. Org-wide read is `rig.read` together with `rig.read:org` (or `rig.admin`); `rig.read:org` alone grants nothing. Admin is CLI only (`rig-hq admin`: teams, membership, topics (`topic create|delete|list`, `team topic add|remove`), repo-to-team mapping, builtin tokens, `repo pending`, `repo approve TEAM KEY`, `repo reject TEAM KEY`, `join pending`, `join approve TEAM SUBJECT`, `join reject TEAM SUBJECT`); there is no admin HTTP.
 
 Amended write rule (approved; it replaces "the API has no human write path"):
 
@@ -75,8 +80,12 @@ Amended write rule (approved; it replaces "the API has no human write path"):
 - Admin (teams, membership, tokens, mapping, and approving or rejecting repo registrations and join requests) stays CLI only.
 - A pending repo registration or join request grants no visibility. Only `team_repos` and `team_members`, written by a member's registration or an admin, grant it.
 - A notice is advisory: never a lock, approval or workflow transition.
+- Notices go to addresses: `team/<team>` or `topic/<name>`. Topics are opt-in and are created and retired only through the admin CLI. A person subscribes themselves, and a member may subscribe their team; the two add up.
+- Posting to a team needs membership of that team. Cross-team announcements go through topics.
+- The four subscription routes (`PUT|DELETE /v1/me/topics/{name}` and `PUT|DELETE /v1/teams/{team}/topics/{name}`) sit under `rig.notices:write`. A team subscription is allowed to any member, because it changes every teammate's inbox but no visibility (topics are realm-public). It records `subscribed_by`, and any member or the admin CLI can undo it.
+- Sender responsibility: every topic reaches the whole realm. The server does not check what a notice says, so restricted details (for example a `subject.repo` or `subject.task` only some teams can see) must not go into broadly addressed notices.
 
-`rig.teams:join` is its own scope so that `rig.read`, held by dashboards and CI readers, cannot create audit rows, and so an operator can grant it without `rig.repos:register`. None of the three new scopes widens reads, and no read route accepts them in place of `rig.read`.
+`rig.teams:join` is its own scope so that `rig.read`, held by dashboards and CI readers, cannot create audit rows, and so an operator can grant it without `rig.repos:register`. None of the new scopes widens reads, and no read route accepts them in place of `rig.read`.
 
 ## Org model
 
@@ -160,4 +169,4 @@ Token spend and developer time are the same shape from different sources. Pricin
 3. Whether `rig-relay` later folds into rig as `rig sync`.
 4. How rig's own `docs/plan`, kept untracked on whichever machine maintains rig, records the rig-side change.
 5. How the relay is deployed per developer: manual, a systemd/launchd unit, or a rig queued hook. Partly answered in 0.2.0: `rig-relay install` writes a systemd user unit (Linux) or a LaunchAgent (macOS) per clone; a rig queued hook is still open.
-6. Notices: whether a notice may be sent to a team the sender does not belong to, and what key identifies an acknowledgement.
+6. Notices: settled. A notice may not be sent to a team the sender does not belong to, and an acknowledgement is keyed by notice and caller. See `docs/plan/specs/2026-12-08-notice-addresses.md`.
