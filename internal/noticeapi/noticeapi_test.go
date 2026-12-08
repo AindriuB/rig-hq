@@ -16,6 +16,7 @@ import (
 	"github.com/AindriuB/rig-hq/internal/noticeapi"
 	"github.com/AindriuB/rig-hq/internal/store/postgres"
 	"github.com/AindriuB/rig-hq/internal/store/postgres/pgtest"
+	"github.com/jackc/pgx/v5"
 )
 
 var ctx = context.Background()
@@ -37,21 +38,50 @@ func (authn) Authenticate(_ context.Context, tok string) (auth.Principal, error)
 		return auth.Principal{Subject: "lou", RealmID: 1, Scopes: []string{r, w}}, nil
 	case "multi": // in sdk and ui
 		return auth.Principal{Subject: "mia", RealmID: 1, Scopes: []string{r, w}}, nil
+	case "pub": // publisher in api (posts to api)
+		return auth.Principal{Subject: "pat", RealmID: 1, Scopes: []string{w}}, nil
+	case "orgread": // org-wide reader, also in api
+		return auth.Principal{Subject: "ann", RealmID: 1, Scopes: []string{r, w, auth.ScopeReadOrg}}, nil
 	case "admin":
 		return auth.Principal{Subject: "root", RealmID: 1, Scopes: []string{auth.ScopeAdmin}}, nil
 	}
 	return auth.Principal{}, auth.ErrInvalidToken
 }
 
+func mkTopic(t *testing.T, s *postgres.Store, name string) {
+	t.Helper()
+	sqlExec(t, `insert into topics (realm_id, name) values (1,$1)`, name)
+}
+
+// fixtureConn is a direct connection to the database setup created.
+var fixtureConn *pgx.Conn
+
+// sqlExec runs a fixture statement.
+func sqlExec(t *testing.T, sql string, args ...any) {
+	t.Helper()
+	if _, err := fixtureConn.Exec(ctx, sql, args...); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func setup(t *testing.T) (*postgres.Store, http.Handler) {
 	t.Helper()
-	s := pgtest.New(t)
+	dsn := pgtest.DSN(t)
+	s := pgtest.Open(t, dsn)
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var err error
+	if fixtureConn, err = pgx.Connect(ctx, dsn); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { fixtureConn.Close(ctx) })
 	for _, tm := range []string{"sdk", "api", "ui"} {
 		if err := s.CreateTeam(ctx, 1, tm); err != nil {
 			t.Fatal(err)
 		}
 	}
-	for tm, subs := range map[string][]string{"sdk": {"sam", "mia"}, "api": {"ann"}, "ui": {"uma", "mia"}} {
+	for tm, subs := range map[string][]string{"sdk": {"sam", "mia"}, "api": {"ann", "pat"}, "ui": {"uma", "mia"}} {
 		for _, sub := range subs {
 			if err := s.AddMember(ctx, 1, tm, sub); err != nil {
 				t.Fatal(err)
@@ -78,7 +108,7 @@ func do(t *testing.T, h http.Handler, tok, method, path, body string) (int, map[
 
 func publish(t *testing.T, h http.Handler, title string) string {
 	t.Helper()
-	code, m := do(t, h, "sdk", "POST", "/v1/notices", `{"audience":["api"],"title":"`+title+`"}`)
+	code, m := do(t, h, "pub", "POST", "/v1/notices", `{"audience":["api"],"title":"`+title+`"}`)
 	if code != 201 {
 		t.Fatalf("publish: %d %v", code, m)
 	}
@@ -95,7 +125,7 @@ func ids(m map[string]any) []string {
 
 func TestVisibleToAudienceOnly(t *testing.T) { // AC1, AC6
 	_, h := setup(t)
-	code, m := do(t, h, "sdk", "POST", "/v1/notices", `{"audience":["api"],"title":"bump","body":"b","subject":{"repo":"github.com/o/r","version":"2"}}`)
+	code, m := do(t, h, "pub", "POST", "/v1/notices", `{"audience":["api"],"title":"bump","body":"b","subject":{"repo":"github.com/o/r","version":"2"}}`)
 	if code != 201 {
 		t.Fatalf("%d %v", code, m)
 	}
@@ -105,7 +135,7 @@ func TestVisibleToAudienceOnly(t *testing.T) { // AC1, AC6
 		t.Fatalf("api: %d %v", code, m)
 	}
 	it := items[0].(map[string]any)
-	if !reflect.DeepEqual(it["audience"], []any{"api"}) || it["sender"] != "sam" || it["acked_at"] != nil {
+	if !reflect.DeepEqual(it["audience"], []any{"api"}) || it["sender"] != "pat" || !reflect.DeepEqual(it["to"], []any{"team/api"}) || !reflect.DeepEqual(it["via"], []any{"team/api"}) || it["acked_at"] != nil {
 		t.Fatalf("item %v", it)
 	}
 	if _, has := it["subject"].(map[string]any)["dependency"]; has {
@@ -115,8 +145,11 @@ func TestVisibleToAudienceOnly(t *testing.T) { // AC1, AC6
 	if len(m["items"].([]any)) != 0 {
 		t.Fatalf("ui saw %v", m)
 	}
+	if !reflect.DeepEqual(m["addresses"], []any{"team/ui"}) {
+		t.Fatalf("ui addresses: %v", m["addresses"])
+	}
 	for _, body := range []string{`{"title":"x","audience":["api"],"sender":"x"}`, `{"title":"x","audience":["api"],"realm":2}`, `{"title":"x","teams":["api"]}`} {
-		if code, _ := do(t, h, "sdk", "POST", "/v1/notices", body); code != 422 {
+		if code, _ := do(t, h, "pub", "POST", "/v1/notices", body); code != 422 {
 			t.Errorf("%s: %d", body, code)
 		}
 	}
@@ -198,7 +231,8 @@ func TestAck(t *testing.T) { // AC4
 }
 
 func TestPublishRules(t *testing.T) { // AC5
-	_, h := setup(t)
+	s, h := setup(t)
+	mkTopic(t, s, "live")
 	code, m := do(t, h, "apiread", "POST", "/v1/notices", `{"title":"x"}`)
 	if code != 403 || m["code"] != "INSUFFICIENT_SCOPE" {
 		t.Fatalf("read: %d %v", code, m)
@@ -209,13 +243,34 @@ func TestPublishRules(t *testing.T) { // AC5
 	if code, m = do(t, h, "loner", "POST", "/v1/notices", `{"title":"x","audience":["api"]}`); code != 403 || m["code"] != "NOT_A_TEAM_MEMBER" {
 		t.Fatalf("loner: %d %v", code, m)
 	}
+	// Non-member and missing team give byte-identical 403s.
+	var bodies []string
+	for _, aud := range []string{"api", "ghost"} {
+		req := httptest.NewRequest("POST", "/v1/notices", strings.NewReader(`{"title":"x","to":["team/`+aud+`"]}`))
+		req.Header.Set("Authorization", "Bearer sdk")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != 403 {
+			t.Fatalf("%s: %d", aud, rec.Code)
+		}
+		bodies = append(bodies, rec.Body.String())
+	}
+	if bodies[0] != bodies[1] {
+		t.Fatalf("403 bodies differ: %q %q", bodies[0], bodies[1])
+	}
+	// "audience":[] with "to" is accepted; the 201 body carries to.
+	if code, m = do(t, h, "sdk", "POST", "/v1/notices", `{"title":"x","audience":[],"to":["team/sdk"]}`); code != 201 || !reflect.DeepEqual(m["to"], []any{"team/sdk"}) {
+		t.Fatalf("audience [] with to: %d %v", code, m)
+	}
+	if code, m = do(t, h, "loner", "POST", "/v1/notices", `{"title":"x","to":["topic/live"]}`); code != 201 {
+		t.Fatalf("loner to topic: %d %v", code, m)
+	}
 	// Single-team sender: empty audience is their own team.
 	if code, m = do(t, h, "sdk", "POST", "/v1/notices", `{"title":"self"}`); code != 201 {
 		t.Fatalf("default audience: %d %v", code, m)
 	}
 	cases := []struct{ tok, body, code string }{
 		{"multi", `{"title":"x"}`, "AUDIENCE_REQUIRED"},
-		{"sdk", `{"title":"x","audience":["ghost"]}`, "UNKNOWN_TEAM"},
 		{"sdk", `{"title":"","audience":["api"]}`, "INVALID_NOTICE"},
 		{"sdk", `{"title":"a\u0007b","audience":["api"]}`, "INVALID_NOTICE"},
 		{"sdk", `{"title":"x","audience":["Bad Name"]}`, "INVALID_NOTICE"},
@@ -224,6 +279,10 @@ func TestPublishRules(t *testing.T) { // AC5
 		{"sdk", `not json`, "INVALID_NOTICE"},
 		{"sdk", `{"title":"` + strings.Repeat("a", 201) + `"}`, "INVALID_NOTICE"},
 		{"sdk", `{"title":"x","audience":[` + strings.TrimSuffix(strings.Repeat(`"api",`, 21), ",") + `]}`, "INVALID_NOTICE"},
+		{"sdk", `{"title":"x","to":[` + strings.TrimSuffix(strings.Repeat(`"team/sdk",`, 21), ",") + `]}`, "INVALID_NOTICE"},
+		{"sdk", `{"title":"x","to":["team/sdk"],"audience":["sdk"]}`, "INVALID_NOTICE"},
+		{"sdk", `{"title":"x","to":["team/sdk","nope"]}`, "INVALID_ADDRESS"},
+		{"sdk", `{"title":"x","to":["topic/nope"]}`, "UNKNOWN_TOPIC"},
 		{"sdk", `{"title":"x","subject":{"task":"` + strings.Repeat("a", 201) + `"}}`, "INVALID_NOTICE"},
 		{"sdk", `{"title":"x"}` + strings.Repeat(" ", 64<<10), "INVALID_NOTICE"},
 	}
@@ -256,7 +315,7 @@ func TestTimestampsAreUTC(t *testing.T) { // AC7
 	time.Local = time.FixedZone("X", 5*3600)
 	defer func() { time.Local = old }()
 	_, h := setup(t)
-	_, pub := do(t, h, "sdk", "POST", "/v1/notices", `{"audience":["api"],"title":"t"}`)
+	_, pub := do(t, h, "pub", "POST", "/v1/notices", `{"audience":["api"],"title":"t"}`)
 	id := pub["id"].(string)
 	_, ack := do(t, h, "api", "POST", "/v1/notices/"+id+"/ack", `{}`)
 	_, inbox := do(t, h, "api", "GET", "/v1/notices", "")
@@ -270,5 +329,94 @@ func TestTimestampsAreUTC(t *testing.T) { // AC7
 	}
 	if ack["acked_at"] != it["acked_at"] {
 		t.Errorf("acked_at differs: %v vs %v", ack["acked_at"], it["acked_at"])
+	}
+}
+
+func TestTopicsAddressesAndSingleRead(t *testing.T) { // AC5, AC6, AC7
+	s, h := setup(t)
+	mkTopic(t, s, "dep/sdk")
+	sqlExec(t, `insert into topic_subscriptions (realm_id, topic, subject) values (1,'dep/sdk','uma')`)
+	// Published by sdk to its own team and the topic.
+	code, m := do(t, h, "sdk", "POST", "/v1/notices", `{"title":"t","to":["topic/dep/sdk","team/sdk"]}`)
+	if code != 201 {
+		t.Fatalf("publish: %d %v", code, m)
+	}
+	// ui subscriber sees it once, with only the topic in to/audience.
+	_, m = do(t, h, "ui", "GET", "/v1/notices", "")
+	it := m["items"].([]any)[0].(map[string]any)
+	if len(m["items"].([]any)) != 1 || !reflect.DeepEqual(it["to"], []any{"topic/dep/sdk"}) ||
+		!reflect.DeepEqual(it["via"], []any{"topic/dep/sdk"}) || !reflect.DeepEqual(it["audience"], []any{}) ||
+		!reflect.DeepEqual(m["addresses"], []any{"team/ui", "topic/dep/sdk"}) {
+		t.Fatalf("ui inbox: %v", m)
+	}
+}
+
+func TestSingleAddressRead(t *testing.T) { // AC6
+	s, h := setup(t)
+	mkTopic(t, s, "dep/sdk")
+	_, m := do(t, h, "sdk", "POST", "/v1/notices", `{"title":"t","to":["topic/dep/sdk","team/sdk"]}`)
+	id := m["id"].(string)
+	var code int
+	// api is not subscribed: not in inbox, but reads the address and acks.
+	_, m = do(t, h, "api", "GET", "/v1/notices", "")
+	if len(m["items"].([]any)) != 0 {
+		t.Fatalf("api inbox: %v", m)
+	}
+	code, m = do(t, h, "api", "GET", "/v1/notices?address=topic/dep/sdk&since=0", "")
+	if code != 200 || len(m["items"].([]any)) != 1 || m["items"].([]any)[0].(map[string]any)["id"] != id ||
+		!reflect.DeepEqual(m["items"].([]any)[0].(map[string]any)["via"], []any{"topic/dep/sdk"}) {
+		t.Fatalf("topic read: %d %v", code, m)
+	}
+	if code, m = do(t, h, "api", "GET", "/v1/notices?address=topic/nope", ""); code != 404 || m["code"] != "UNKNOWN_TOPIC" {
+		t.Fatalf("unknown topic read: %d %v", code, m)
+	}
+}
+
+func TestTeamAddressReadAuthorization(t *testing.T) { // AC6, AC7
+	s, h := setup(t)
+	mkTopic(t, s, "dep/sdk")
+	_, m := do(t, h, "sdk", "POST", "/v1/notices", `{"title":"t","to":["topic/dep/sdk","team/sdk"]}`)
+	id := m["id"].(string)
+	if code, _ := do(t, h, "api", "POST", "/v1/notices/"+id+"/ack", ""); code != 201 {
+		t.Fatalf("topic ack: %d", code)
+	}
+	var code int
+	// Team reads: member ok, non-member and missing team identical 403.
+	if code, _ = do(t, h, "multi", "GET", "/v1/notices?address=team/sdk", ""); code != 200 {
+		t.Fatalf("member read: %d", code)
+	}
+	c1, b1 := do(t, h, "api", "GET", "/v1/notices?address=team/sdk", "")
+	c2, b2 := do(t, h, "api", "GET", "/v1/notices?address=team/ghost", "")
+	if c1 != 403 || c2 != 403 || !reflect.DeepEqual(b1, b2) {
+		t.Fatalf("403s: %d %v / %d %v", c1, b1, c2, b2)
+	}
+	// Org-wide reader: any team, 404 only for a never-seen name; inbox carries own addresses.
+	if code, m = do(t, h, "orgread", "GET", "/v1/notices?address=team/sdk", ""); code != 200 || len(m["items"].([]any)) != 1 {
+		t.Fatalf("org read: %d %v", code, m)
+	}
+	if code, m = do(t, h, "orgread", "GET", "/v1/notices?address=team/ghost", ""); code != 404 || m["code"] != "UNKNOWN_TEAM" {
+		t.Fatalf("org ghost: %d %v", code, m)
+	}
+	_, m = do(t, h, "orgread", "GET", "/v1/notices", "")
+	if !reflect.DeepEqual(m["addresses"], []any{"team/api"}) || len(m["items"].([]any)) != 1 ||
+		!reflect.DeepEqual(m["items"].([]any)[0].(map[string]any)["via"], []any{}) {
+		t.Fatalf("org inbox: %v", m)
+	}
+	if code, _ = do(t, h, "api", "GET", "/v1/notices?address=team/api&bogus=1", ""); code != 400 {
+		t.Fatalf("extra param: %d", code)
+	}
+}
+
+func TestOrgReaderReadsDeletedTeamAndAcks(t *testing.T) { // AC6, AC7
+	_, h := setup(t)
+	id := publish(t, h, "x")
+	sqlExec(t, `delete from team_members where team='api'`)
+	sqlExec(t, `delete from teams where name='api'`)
+	code, m := do(t, h, "orgread", "GET", "/v1/notices?address=team/api&since=0", "")
+	if code != 200 || len(m["items"].([]any)) != 1 {
+		t.Fatalf("deleted team read: %d %v", code, m)
+	}
+	if code, _ = do(t, h, "orgread", "POST", "/v1/notices/"+id+"/ack", ""); code != 201 {
+		t.Fatalf("org ack: %d", code)
 	}
 }

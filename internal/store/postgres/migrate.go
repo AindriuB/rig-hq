@@ -53,7 +53,10 @@ func loadMigrations() ([]migration, error) {
 // Migrate applies the embedded migrations in ascending order, each in its own
 // transaction. It holds an advisory lock for the whole run, so any number of
 // nodes may call it at once.
-func (s *Store) Migrate(ctx context.Context) error {
+func (s *Store) Migrate(ctx context.Context) error { return s.migrate(ctx, 0) }
+
+// migrate applies migrations up to and including version upTo; 0 means all.
+func (s *Store) migrate(ctx context.Context, upTo int) error {
 	migs, err := loadMigrations()
 	if err != nil {
 		return err
@@ -99,6 +102,9 @@ func (s *Store) Migrate(ctx context.Context) error {
 	}
 
 	for _, m := range migs {
+		if upTo > 0 && m.version > upTo {
+			break
+		}
 		if sum, ok := applied[m.version]; ok {
 			if sum != m.checksum {
 				return fmt.Errorf("migrate: version %d (%s): checksum changed since it was applied", m.version, m.name)

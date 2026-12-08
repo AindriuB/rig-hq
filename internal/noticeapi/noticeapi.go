@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/AindriuB/rig-hq/internal/access"
+	"github.com/AindriuB/rig-hq/internal/address"
 	"github.com/AindriuB/rig-hq/internal/api"
 	"github.com/AindriuB/rig-hq/internal/auth"
 	"github.com/AindriuB/rig-hq/internal/httpx"
@@ -37,8 +38,12 @@ const (
 type Store interface {
 	TeamsOf(ctx context.Context, realm int64, subject string) ([]string, error)
 	PublishNotice(ctx context.Context, realm int64, in postgres.NoticeInput) (postgres.Notice, error)
-	ListNotices(ctx context.Context, realm int64, teams []string, subject string, since int64, limit int) ([]postgres.Notice, error)
-	AckNotice(ctx context.Context, realm int64, id string, teams []string, in postgres.AckInput) (postgres.Ack, bool, error)
+	AddressSet(ctx context.Context, realm int64, subject string, teams []string) ([]string, error)
+	ListNotices(ctx context.Context, realm int64, all bool, addrs, teams []string, subject string, since int64, limit int) ([]postgres.Notice, error)
+	ListNoticesAt(ctx context.Context, realm int64, addr string, all bool, teams []string, subject string, since int64, limit int) ([]postgres.Notice, error)
+	TopicLive(ctx context.Context, realm int64, name string) (bool, error)
+	TeamAddressKnown(ctx context.Context, realm int64, team string) (bool, error)
+	AckNotice(ctx context.Context, realm int64, id string, all bool, addrs []string, in postgres.AckInput) (postgres.Ack, bool, error)
 }
 
 // Deps are the handlers' dependencies.
@@ -61,6 +66,7 @@ type handler struct{ d Deps }
 
 type publishReq struct {
 	Audience []string `json:"audience"`
+	To       []string `json:"to"`
 	Title    string   `json:"title"`
 	Body     string   `json:"body"`
 	Subject  struct {
@@ -87,19 +93,10 @@ func noControl(s string) bool {
 	return utf8.ValidString(s) && !slices.ContainsFunc([]rune(s), unicode.IsControl)
 }
 
-// resolveAudience is the interim sender rule: the sender must belong to a
-// team; an empty audience means the sender's only team.
-func resolveAudience(sender, requested []string) ([]string, string, string) {
-	if len(sender) == 0 {
-		return nil, "NOT_A_TEAM_MEMBER", "sender is not a member of any team"
-	}
-	if len(requested) > 0 {
-		return requested, "", ""
-	}
-	if len(sender) > 1 {
-		return nil, "AUDIENCE_REQUIRED", "audience is required when the sender is in several teams"
-	}
-	return sender, "", ""
+// notMember is the one 403 for "not a member" and "no such team"; its body must
+// not differ between the two.
+func notMember(w http.ResponseWriter) {
+	httpx.Problem(w, http.StatusForbidden, "NOT_A_TEAM_MEMBER", "not a member of the addressed team", nil)
 }
 
 func invalid(w http.ResponseWriter, code, detail string) {
@@ -121,15 +118,27 @@ func (h *handler) publish(w http.ResponseWriter, r *http.Request) {
 	case len(req.Body) > maxBody || !utf8.ValidString(req.Body):
 		invalid(w, "INVALID_NOTICE", "body must be valid UTF-8 of at most 8 KiB")
 		return
-	case len(req.Audience) > maxAudience:
-		invalid(w, "INVALID_NOTICE", "audience has more than 20 teams")
+	case len(req.Audience) > 0 && len(req.To) > 0:
+		invalid(w, "INVALID_NOTICE", "give either to or audience, not both")
 		return
+	case len(req.Audience) > maxAudience || len(req.To) > maxAudience:
+		invalid(w, "INVALID_NOTICE", "to and audience hold at most 20 entries")
+		return
+	}
+	to := []string{}
+	for _, a := range req.To {
+		if _, _, err := address.Parse(a); err != nil {
+			httpx.Problem(w, http.StatusUnprocessableEntity, "INVALID_ADDRESS", err.Error(), map[string]any{"field": a})
+			return
+		}
+		to = append(to, a)
 	}
 	for _, t := range req.Audience {
 		if err := teamname.Valid(t); err != nil {
 			invalid(w, "INVALID_NOTICE", err.Error())
 			return
 		}
+		to = append(to, address.Team(t))
 	}
 	for _, s := range []string{sub.Repo, sub.Dependency, sub.Version, sub.Task} {
 		if len(s) > maxSubject || !noControl(s) {
@@ -143,48 +152,46 @@ func (h *handler) publish(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	mine, err := h.d.Store.TeamsOf(r.Context(), p.RealmID, p.Subject)
-	if err != nil {
-		httpx.StoreError(w, h.d.Log, err)
-		return
-	}
-	aud, code, detail := resolveAudience(mine, req.Audience)
-	switch code {
-	case "NOT_A_TEAM_MEMBER":
-		httpx.Problem(w, http.StatusForbidden, code, detail, nil)
-		return
-	case "AUDIENCE_REQUIRED":
-		invalid(w, code, detail)
-		return
-	}
 	n, err := h.d.Store.PublishNotice(r.Context(), p.RealmID, postgres.NoticeInput{
 		Sender: p.Subject, TokenID: p.TokenID, Title: req.Title, Body: req.Body,
 		SubjectRepo: sub.Repo, SubjectDependency: sub.Dependency, SubjectVersion: sub.Version, SubjectTask: sub.Task,
-		Audience: aud,
+		To: to,
 	})
-	if errors.Is(err, postgres.ErrUnknownTeam) {
-		invalid(w, "UNKNOWN_TEAM", "audience names a team that does not exist")
+	switch {
+	case errors.Is(err, postgres.ErrNotMember):
+		notMember(w)
 		return
-	}
-	if err != nil {
+	case errors.Is(err, postgres.ErrUnknownTopic):
+		invalid(w, "UNKNOWN_TOPIC", "to names a topic that does not exist")
+		return
+	case errors.Is(err, postgres.ErrAudienceRequired):
+		invalid(w, "AUDIENCE_REQUIRED", "to is required when the destination is ambiguous")
+		return
+	case err != nil:
 		httpx.StoreError(w, h.d.Log, err)
 		return
 	}
-	httpx.JSON(w, http.StatusCreated, map[string]any{"id": n.ID, "pos": n.Pos, "created_at": n.CreatedAt.UTC().Format(time.RFC3339Nano)})
+	httpx.JSON(w, http.StatusCreated, map[string]any{"id": n.ID, "pos": n.Pos, "created_at": n.CreatedAt.UTC().Format(time.RFC3339Nano), "to": n.To})
 }
 
-func (h *handler) scope(w http.ResponseWriter, r *http.Request) (auth.Principal, access.Scope, bool) {
+// callerScope loads the caller's teams once (org-wide readers included) and
+// resolves the read scope from them.
+func (h *handler) callerScope(w http.ResponseWriter, r *http.Request) (auth.Principal, access.Scope, []string, bool) {
 	p, _ := auth.FromContext(r.Context())
-	sc, err := access.Resolve(r.Context(), h.d.Store.TeamsOf, p)
-	if err != nil {
-		httpx.StoreError(w, h.d.Log, err)
-		return p, sc, false
+	teams, err := h.d.Store.TeamsOf(r.Context(), p.RealmID, p.Subject)
+	if err == nil {
+		var sc access.Scope
+		sc, err = access.Resolve(r.Context(), func(context.Context, int64, string) ([]string, error) { return teams, nil }, p)
+		if err == nil {
+			return p, sc, teams, true
+		}
 	}
-	return p, sc, true
+	httpx.StoreError(w, h.d.Log, err)
+	return p, access.Scope{}, nil, false
 }
 
 func (h *handler) inbox(w http.ResponseWriter, r *http.Request) {
-	q, ok := httpx.Query(w, r, "since", "limit")
+	q, ok := httpx.Query(w, r, "since", "limit", "address")
 	if !ok {
 		return
 	}
@@ -200,14 +207,27 @@ func (h *handler) inbox(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	p, sc, ok := h.scope(w, r)
+	p, sc, teams, ok := h.callerScope(w, r)
 	if !ok {
 		return
 	}
-	ns, err := h.d.Store.ListNotices(r.Context(), p.RealmID, sc.TeamFilter(), p.Subject, since, limit)
-	if err != nil {
-		httpx.StoreError(w, h.d.Log, err)
-		return
+	ctx := r.Context()
+	var ns []postgres.Notice
+	var addrs []string
+	var err error
+	if q.Has("address") {
+		ns, ok = h.readAddress(w, r, q.Get("address"), sc, teams, p, since, limit)
+		if !ok {
+			return
+		}
+	} else {
+		if addrs, err = h.d.Store.AddressSet(ctx, p.RealmID, p.Subject, teams); err == nil {
+			ns, err = h.d.Store.ListNotices(ctx, p.RealmID, sc.All, addrs, teams, p.Subject, since, limit)
+		}
+		if err != nil {
+			httpx.StoreError(w, h.d.Log, err)
+			return
+		}
 	}
 	items := make([]map[string]any, 0, len(ns))
 	next := since
@@ -219,9 +239,17 @@ func (h *handler) inbox(w http.ResponseWriter, r *http.Request) {
 				subj[k] = v
 			}
 		}
-		aud := n.Audience
-		if aud == nil {
-			aud = []string{}
+		aud, to, via := []string{}, n.To, n.Via
+		for _, a := range n.To {
+			if k, name, err := address.Parse(a); err == nil && k == address.KindTeam {
+				aud = append(aud, name)
+			}
+		}
+		if to == nil {
+			to = []string{}
+		}
+		if via == nil {
+			via = []string{}
 		}
 		var acked any
 		if n.AckedAt != nil {
@@ -229,10 +257,59 @@ func (h *handler) inbox(w http.ResponseWriter, r *http.Request) {
 		}
 		items = append(items, map[string]any{"id": n.ID, "pos": n.Pos, "sender": n.Sender,
 			"created_at": n.CreatedAt.UTC().Format(time.RFC3339Nano), "title": n.Title, "body": n.Body, "subject": subj,
-			"audience": aud, "acked_at": acked})
+			"audience": aud, "to": to, "via": via, "acked_at": acked})
 		next = n.Pos
 	}
-	httpx.JSON(w, http.StatusOK, map[string]any{"items": items, "next_since": next})
+	resp := map[string]any{"items": items, "next_since": next}
+	if !q.Has("address") {
+		resp["addresses"] = addrs
+	}
+	httpx.JSON(w, http.StatusOK, resp)
+}
+
+// readAddress serves the single-address read (spec section 5). It writes the
+// error response itself and reports false.
+func (h *handler) readAddress(w http.ResponseWriter, r *http.Request, addr string, sc access.Scope, teams []string, p auth.Principal, since int64, limit int) ([]postgres.Notice, bool) {
+	ctx := r.Context()
+	kind, name, err := address.Parse(addr)
+	if err != nil {
+		httpx.InvalidParam(w, "address", err.Error())
+		return nil, false
+	}
+	switch kind {
+	case address.KindTopic:
+		live, err := h.d.Store.TopicLive(ctx, p.RealmID, name)
+		if err != nil {
+			httpx.StoreError(w, h.d.Log, err)
+			return nil, false
+		}
+		if !live {
+			httpx.Problem(w, http.StatusNotFound, "UNKNOWN_TOPIC", "no such topic", nil)
+			return nil, false
+		}
+	case address.KindTeam:
+		if !sc.All && !slices.Contains(teams, name) {
+			notMember(w)
+			return nil, false
+		}
+		if sc.All {
+			known, err := h.d.Store.TeamAddressKnown(ctx, p.RealmID, name)
+			if err != nil {
+				httpx.StoreError(w, h.d.Log, err)
+				return nil, false
+			}
+			if !known {
+				httpx.Problem(w, http.StatusNotFound, "UNKNOWN_TEAM", "no such team", nil)
+				return nil, false
+			}
+		}
+	}
+	ns, err := h.d.Store.ListNoticesAt(ctx, p.RealmID, addr, sc.All, teams, p.Subject, since, limit)
+	if err != nil {
+		httpx.StoreError(w, h.d.Log, err)
+		return nil, false
+	}
+	return ns, true
 }
 
 func (h *handler) ack(w http.ResponseWriter, r *http.Request) {
@@ -247,11 +324,16 @@ func (h *handler) ack(w http.ResponseWriter, r *http.Request) {
 		invalid(w, "INVALID_ACK", "task must be at most 4 KiB with no control characters")
 		return
 	}
-	p, sc, ok := h.scope(w, r)
+	p, sc, teams, ok := h.callerScope(w, r)
 	if !ok {
 		return
 	}
-	a, created, err := h.d.Store.AckNotice(r.Context(), p.RealmID, r.PathValue("id"), sc.TeamFilter(),
+	addrs, err := h.d.Store.AddressSet(r.Context(), p.RealmID, p.Subject, teams)
+	if err != nil {
+		httpx.StoreError(w, h.d.Log, err)
+		return
+	}
+	a, created, err := h.d.Store.AckNotice(r.Context(), p.RealmID, r.PathValue("id"), sc.All, addrs,
 		postgres.AckInput{Subject: p.Subject, TokenID: p.TokenID, Task: req.Task})
 	if errors.Is(err, postgres.ErrNotFound) {
 		httpx.Problem(w, http.StatusNotFound, "NOT_FOUND", "not found", nil)
