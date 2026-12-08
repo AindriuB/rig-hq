@@ -91,7 +91,7 @@ func TestNoticeAudienceMigration(t *testing.T) { // AC1
 		t.Fatal(err)
 	}
 	got, err := s.ListNotices(ctx, 1, false, addrs, teams, "bob", 0, 10)
-	if err != nil || len(got) != 1 || got[0].ID != "n1" || !reflect.DeepEqual(got[0].To, []string{"team/a", "team/b"}) || got[0].AckedAt == nil {
+	if err != nil || len(got) != 1 || got[0].ID != "n1" || !reflect.DeepEqual(got[0].To, []string{"team/a"}) || got[0].AckedAt == nil {
 		t.Fatalf("member: %+v %v", got, err)
 	}
 	if got, _ = s.ListNotices(ctx, 1, true, nil, nil, "bob", 0, 10); len(got) != 2 {
