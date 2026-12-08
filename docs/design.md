@@ -61,7 +61,7 @@ Versioned under `/v1`, described by OpenAPI, served at `/openapi.json`.
 | `GET /v1/me` | The caller's subject, realm, scopes, teams and pending join requests; `?repo=KEY` adds a visibility state. | `rig.read` |
 | `POST /v1/join-requests` | Ask to join a team; stored pending until an admin approves. | `rig.teams:join` |
 | `POST /v1/repo-registrations` | A team member maps a repo; anyone else creates a pending request. | `rig.repos:register` |
-| `POST /v1/notices` | Publish an advisory notice to addresses (`team/<team>`, `topic/<name>`) given in `to`; with none given it goes to the sender's team (the repo's team when the sender is in several). `audience` (team names) is deprecated and cannot be sent with `to`. Posting to a team needs membership of it. | `rig.notices:write` |
+| `POST /v1/notices` | Publish an advisory notice to addresses (`team/<team>`, `topic/<name>`) given in `to`; with none given it goes to the sender's team (the repo's team when the sender is in several, or 422 AUDIENCE_REQUIRED otherwise). `audience` (team names) is deprecated and a non-empty `audience` cannot be sent with `to`. Posting to a team needs membership of it. | `rig.notices:write` |
 | `GET /v1/notices?since=` | The caller's address set: their teams and the topics they or their teams subscribe to. The response lists `addresses`; each notice carries `to` and `via`. `?address=ADDR` reads one address instead, whatever the caller subscribes to (a team address needs membership; org-wide readers may read any). | `rig.read` |
 | `POST /v1/notices/{id}/ack` | Acknowledge a visible notice. | `rig.notices:write` |
 | `GET /v1/topics` | Live topics in the realm, with whether the caller and their teams subscribe. | `rig.read` |
@@ -102,7 +102,7 @@ rig-hq is an OAuth2 resource server. Two modes sit behind one principal model (s
 | `oidc` | Validates JWTs from any standard issuer via discovery and JWKS. Accepted audiences and client IDs are configurable. Authorization comes from the `scope` claim, falling back to `scp` when `scope` is absent (`rig.events:write`, `rig.read`, `rig.admin`). Either claim may be a space-separated string or an array of strings. Team membership is held in rig-hq (admin CLI), not read from tokens. A configurable groups claim is a later option. |
 | `builtin` | The out-of-the-box default, because cost data will later be commercially sensitive. rig-hq issues personal access tokens, stored hashed, scoped and expiring, managed by `rig-hq admin token create\|list\|revoke`. |
 
-Scopes: `rig.events:write`, `rig.read`, `rig.read:org`, `rig.cost:read`, `rig.admin`, `rig.repos:register` (map a repo or request its mapping), `rig.teams:join` (ask to join a team), `rig.notices:write` (publish or acknowledge a notice, subscribe a team to a topic). `rig.cost:read` guards money and is never implied by a read scope; token counts are not money and stay visible under `rig.read`. No route uses it yet (decided for 0.2.0, DECISIONS.md, 2026-11-29).
+Scopes: `rig.events:write`, `rig.read`, `rig.read:org`, `rig.cost:read`, `rig.admin`, `rig.repos:register` (map a repo or request its mapping), `rig.teams:join` (ask to join a team), `rig.notices:write` (publish or acknowledge a notice, manage topic subscriptions). `rig.cost:read` guards money and is never implied by a read scope; token counts are not money and stay visible under `rig.read`. No route uses it yet (decided for 0.2.0, DECISIONS.md, 2026-11-29).
 
 There is no anonymous access in any mode. Production guidance requires TLS.
 
