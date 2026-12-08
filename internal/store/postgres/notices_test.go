@@ -8,6 +8,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/AindriuB/rig-hq/internal/store/postgres"
 	"github.com/AindriuB/rig-hq/internal/store/postgres/pgtest"
@@ -83,16 +86,120 @@ func TestNoticeAudienceMigration(t *testing.T) { // AC1
 		t.Fatal(err)
 	}
 	teams := []string{"a"}
-	addrs, _ := s.AddressSet(ctx, 1, "bob", teams)
-	got, err := s.ListNotices(ctx, 1, false, addrs, []string{"a", "b"}, "bob", 0, 10)
+	addrs, err := s.AddressSet(ctx, 1, "bob", teams)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.ListNotices(ctx, 1, false, addrs, teams, "bob", 0, 10)
 	if err != nil || len(got) != 1 || got[0].ID != "n1" || !reflect.DeepEqual(got[0].To, []string{"team/a", "team/b"}) || got[0].AckedAt == nil {
 		t.Fatalf("member: %+v %v", got, err)
 	}
 	if got, _ = s.ListNotices(ctx, 1, true, nil, nil, "bob", 0, 10); len(got) != 2 {
 		t.Fatalf("all: %+v", got)
 	}
+	bTeams := []string{"b"}
+	bAddrs, err := s.AddressSet(ctx, 1, "carl", bTeams)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err = s.ListNotices(ctx, 1, false, bAddrs, bTeams, "carl", 0, 10)
+	if err != nil || len(got) != 1 || got[0].ID != "n1" || !reflect.DeepEqual(got[0].To, []string{"team/b"}) {
+		t.Fatalf("b-only: %+v %v", got, err)
+	}
 	if _, err := s.PoolExec(ctx, `select 1 from notice_audience`); err == nil {
 		t.Fatal("notice_audience still exists")
+	}
+}
+
+// publishRace holds a row lock on topic x in a second transaction, starts a
+// publish to topic/x, waits until it is blocked on a lock, then retires x and
+// commits (or rolls back). rows counts notices and addresses left behind.
+func publishRace(t *testing.T, retire bool) (n postgres.Notice, err error, rows int) {
+	t.Helper()
+	dsn := pgtest.DSN(t)
+	s := pgtest.Open(t, dsn)
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	mkTopic(t, s, "x", false)
+	conn, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `select 1 from topics where realm_id=1 and name='x' for update`); err != nil {
+		t.Fatal(err)
+	}
+	mon, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mon.Close(ctx)
+	type res struct {
+		n   postgres.Notice
+		err error
+	}
+	done := make(chan res, 1)
+	go func() {
+		n, err := s.PublishNotice(ctx, 1, postgres.NoticeInput{Sender: "s", Title: "t", To: []string{"topic/x"}})
+		done <- res{n, err}
+	}()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		var waiting int
+		if err := mon.QueryRow(ctx, `select count(*) from pg_stat_activity
+			where datname=current_database() and wait_event_type='Lock'`).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+		if waiting > 0 {
+			break
+		}
+		select {
+		case r := <-done:
+			t.Fatalf("publish finished without blocking: %+v %v", r.n, r.err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("publish never blocked on a lock")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if retire {
+		if _, err := tx.Exec(ctx, `update topics set deleted_at=now() where realm_id=1 and name='x'`); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+	} else if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	r := <-done
+	if err := mon.QueryRow(ctx, `select (select count(*) from notices)+(select count(*) from notice_addresses)`).Scan(&rows); err != nil {
+		t.Fatal(err)
+	}
+	return r.n, r.err, rows
+}
+
+func TestNoticePublishRacesTopicRetire(t *testing.T) { // AC2, AC3
+	n, err, rows := publishRace(t, true)
+	if !errors.Is(err, postgres.ErrUnknownTopic) {
+		t.Fatalf("want ErrUnknownTopic, got %+v %v", n, err)
+	}
+	if rows != 0 {
+		t.Fatalf("rows left: %d", rows)
+	}
+}
+
+func TestNoticePublishRacesTopicRollback(t *testing.T) { // AC4
+	n, err, _ := publishRace(t, false)
+	if err != nil || !reflect.DeepEqual(n.To, []string{"topic/x"}) {
+		t.Fatalf("got %+v %v", n, err)
 	}
 }
 
