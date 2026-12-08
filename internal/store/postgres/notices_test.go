@@ -114,7 +114,7 @@ func TestNoticeAudienceMigration(t *testing.T) { // AC1
 // publishRace holds a row lock on topic x in a second transaction, starts a
 // publish to topic/x, waits until it is blocked on a lock, then retires x and
 // commits (or rolls back). rows counts notices and addresses left behind.
-func publishRace(t *testing.T, retire bool) (n postgres.Notice, err error, rows int) {
+func publishRace(t *testing.T, retire bool) (n postgres.Notice, rows int, err error) {
 	t.Helper()
 	dsn := pgtest.DSN(t)
 	s := pgtest.Open(t, dsn)
@@ -183,11 +183,11 @@ func publishRace(t *testing.T, retire bool) (n postgres.Notice, err error, rows 
 	if err := mon.QueryRow(ctx, `select (select count(*) from notices)+(select count(*) from notice_addresses)`).Scan(&rows); err != nil {
 		t.Fatal(err)
 	}
-	return r.n, r.err, rows
+	return r.n, rows, r.err
 }
 
 func TestNoticePublishRacesTopicRetire(t *testing.T) { // AC2, AC3
-	n, err, rows := publishRace(t, true)
+	n, rows, err := publishRace(t, true)
 	if !errors.Is(err, postgres.ErrUnknownTopic) {
 		t.Fatalf("want ErrUnknownTopic, got %+v %v", n, err)
 	}
@@ -197,7 +197,7 @@ func TestNoticePublishRacesTopicRetire(t *testing.T) { // AC2, AC3
 }
 
 func TestNoticePublishRacesTopicRollback(t *testing.T) { // AC4
-	n, err, _ := publishRace(t, false)
+	n, _, err := publishRace(t, false)
 	if err != nil || !reflect.DeepEqual(n.To, []string{"topic/x"}) {
 		t.Fatalf("got %+v %v", n, err)
 	}
