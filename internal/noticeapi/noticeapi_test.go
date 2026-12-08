@@ -292,6 +292,17 @@ func TestPublishRules(t *testing.T) { // AC5
 			t.Errorf("%.40s: %d %v want %s", c.body, code, m["code"], c.code)
 		}
 	}
+	// INVALID_ADDRESS names the bad entry in field.
+	if code, m := do(t, h, "sdk", "POST", "/v1/notices", `{"title":"x","to":["team/sdk","nope"]}`); code != 422 || m["field"] != "nope" {
+		t.Errorf("invalid address field: %d %v", code, m)
+	}
+	// {"audience":[]} alone: own team for a single-team sender, required for a multi-team one.
+	if code, m := do(t, h, "sdk", "POST", "/v1/notices", `{"title":"x","audience":[]}`); code != 201 || !reflect.DeepEqual(m["to"], []any{"team/sdk"}) {
+		t.Errorf("empty audience single-team: %d %v", code, m)
+	}
+	if code, m := do(t, h, "multi", "POST", "/v1/notices", `{"title":"x","audience":[]}`); code != 422 || m["code"] != "AUDIENCE_REQUIRED" {
+		t.Errorf("empty audience multi-team: %d %v", code, m)
+	}
 }
 
 func TestInboxParamsAndAckBody(t *testing.T) {
