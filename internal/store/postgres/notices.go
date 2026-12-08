@@ -162,7 +162,7 @@ func (s *Store) publishNoticeTx(ctx context.Context, tx pgx.Tx, realm int64, in 
 		}
 		if len(topics) > 0 {
 			live, err := queryStrings(ctx, tx, `select name from topics
-				where realm_id=$1 and name = any($2) and deleted_at is null`, realm, topics)
+				where realm_id=$1 and name = any($2) and deleted_at is null for share`, realm, topics)
 			if err != nil {
 				return err
 			}
