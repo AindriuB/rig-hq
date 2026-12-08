@@ -38,7 +38,7 @@ func noticeSetup(t *testing.T) noticeEnv {
 func publishToAPI(t *testing.T, n noticeEnv) string {
 	t.Helper()
 	body := `{"audience":["api"],"title":"sdk 2.0","body":"upgrade","subject":{"repo":"` + v1Repo + `","task":"t-1"}}`
-	c, _, b := call(t, "POST", n.base+"/v1/notices", n.sdk, body)
+	c, _, b := call(t, "POST", n.base+"/v1/notices", n.api, body)
 	if c != 201 {
 		t.Fatalf("publish: %d %s", c, b)
 	}

@@ -45,3 +45,15 @@ func (s *Store) ExplainTaskQuery(ctx context.Context, dropIndex bool) (string, e
 		` where t.realm_id = 1 and t.repo_key = 'r' and t.task_id = 'T'`).Scan(&plan)
 	return plan, err
 }
+
+// MigrateTo applies the migrations up to and including version.
+func (s *Store) MigrateTo(ctx context.Context, version int) error { return s.migrate(ctx, version) }
+
+// NoticeLockKey is the publish lock key, for the 0014 literal check.
+const NoticeLockKey = noticeLockKey
+
+// PoolExec runs a statement on the pool, for test fixtures.
+func (s *Store) PoolExec(ctx context.Context, sql string, args ...any) (int64, error) {
+	tag, err := s.pool.Exec(ctx, sql, args...)
+	return tag.RowsAffected(), err
+}
