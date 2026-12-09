@@ -62,6 +62,14 @@ func TestInviteCreatePrintsInvite(t *testing.T) {
 			t.Fatalf("missing %q in %q", want, out)
 		}
 	}
+	_, exp, _ := strings.Cut(out, "expires: ")
+	printed, err := time.Parse(time.RFC3339, strings.TrimSpace(exp))
+	if err != nil {
+		t.Fatalf("printed expiry %q: %v", exp, err)
+	}
+	if d := printed.Sub(before); d < 72*time.Hour-time.Second || d > 72*time.Hour+time.Minute {
+		t.Fatalf("printed expiry %v ahead", d)
+	}
 	if d := rows[0].ExpiresAt.Sub(before); d < 72*time.Hour || d > 72*time.Hour+time.Minute {
 		t.Fatalf("expiry %v ahead", d)
 	}
