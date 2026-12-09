@@ -82,10 +82,12 @@ type limiter struct {
 func (l *limiter) take(now time.Time) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if !l.at.IsZero() && now.After(l.at) {
+	if l.at.IsZero() {
+		l.at = now
+	} else if now.After(l.at) {
 		l.tokens = min(burst, l.tokens+now.Sub(l.at).Seconds()*rate)
+		l.at = now
 	}
-	l.at = now
 	if l.tokens < 1 {
 		return false
 	}

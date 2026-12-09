@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -37,12 +38,16 @@ type fakeStore struct {
 	minted     []postgres.Token
 	tokens     map[string]postgres.Token
 	revoked    []string
-	hold       time.Duration // RedeemInvite blocks this long, outside the lock
+	gate       chan struct{} // if set, RedeemInvite waits for it, outside the lock
+	enter      func()        // if set, called as a request enters RedeemInvite
 }
 
 func (f *fakeStore) RedeemInvite(_ context.Context, hash string, _ time.Time, dev postgres.Token) (postgres.Invite, error) {
-	if f.hold > 0 {
-		time.Sleep(f.hold)
+	if f.enter != nil {
+		f.enter()
+	}
+	if f.gate != nil {
+		<-f.gate
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -100,21 +105,29 @@ func (authn) Authenticate(_ context.Context, tok string) (auth.Principal, error)
 	return auth.Principal{}, auth.ErrInvalidToken
 }
 
+// clock is a fake clock safe for handlers to read while a test sets it.
+type clock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func (c *clock) get() time.Time  { c.mu.Lock(); defer c.mu.Unlock(); return c.t }
+func (c *clock) set(t time.Time) { c.mu.Lock(); c.t = t; c.mu.Unlock() }
+
 type rig struct {
 	h    http.Handler
 	s    *fakeStore
-	now  *time.Time
+	clk  *clock
 	logs *bytes.Buffer
 }
 
 func setup(mode string) *rig {
 	r := &rig{s: &fakeStore{canWrite: true, tokens: map[string]postgres.Token{
 		"r1": {ID: "r1", Subject: "ann", Name: "relay:x:y", RepoKey: repo},
-	}}, now: new(time.Time), logs: &bytes.Buffer{}}
-	*r.now = t0
+	}}, clk: &clock{t: t0}, logs: &bytes.Buffer{}}
 	routes := relayapi.Routes(relayapi.Deps{
 		Store: r.s, Log: slog.New(slog.NewTextHandler(r.logs, nil)), Mode: mode,
-		PublicURL: "https://hq.example", Now: func() time.Time { return *r.now },
+		PublicURL: "https://hq.example", Now: r.clk.get,
 	})
 	mux := http.NewServeMux()
 	for _, rt := range routes {
@@ -208,7 +221,7 @@ func TestLimiterBadCodes(t *testing.T) {
 	if c, _, _ := r.redeem(liveCode); c != 429 || r.s.redeemCall != calls {
 		t.Fatalf("429 must not reach the store: %d", c)
 	}
-	*r.now = t0.Add(2 * time.Second)
+	r.clk.set(t0.Add(2 * time.Second))
 	if c, _, _ := r.redeem(liveCode); c != 200 {
 		t.Fatalf("after recovery: %d", c)
 	}
@@ -226,24 +239,53 @@ func TestLimiterSuccessNeverCharges(t *testing.T) {
 func TestLimiterConcurrentBadCodes(t *testing.T) {
 	const n, burst = 200, 20
 	r := setup("builtin")
-	r.s.hold = 300 * time.Millisecond // long enough for all n requests to arrive
+	// Every request is accounted for once it enters the store or gets its 429;
+	// the store holds its callers until all n are, so none finishes early.
+	var accounted atomic.Int64
+	gate := make(chan struct{})
+	account := func() {
+		if accounted.Add(1) == n {
+			close(gate)
+		}
+	}
+	r.s.gate, r.s.enter = gate, account
 	var wg sync.WaitGroup
-	var mu sync.Mutex
-	limited := 0
+	var limited atomic.Int64
 	for range n {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			if c, _, _ := r.redeem("rhqi_EEEEEEEEEEEEEEEEEEEEEEEEEE"); c == 429 {
-				mu.Lock()
-				limited++
-				mu.Unlock()
+				limited.Add(1)
+				account()
 			}
 		}()
 	}
 	wg.Wait()
-	if r.s.redeemCall > burst || limited != n-r.s.redeemCall {
-		t.Fatalf("store calls %d, 429s %d", r.s.redeemCall, limited)
+	if r.s.redeemCall > burst || limited.Load() != int64(n-r.s.redeemCall) {
+		t.Fatalf("store calls %d, 429s %d", r.s.redeemCall, limited.Load())
+	}
+}
+
+func TestLimiterClockMovedBack(t *testing.T) {
+	r := setup("builtin")
+	bad := func() int { c, _, _ := r.redeem("rhqi_EEEEEEEEEEEEEEEEEEEEEEEEEE"); return c }
+	for range 20 {
+		bad()
+	}
+	r.clk.set(t0.Add(time.Second)) // 10 tokens back
+	for range 10 {
+		if c := bad(); c != 404 {
+			t.Fatalf("want 404, got %d", c)
+		}
+	}
+	r.clk.set(t0)
+	if c := bad(); c != 429 {
+		t.Fatalf("clock moved back: %d", c)
+	}
+	r.clk.set(t0.Add(time.Second)) // already credited once
+	if c := bad(); c != 429 {
+		t.Fatalf("extra refill: %d", c)
 	}
 }
 
@@ -252,7 +294,7 @@ func TestLimiterSuccessLeavesBucketUnchanged(t *testing.T) {
 	for range 20 {
 		r.redeem("rhqi_EEEEEEEEEEEEEEEEEEEEEEEEEE")
 	}
-	*r.now = t0.Add(time.Second) // 10 tokens back
+	r.clk.set(t0.Add(time.Second)) // 10 tokens back
 	for range 10 {
 		if c, _, _ := r.redeem(liveCode); c != 200 {
 			t.Fatalf("good redeem: %d", c)
