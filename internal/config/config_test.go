@@ -132,3 +132,27 @@ func TestTrailingData(t *testing.T) {
 		t.Fatalf("%+v %v", c, err)
 	}
 }
+
+func TestURLSettings(t *testing.T) {
+	c, err := Load("", env(nil))
+	if err != nil || c.PublicURL != "" || c.UIURL != "" {
+		t.Fatalf("%+v %v", c, err)
+	}
+	p := write(t, `{"public_url":"https://f.example","ui_url":"https://fu.example"}`)
+	c, err = Load(p, env(map[string]string{"RIGHQ_UI_URL": "http://u.example/ui"}))
+	if err != nil || c.PublicURL != "https://f.example" || c.UIURL != "http://u.example/ui" {
+		t.Fatalf("%+v %v", c, err)
+	}
+}
+
+func TestURLSettingsInvalid(t *testing.T) {
+	for _, v := range []string{"rig.example", "/x", "ftp://h.example", "https://h.example/?a=b", "https://h.example/#f", "https://h.example/#", "https://h.example/?"} {
+		for _, k := range []string{"RIGHQ_PUBLIC_URL", "RIGHQ_UI_URL"} {
+			_, err := Load("", env(map[string]string{k: v}))
+			want := map[string]string{"RIGHQ_PUBLIC_URL": "public_url", "RIGHQ_UI_URL": "ui_url"}[k]
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("%s=%q: want error naming %q, got %v", k, v, want, err)
+			}
+		}
+	}
+}

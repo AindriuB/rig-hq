@@ -30,6 +30,8 @@ type Log struct {
 
 type Config struct {
 	Listen          string        `json:"listen"`
+	PublicURL       string        `json:"public_url"`
+	UIURL           string        `json:"ui_url"`
 	DatabaseURL     string        `json:"database_url"`
 	Auth            Auth          `json:"auth"`
 	Log             Log           `json:"log"`
@@ -87,6 +89,8 @@ func Load(path string, getenv func(string) string) (Config, error) {
 	}
 	setStr(&c.Listen, "RIGHQ_LISTEN")
 	setStr(&c.DatabaseURL, "RIGHQ_DATABASE_URL")
+	setStr(&c.PublicURL, "RIGHQ_PUBLIC_URL")
+	setStr(&c.UIURL, "RIGHQ_UI_URL")
 	setStr(&c.Auth.Mode, "RIGHQ_AUTH_MODE")
 	setStr(&c.Auth.OIDC.Issuer, "RIGHQ_OIDC_ISSUER")
 	setList(&c.Auth.OIDC.Audiences, "RIGHQ_OIDC_AUDIENCES")
@@ -143,6 +147,12 @@ func (c Config) validate() error {
 	default:
 		return fmt.Errorf("auth.mode: %q must be builtin or oidc", c.Auth.Mode)
 	}
+	if err := checkHTTPURL(c.PublicURL, "public_url (RIGHQ_PUBLIC_URL)"); err != nil {
+		return err
+	}
+	if err := checkHTTPURL(c.UIURL, "ui_url (RIGHQ_UI_URL)"); err != nil {
+		return err
+	}
 	if c.ShutdownTimeout <= 0 {
 		return errors.New("shutdown_timeout: must be positive")
 	}
@@ -164,6 +174,20 @@ func checkIssuer(s string) error {
 		}
 	default:
 		return errors.New("auth.oidc.issuer: scheme must be https")
+	}
+	return nil
+}
+
+// checkHTTPURL accepts empty, or an absolute http(s) URL with a host and no
+// query or fragment. The error never echoes the value.
+func checkHTTPURL(s, name string) error {
+	if s == "" {
+		return nil
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") ||
+		u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(s, "#") {
+		return fmt.Errorf("%s: must be an absolute http or https URL with no query or fragment", name)
 	}
 	return nil
 }

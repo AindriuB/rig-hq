@@ -8,6 +8,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 
@@ -35,6 +36,8 @@ type Store interface {
 type Deps struct {
 	Store Store
 	Log   *slog.Logger
+	// UIURL is the Rig UI base address; empty omits ui_url from /v1/me.
+	UIURL string
 }
 
 // Routes returns the two routes.
@@ -108,6 +111,9 @@ func (h *handler) me(w http.ResponseWriter, r *http.Request) {
 			pending = v.PendingTeam
 		}
 		out["repo"] = map[string]any{"key": key, "state": v.State, "teams": nz(v.Teams), "pending_team": pending}
+		if h.d.UIURL != "" {
+			out["ui_url"] = strings.TrimRight(h.d.UIURL, "/") + "/?repo=" + url.QueryEscape(key)
+		}
 	}
 	httpx.JSON(w, http.StatusOK, out)
 }
