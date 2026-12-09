@@ -82,6 +82,9 @@ func TestInviteRedeem(t *testing.T) {
 	if n := rawCount(t, dsn, `select count(*) from tokens where id='d1' and realm_id=1 and subject='bob'`); n != 1 {
 		t.Fatalf("token %d", n)
 	}
+	if n := rawCount(t, dsn, `select count(*) from tokens where id='d1' and name='invite:i1'`); n != 1 {
+		t.Fatalf("token name: %d", n)
+	}
 	if n := rawCount(t, dsn, `select count(*) from invites where id='i1' and used_at is not null and used_token_id='d1'`); n != 1 {
 		t.Fatalf("invite %d", n)
 	}
