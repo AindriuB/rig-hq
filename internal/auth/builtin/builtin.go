@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base32"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -38,6 +39,7 @@ type Token struct {
 	CreatedAt time.Time
 	ExpiresAt time.Time
 	RevokedAt *time.Time
+	RepoKey   string
 }
 
 // ErrTokenNotFound is returned by a Lookup when no token has the hash.
@@ -63,6 +65,24 @@ func Generate() (plaintext, hash string, err error) {
 	plaintext = Prefix + base64.RawURLEncoding.EncodeToString(b)
 	return plaintext, Hash(plaintext), nil
 }
+
+// InvitePrefix starts every invite code.
+const InvitePrefix = "rhqi_"
+
+var inviteRE = regexp.MustCompile(`^rhqi_[A-Z2-7]{26,}$`)
+
+// NewInviteCode returns a new invite code and its hash.
+func NewInviteCode() (code, hash string, err error) {
+	b := make([]byte, 20)
+	if _, err := rand.Read(b); err != nil {
+		return "", "", fmt.Errorf("generate invite code: %w", err)
+	}
+	code = InvitePrefix + base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(b)
+	return code, Hash(code), nil
+}
+
+// ValidInviteCode reports whether s has the invite code shape.
+func ValidInviteCode(s string) bool { return inviteRE.MatchString(s) }
 
 // NewID returns a token record id: 16 random bytes as lowercase hex.
 func NewID() string {
@@ -137,5 +157,6 @@ func (a *Authenticator) Authenticate(ctx context.Context, token string) (auth.Pr
 		Scopes:  slices.Clone(t.Scopes),
 		Mode:    "builtin",
 		TokenID: t.ID,
+		RepoKey: t.RepoKey,
 	}, nil
 }

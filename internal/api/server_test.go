@@ -171,7 +171,7 @@ func routed(patterns ...string) *Server {
 	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })
 	var rs []Route
 	for _, p := range patterns {
-		rs = append(rs, Route{p, h})
+		rs = append(rs, Route{Pattern: p, Handler: h})
 	}
 	return NewServer(Options{Routes: rs})
 }
@@ -206,7 +206,7 @@ func TestMethodNotAllowed(t *testing.T) {
 func TestV1Fallback(t *testing.T) {
 	var hit bool
 	v1 := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hit = true; w.WriteHeader(204) })
-	s := NewServer(Options{V1: v1, Routes: []Route{{"GET /v1/things/{id}", v1}}})
+	s := NewServer(Options{V1: v1, Routes: []Route{{Pattern: "GET /v1/things/{id}", Handler: v1}}})
 	hit = false
 	if w := get(s.Handler(), "GET", "/v1/x"); w.Code != 204 || !hit {
 		t.Fatal(w.Code)

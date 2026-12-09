@@ -152,3 +152,49 @@ func TestScopeNamesWrite(t *testing.T) {
 		t.Fatal(ScopeReposRegister, ScopeTeamsJoin, ScopeNoticesWrite)
 	}
 }
+
+func guardCall(t *testing.T, pattern, id string, p *Principal) (int, string, bool) {
+	called := false
+	h := RepoGuard(pattern, http.HandlerFunc(func(http.ResponseWriter, *http.Request) { called = true }))
+	r := httptest.NewRequest("GET", "/x", nil)
+	r.SetPathValue("id", id)
+	if p != nil {
+		r = r.WithContext(context.WithValue(r.Context(), ctxKey{}, *p))
+	}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	c := ""
+	if w.Code == http.StatusForbidden {
+		c = code(t, w)
+	}
+	return w.Code, c, called
+}
+
+func TestRepoGuardBound(t *testing.T) {
+	p := &Principal{RepoKey: "h/r", TokenID: "me", Scopes: []string{ScopeReposRegister}}
+	for _, tc := range []struct {
+		pattern, id string
+		allow       bool
+	}{
+		{"GET /v1/me", "", false},
+		{"POST /v1/repo-registrations", "", false},
+		{"DELETE /v1/relay-tokens/{id}", "other", false},
+		{"POST /v1/events", "", true},
+		{"DELETE /v1/relay-tokens/{id}", "me", true},
+	} {
+		status, c, called := guardCall(t, tc.pattern, tc.id, p)
+		if called != tc.allow || (!tc.allow && (status != 403 || c != "REPO_TOKEN_RESTRICTED")) {
+			t.Errorf("%s id=%s: status=%d code=%s called=%v", tc.pattern, tc.id, status, c, called)
+		}
+	}
+}
+
+func TestRepoGuardUnboundAndAnonymous(t *testing.T) {
+	for _, p := range []*Principal{{TokenID: "me"}, nil} {
+		for _, pat := range []string{"GET /v1/me", "POST /v1/repo-registrations", "DELETE /v1/relay-tokens/{id}"} {
+			if _, _, called := guardCall(t, pat, "other", p); !called {
+				t.Errorf("%s: next not called for %+v", pat, p)
+			}
+		}
+	}
+}
