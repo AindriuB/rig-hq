@@ -449,3 +449,20 @@ func TestLastFailWrittenOnServerFailure(t *testing.T) {
 		t.Fatal("last_ack written without an ack")
 	}
 }
+
+func TestLastFailWrittenOnTransportError(t *testing.T) {
+	r, d := newRecRig(t)
+	r.po.replies = []error{errors.New("dial tcp: connection refused")}
+	r.loop.Wait = func(ctx context.Context, _ time.Duration) error { return context.Canceled }
+	before := time.Now().Add(-time.Second)
+	if code := r.loop.Run(context.Background()); code != 0 {
+		t.Fatalf("exit %d: %s", code, r.logs)
+	}
+	got, ok, err := d.LastFail()
+	if err != nil || !ok || got.Before(before) || got.After(time.Now().Add(time.Second)) {
+		t.Fatalf("last_fail %v %v %v", got, ok, err)
+	}
+	if _, ok, _ := d.LastAck(); ok {
+		t.Fatal("last_ack written without an ack")
+	}
+}
