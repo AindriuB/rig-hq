@@ -180,7 +180,11 @@ func (h *handler) register(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// shQuote wraps s in single quotes for a POSIX shell, writing each ' as '\”.
+// shQuote wraps s in single quotes for a POSIX shell. It writes each single
+// quote in s as these four characters (a code block, because gofmt rewrites two
+// quotes in a row in prose):
+//
+//	'\''
 func shQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
