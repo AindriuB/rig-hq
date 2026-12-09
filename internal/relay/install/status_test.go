@@ -94,6 +94,16 @@ func TestStatusSystemd(t *testing.T) {
 	}
 }
 
+func TestStatusSystemdUnreachable(t *testing.T) {
+	bin := t.TempDir()
+	script := "#!/bin/sh\necho 'Failed to connect to bus: No such file or directory'\nexit 1\n"
+	os.WriteFile(filepath.Join(bin, "systemctl"), []byte(script), 0o755)
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	if _, err := (systemd{}).Status(context.Background(), "/r", systemdEnv(t, "/r", ".service")); err == nil {
+		t.Fatal("unreachable systemctl reported as a status")
+	}
+}
+
 func TestStopSystemd(t *testing.T) {
 	ctx := context.Background()
 	for _, notLoaded := range []bool{false, true} {
@@ -165,6 +175,13 @@ func TestStatusLaunchd(t *testing.T) {
 		if err != nil || got != c.want {
 			t.Errorf("%s: got %+v, %v want %+v", c.name, got, err, c.want)
 		}
+	}
+}
+
+func TestStatusLaunchdPrintFails(t *testing.T) {
+	env, _ := launchdStatusEnv(t, "/r", true, "Operation not permitted", 1)
+	if _, err := (launchd{}).Status(context.Background(), "/r", env); err == nil {
+		t.Fatal("unrelated print failure reported as not loaded")
 	}
 }
 

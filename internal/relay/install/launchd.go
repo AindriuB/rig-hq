@@ -256,7 +256,7 @@ func (launchd) Status(ctx context.Context, repo string, env Env) (Status, error)
 	out, err := launchctlOutput(ctx, "print", fmt.Sprintf("gui/%d/%s", launchdUID(), labelPrefix+id))
 	if err != nil {
 		var le *launchctlError
-		if errors.As(err, &le) {
+		if errors.As(err, &le) && notLoaded(err) {
 			// print exits non-zero for a service that is not loaded.
 			return Status{Installed: true}, nil
 		}
