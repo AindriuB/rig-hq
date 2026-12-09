@@ -71,14 +71,30 @@ func (s *Store) RequestJoin(ctx context.Context, realm int64, in JoinInput) (Joi
 	if in.TokenID != "" {
 		tok = &in.TokenID
 	}
-	// The partial unique index makes a concurrent repeat return the existing row.
-	if _, err = tx.Exec(ctx, `insert into team_join_requests (realm_id, team, requested_by, token_id)
-		values ($1,$2,$3,$4) on conflict (realm_id, team, requested_by) where status='pending' do nothing`,
-		realm, in.Team, in.Subject, tok); err != nil {
-		return JoinRequest{}, fmt.Errorf("request join: %w", err)
+	// The partial unique index makes a concurrent repeat return the existing
+	// row. If that row is decided before we read it, check membership (approved)
+	// or insert again (rejected).
+	var j JoinRequest
+	for range 3 {
+		if _, err = tx.Exec(ctx, `insert into team_join_requests (realm_id, team, requested_by, token_id)
+			values ($1,$2,$3,$4) on conflict (realm_id, team, requested_by) where status='pending' do nothing`,
+			realm, in.Team, in.Subject, tok); err != nil {
+			return JoinRequest{}, fmt.Errorf("request join: %w", err)
+		}
+		j, err = scanJoin(tx.QueryRow(ctx, `select `+joinCols+` from team_join_requests
+			where realm_id=$1 and team=$2 and requested_by=$3 and status='pending'`, realm, in.Team, in.Subject))
+		if !errors.Is(err, pgx.ErrNoRows) {
+			break
+		}
+		err = tx.QueryRow(ctx, `select 1 from team_members where realm_id=$1 and team=$2 and subject=$3`,
+			realm, in.Team, in.Subject).Scan(&one)
+		if err == nil {
+			return JoinRequest{Team: in.Team, RequestedBy: in.Subject, Outcome: JoinOutcomeMember}, nil
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			break
+		}
 	}
-	j, err := scanJoin(tx.QueryRow(ctx, `select `+joinCols+` from team_join_requests
-		where realm_id=$1 and team=$2 and requested_by=$3 and status='pending'`, realm, in.Team, in.Subject))
 	if err != nil {
 		return JoinRequest{}, fmt.Errorf("request join: %w", err)
 	}

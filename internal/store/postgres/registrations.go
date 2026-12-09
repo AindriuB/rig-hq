@@ -109,15 +109,24 @@ func (s *Store) RegisterRepo(ctx context.Context, realm int64, in RegisterInput)
 		}
 		reg.Outcome = OutcomeMapped
 	} else {
-		reg, err = scanReg(tx.QueryRow(ctx, `insert into repo_registrations
-			(realm_id, repo_key, team, requested_by, token_id, status)
-			values ($1,$2,$3,$4,$5,'pending')
-			on conflict (realm_id, team, repo_key) where status = 'pending' do nothing
-			returning `+regCols, realm, in.RepoKey, in.Team, in.Subject, in.TokenID))
-		if errors.Is(err, pgx.ErrNoRows) {
+		// If the conflicting pending row is decided between the insert and the
+		// read, insert again: the pending slot is free, and the caller still
+		// learns nothing about a mapping.
+		for range 3 {
+			reg, err = scanReg(tx.QueryRow(ctx, `insert into repo_registrations
+				(realm_id, repo_key, team, requested_by, token_id, status)
+				values ($1,$2,$3,$4,$5,'pending')
+				on conflict (realm_id, team, repo_key) where status = 'pending' do nothing
+				returning `+regCols, realm, in.RepoKey, in.Team, in.Subject, in.TokenID))
+			if !errors.Is(err, pgx.ErrNoRows) {
+				break
+			}
 			reg, err = scanReg(tx.QueryRow(ctx, `select `+regCols+` from repo_registrations
 				where realm_id=$1 and team=$2 and repo_key=$3 and status='pending'`,
 				realm, in.Team, in.RepoKey))
+			if !errors.Is(err, pgx.ErrNoRows) {
+				break
+			}
 		}
 		reg.Outcome = OutcomePending
 	}

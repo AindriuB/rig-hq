@@ -272,8 +272,9 @@ func TestNoticeFailedPublishWritesNothing(t *testing.T) {
 	if !errors.Is(err, postgres.ErrUnknownTopic) {
 		t.Fatalf("unknown topic: %v", err)
 	}
-	if got, _ := s.ListNotices(ctx, 1, true, nil, nil, "x", 0, 10); len(got) != 0 {
-		t.Fatalf("failed publish wrote a notice: %+v", got)
+	got, err := s.ListNotices(ctx, 1, true, nil, nil, "x", 0, 10)
+	if err != nil || len(got) != 0 {
+		t.Fatalf("failed publish wrote a notice: %+v %v", got, err)
 	}
 }
 

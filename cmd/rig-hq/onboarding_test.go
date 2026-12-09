@@ -105,7 +105,7 @@ func TestApproveCLIExitCodes(t *testing.T) {
 	env := map[string]string{"RIGHQ_DATABASE_URL": pgtest.DSN(t)}
 	mustCLI(t, env, "admin", "team", "create", "t")
 	c, _, errs := cli(t, env, "admin", "repo", "approve", "t", onbRepo)
-	if c != 1 || !strings.Contains(errs, "t") || !strings.Contains(errs, onbRepo) {
+	if c != 1 || !strings.Contains(errs, "for team t") || !strings.Contains(errs, onbRepo) {
 		t.Errorf("nothing pending: %d %q", c, errs)
 	}
 	bad := map[string]string{"RIGHQ_DATABASE_URL": "postgres://127.0.0.1:1/none"}
