@@ -50,14 +50,20 @@ func scanReg(row pgx.Row) (Registration, error) {
 	return r, err
 }
 
-// RegisterRepo maps the repo when subject is a member of the team, otherwise
-// records (or returns) a pending request. An unknown team is ErrNotFound.
+// RegisterRepo maps the repo when subject is a member of the team and no other
+// team has it, otherwise records (or returns) a pending request. An unknown team is ErrNotFound.
 func (s *Store) RegisterRepo(ctx context.Context, realm int64, in RegisterInput) (Registration, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return Registration{}, fmt.Errorf("register repo: %w", err)
 	}
 	defer tx.Rollback(ctx)
+
+	// Serialise registrations of one repo so the mapping checks and insert agree.
+	if _, err := tx.Exec(ctx, `select pg_advisory_xact_lock(hashtextextended($1::bigint::text || ':' || $2, 0))`,
+		realm, in.RepoKey); err != nil {
+		return Registration{}, fmt.Errorf("register repo: %w", err)
+	}
 
 	var one int
 	err = tx.QueryRow(ctx, `select 1 from teams where realm_id=$1 and name=$2`, realm, in.Team).Scan(&one)
@@ -83,6 +89,13 @@ func (s *Store) RegisterRepo(ctx context.Context, realm int64, in RegisterInput)
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return Registration{}, fmt.Errorf("register repo: %w", err)
 		}
+		// Mapped to another team: a member may not map it too; fall to pending.
+		var elsewhere bool
+		if err := tx.QueryRow(ctx, `select exists (select 1 from team_repos
+			where realm_id=$1 and repo_key=$2)`, realm, in.RepoKey).Scan(&elsewhere); err != nil {
+			return Registration{}, fmt.Errorf("register repo: %w", err)
+		}
+		member = !elsewhere
 	}
 
 	var reg Registration
@@ -137,6 +150,25 @@ func (s *Store) RegisterRepo(ctx context.Context, realm int64, in RegisterInput)
 		return Registration{}, fmt.Errorf("register repo: %w", err)
 	}
 	return reg, nil
+}
+
+// CanWriteRepo reports whether subject may write events for repoKey: the repo
+// is mapped to a team they belong to, or is unmapped and they have a pending
+// registration for it.
+func (s *Store) CanWriteRepo(ctx context.Context, realm int64, subject, repoKey string) (bool, error) {
+	var ok bool
+	err := s.pool.QueryRow(ctx, `select exists (
+			select 1 from team_repos tr join team_members m
+			  on m.realm_id=tr.realm_id and m.team=tr.team and m.subject=$2
+			where tr.realm_id=$1 and tr.repo_key=$3)
+		or (not exists (select 1 from team_repos where realm_id=$1 and repo_key=$3)
+			and exists (select 1 from repo_registrations
+			where realm_id=$1 and repo_key=$3 and requested_by=$2 and status='pending'))`,
+		realm, subject, repoKey).Scan(&ok)
+	if err != nil {
+		return false, fmt.Errorf("can write repo: %w", err)
+	}
+	return ok, nil
 }
 
 // ApproveRegistration maps the repo of the pending (team, repoKey) request and
