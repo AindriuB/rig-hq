@@ -1276,3 +1276,35 @@ func TestOnboardServicePathBareMain(t *testing.T) { // AC15
 		t.Errorf("units %v, want only the worktree's %s", u, want)
 	}
 }
+
+// A probe that fails is an error report, not a guessed state.
+func TestOnboardStatusProbeErrors(t *testing.T) { // AC8, AC13
+	cases := []struct {
+		name, want string
+		break_     func(e *ienv)
+	}{
+		{"scan", "count local events", func(e *ienv) {
+			e.write(filepath.Join(e.bin, "rig"), "#!/bin/sh\n[ \"$1\" = events ] && exit 1\nexit 0\n")
+		}},
+		{"controller", "service status", func(e *ienv) {
+			e.write(filepath.Join(e.bin, "systemctl"), "#!/bin/sh\n[ \"$2\" = is-active ] && exit 1\nexit 0\n")
+		}},
+	}
+	for _, c := range cases {
+		for _, mode := range []string{"builtin", "oidc"} {
+			t.Run(c.name+"/"+mode, func(t *testing.T) {
+				e := newIenv(t)
+				e.login()
+				e.hq.mode = mode
+				if code, _, _, errOut := e.installJSON(""); code != 0 {
+					t.Fatalf("install %d %s", code, errOut)
+				}
+				c.break_(e)
+				code, r, _, _ := e.statusJSON()
+				if code != 1 || r.State != "error" || !strings.Contains(r.Error, c.want) {
+					t.Errorf("exit %d state %q error %q, want 1 error %q", code, r.State, r.Error, c.want)
+				}
+			})
+		}
+	}
+}

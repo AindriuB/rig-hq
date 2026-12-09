@@ -233,12 +233,15 @@ func localEvents(ctx context.Context, r source.Runner, cursor string, fromStart 
 	return n, err
 }
 
-func serviceFacts(ctx context.Context, plat install.Platform, repo string, env install.Env, f *onboard.Facts) {
+func serviceFacts(ctx context.Context, plat install.Platform, repo string, env install.Env, f *onboard.Facts) error {
 	if ctrl, ok := plat.(install.Controller); ok {
-		if s, err := ctrl.Status(ctx, repo, env); err == nil {
-			f.ServiceInstalled, f.ServiceRunning = s.Installed, s.Running
+		s, err := ctrl.Status(ctx, repo, env)
+		if err != nil {
+			return err
 		}
+		f.ServiceInstalled, f.ServiceRunning = s.Installed, s.Running
 	}
+	return nil
 }
 
 // devCredential reads the developer credential and says how it stands before HQ
@@ -689,7 +692,7 @@ func installCmd(ctx context.Context, args []string, getenv func(string) string, 
 		return fail("install: %v", err)
 	}
 	f.ServiceInstalled = true
-	serviceFacts(ctx, plat, svc, env, &f)
+	_ = serviceFacts(ctx, plat, svc, env, &f) // just installed: Running stays false if systemctl is unreachable
 
 	// Step 8: check.
 	if me, err = hq.Me(ctx, repoKey); err != nil {
@@ -798,7 +801,9 @@ func statusCmd(ctx context.Context, args []string, getenv func(string) string, s
 	now := time.Now()
 	f := onboard.Facts{Command: onboard.CmdStatus, Now: now, Server: cfg.Server, Repo: repoKey, Team: rec.Team}
 	env := install.Env{Getenv: getenv, Stdout: io.Discard, Stderr: io.Discard, LingerDir: lingerDir}
-	serviceFacts(ctx, plat, svc, env, &f)
+	if err := serviceFacts(ctx, plat, svc, env, &f); err != nil {
+		return fail("service status: %v", err)
+	}
 	if cloneID != "" {
 		if svc, err := readCredential(ctx, st, svcAccount(cfg.Server, cloneID)); err == nil {
 			f.ServiceTokenPresent, f.ServiceTokenExpires = true, svc.ExpiresAt
@@ -858,12 +863,14 @@ func statusCmd(ctx context.Context, args []string, getenv func(string) string, s
 		f.Team = me.Teams[0]
 	}
 	cursor := filepath.Join(ps.dir, "cursor")
-	if n, err := localEvents(ctx, runner, cursor, false); err == nil {
-		f.CheckpointAtHead = n == 0
+	n, err := localEvents(ctx, runner, cursor, false)
+	if err != nil {
+		return fail("count local events: %v", err)
 	}
+	f.CheckpointAtHead = n == 0
 	if me.Repo != nil && me.Repo.State == "registered_empty" {
-		if n, err := localEvents(ctx, runner, cursor, true); err == nil {
-			f.LocalEvents = n
+		if f.LocalEvents, err = localEvents(ctx, runner, cursor, true); err != nil {
+			return fail("count local events: %v", err)
 		}
 	}
 	return out("")
