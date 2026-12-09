@@ -35,6 +35,8 @@ func (authn) Authenticate(_ context.Context, tok string) (auth.Principal, error)
 		return auth.Principal{Subject: "cat", RealmID: 1, Scopes: []string{auth.ScopeRead, rr}}, nil
 	case "reader":
 		return auth.Principal{Subject: "ann", RealmID: 1, Scopes: []string{auth.ScopeRead, auth.ScopeEventsWrite}}, nil
+	case "nosub":
+		return auth.Principal{RealmID: 1, Scopes: []string{auth.ScopeRead, rr}}, nil
 	case "admin":
 		return auth.Principal{Subject: "ann", RealmID: 1, Scopes: []string{auth.ScopeAdmin}}, nil
 	}
@@ -299,5 +301,80 @@ func TestRegisterNonMemberMappedRepoStaysPending(t *testing.T) {
 	}
 	if n := rowCount(t, s, "h/y"); n != 1 {
 		t.Fatalf("mapped %d", n)
+	}
+}
+
+func TestRegisterUnknownKeyField(t *testing.T) {
+	_, h := server(t)
+	code, m := reg(t, h, "ann", `{"repo":"h/x","team":"a","subject":"x","other":1}`)
+	if code != 422 || m["code"] != "INVALID_REGISTRATION" || m["field"] != "subject" ||
+		m["detail"] != "body must be one JSON object with only repo and team" {
+		t.Fatalf("%d %v", code, m)
+	}
+	code, m = reg(t, h, "ann", `{"repo":"bad","team":"a"}`)
+	if code != 422 || m["field"] != nil {
+		t.Fatalf("%d %v", code, m)
+	}
+}
+
+// fake is a Store whose calls are counted and whose RegisterRepo answers out.
+type fake struct {
+	meapi.Store
+	calls int
+	out   string
+}
+
+func (f *fake) TeamsOf(context.Context, int64, string) ([]string, error) {
+	f.calls++
+	return nil, nil
+}
+
+func (f *fake) PendingJoinRequests(context.Context, int64, string) ([]postgres.JoinRequest, error) {
+	f.calls++
+	return nil, nil
+}
+
+func (f *fake) RegisterRepo(context.Context, int64, postgres.RegisterInput) (postgres.Registration, error) {
+	f.calls++
+	return postgres.Registration{Outcome: f.out}, nil
+}
+
+func fakeHandler(f *fake) http.Handler {
+	mux := http.NewServeMux()
+	for _, r := range meapi.Routes(meapi.Deps{Store: f, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}) {
+		mux.Handle(r.Pattern, r.Handler)
+	}
+	return auth.Middleware(authn{})(mux)
+}
+
+func TestMeEmptySubject(t *testing.T) {
+	f := &fake{}
+	code, m := do(t, fakeHandler(f), "GET", "nosub", "/v1/me", "")
+	if code != 403 || m["code"] != "INVALID_PRINCIPAL" || f.calls != 0 {
+		t.Fatalf("%d %v calls=%d", code, m, f.calls)
+	}
+}
+
+func TestRegisterUnknownOutcome(t *testing.T) {
+	for _, out := range []string{postgres.OutcomeRejected, "", "bogus"} {
+		code, m := reg(t, fakeHandler(&fake{out: out}), "ann", `{"repo":"h/x","team":"a"}`)
+		if code != 500 || m["code"] != "INTERNAL" {
+			t.Fatalf("%q: %d %v", out, code, m)
+		}
+	}
+	code, m := reg(t, fakeHandler(&fake{out: postgres.OutcomeAlreadyMapped}), "ann", `{"repo":"h/x","team":"a"}`)
+	if code != 200 || m["state"] != "mapped" {
+		t.Fatalf("%d %v", code, m)
+	}
+}
+
+func TestMeTeamsSorted(t *testing.T) {
+	s, h := server(t)
+	if err := s.AddMember(ctx, 1, "b", "ann"); err != nil {
+		t.Fatal(err)
+	}
+	_, m := do(t, h, "GET", "ann", "/v1/me", "")
+	if !reflect.DeepEqual(m["teams"], []any{"a", "b"}) {
+		t.Fatalf("teams %v", m["teams"])
 	}
 }
