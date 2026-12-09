@@ -63,7 +63,7 @@ func (h *handler) join(w http.ResponseWriter, r *http.Request) {
 		}
 		invalid(w, field, shape)
 		return
-	default: // ErrBodyUnreadable, ErrBodyShape
+	default: // ErrBodyUnreadable
 		invalid(w, "body", shape)
 		return
 	}

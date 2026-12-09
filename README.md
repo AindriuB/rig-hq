@@ -72,7 +72,7 @@ Scopes are `rig.events:write`, `rig.read`, `rig.read:org`, `rig.cost:read`,
   an admin approves it.
 - `rig.notices:write` guards publishing an advisory notice to teams and acknowledging one.
 
-None of the three widens reads.
+None of the three write scopes (`rig.repos:register`, `rig.teams:join` and `rig.notices:write`) widens reads.
 
 `--ttl` takes
 `<n>d` or a Go duration; the default is 90 days and the maximum 366 days.
