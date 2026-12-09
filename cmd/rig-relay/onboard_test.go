@@ -1308,3 +1308,110 @@ func TestOnboardStatusProbeErrors(t *testing.T) { // AC8, AC13
 		}
 	}
 }
+
+// repairEnv is a logged-in clone whose HQ state the test sets before install.
+func repairEnv(t *testing.T, teams []string, state, pendingTo string, joins ...string) *ienv {
+	e := newIenv(t)
+	e.login()
+	e.hq.teams, e.hq.repoState, e.hq.pendingTo, e.hq.joins = teams, state, pendingTo, joins
+	return e
+}
+
+func registrationTeams(e *ienv) []string {
+	var out []string
+	for _, r := range e.hq.calls("POST", "/v1/repo-registrations") {
+		out = append(out, r.Body)
+	}
+	return out
+}
+
+func TestOnboardRepairOtherTeam(t *testing.T) { // AC16 (1)
+	e := repairEnv(t, []string{"t1"}, "pending", "other", "other")
+	code, r, _, errOut := e.installJSON("", "--team", "t1")
+	if code != 0 || r.State != "ready" {
+		t.Fatalf("exit %d state %q: %s", code, r.State, errOut)
+	}
+	if got := registrationTeams(e); len(got) != 1 || !strings.Contains(got[0], `"t1"`) || len(e.hq.calls("POST", "/v1/join-requests")) != 0 {
+		t.Errorf("requests %s %v", e.hq.paths(), got)
+	}
+}
+
+func TestOnboardRepairMissingJoin(t *testing.T) { // AC16 (2)
+	e := repairEnv(t, []string{"t1"}, "pending", "other")
+	code, r, _, errOut := e.installJSON("", "--team", "other")
+	if code != 3 || r.State != "approval_required" {
+		t.Fatalf("exit %d state %q: %s", code, r.State, errOut)
+	}
+	next := strings.Join(r.NextAction, "\n")
+	if len(e.hq.calls("POST", "/v1/join-requests")) != 1 || len(e.hq.calls("POST", "/v1/repo-registrations")) != 0 ||
+		!strings.Contains(next, "join approve") || !strings.Contains(next, "repo approve") {
+		t.Errorf("requests %s next %q", e.hq.paths(), next)
+	}
+}
+
+func TestOnboardRepairTeammateRequest(t *testing.T) { // AC16 (3)
+	e := repairEnv(t, []string{"t1"}, "pending", "t1")
+	code, r, _, errOut := e.installJSON("", "--team", "t1")
+	if code != 0 || r.State != "ready" {
+		t.Fatalf("exit %d state %q: %s", code, r.State, errOut)
+	}
+	if got := registrationTeams(e); len(got) != 1 || !strings.Contains(got[0], `"t1"`) || len(e.hq.calls("POST", "/v1/join-requests")) != 0 {
+		t.Errorf("requests %s %v", e.hq.paths(), got)
+	}
+}
+
+func TestOnboardRerunPostsNothing(t *testing.T) { // AC16
+	cases := []struct {
+		name      string
+		teams     []string
+		state, to string
+		joins     []string
+	}{
+		{"visible", []string{"t1"}, "visible", "", nil},
+		{"both pending", []string{"t1"}, "pending", "other", []string{"other"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			e := repairEnv(t, c.teams, c.state, c.to, c.joins...)
+			team := "t1"
+			if c.state == "pending" {
+				team = "other"
+			}
+			e.installJSON("", "--team", team)
+			if p := e.hq.paths(); strings.Contains(p, "POST /v1/repo-registrations") || strings.Contains(p, "POST /v1/join-requests") {
+				t.Errorf("requests %s", p)
+			}
+		})
+	}
+}
+
+func TestOnboardStatusScanErrorIgnored(t *testing.T) { // AC8
+	cases := []struct {
+		name  string
+		setup func(e *ienv)
+		exit  int
+		state string
+	}{
+		{"not installed", func(e *ienv) {}, 7, "not_installed"},
+		{"pending", func(e *ienv) {
+			e.install()
+			e.hq.repoState, e.hq.pendingTo = "pending", ""
+		}, 3, "approval_required"},
+		{"stopped", func(e *ienv) {
+			e.install()
+			e.write(filepath.Join(e.bin, "systemctl"), "#!/bin/sh\n[ \"$2\" = is-active ] && { echo inactive; exit 3; }\nexit 0\n")
+		}, 5, "sync_failed"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			e := newIenv(t)
+			e.login()
+			c.setup(e)
+			e.write(filepath.Join(e.bin, "rig"), "#!/bin/sh\n[ \"$1\" = events ] && exit 1\nexit 0\n")
+			code, r, _, _ := e.statusJSON()
+			if code != c.exit || r.State != c.state {
+				t.Errorf("exit %d state %q error %q, want %d %s", code, r.State, r.Error, c.exit, c.state)
+			}
+		})
+	}
+}

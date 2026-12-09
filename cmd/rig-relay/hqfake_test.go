@@ -191,14 +191,24 @@ func (h *hqFake) serve(w http.ResponseWriter, r *http.Request) {
 			member = member || t == team
 		}
 		if member {
-			h.repoState = "visible"
+			h.repoState, h.pendingTo = "visible", ""
 			js(201, map[string]any{})
 		} else {
-			h.repoState, h.pendingTo = "pending", team
+			// A repeat returns the existing pending row; the first request names the repo.
+			if h.repoState != "pending" {
+				h.repoState, h.pendingTo = "pending", team
+			}
 			js(202, map[string]any{"approve_command": "rig-hq admin repo approve " + team})
 		}
 	case r.URL.Path == "/v1/join-requests":
-		h.joins = append(h.joins, str("team"))
+		team := str("team")
+		dup := false
+		for _, j := range h.joins {
+			dup = dup || j == team
+		}
+		if !dup {
+			h.joins = append(h.joins, team)
+		}
 		js(202, map[string]any{"approve_command": "rig-hq admin join approve"})
 	case r.URL.Path == "/v1/relay-tokens":
 		if h.mintErr != 0 {

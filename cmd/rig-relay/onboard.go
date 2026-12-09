@@ -574,18 +574,28 @@ func installCmd(ctx context.Context, args []string, getenv func(string) string, 
 		return fail("install: %v", err)
 	}
 
-	// Step 3: register.
-	if me.Repo == nil || me.Repo.State == "not_registered" {
-		f.RegistrationAttempted = true
-		if _, err := hq.Register(ctx, team, repoKey); err != nil {
-			code, _ := apiErr("register repo", err)
-			return code
+	// Step 3: register, or repair a pending request.
+	member := contains(me.Teams, team)
+	joinPending := false
+	for _, j := range me.JoinRequests {
+		joinPending = joinPending || j.Team == team
+	}
+	repoState, pendingTeam := "not_registered", ""
+	if me.Repo != nil && me.Repo.State != "" {
+		repoState, pendingTeam = me.Repo.State, me.Repo.PendingTeam
+	}
+	doRegister := repoState == "not_registered" ||
+		(repoState == "pending" && ((pendingTeam != "" && pendingTeam != team) || member))
+	doJoin := (repoState == "not_registered" || repoState == "pending") && !member && !joinPending
+	if doRegister || doJoin {
+		if doRegister {
+			f.RegistrationAttempted = true
+			if _, err := hq.Register(ctx, team, repoKey); err != nil {
+				code, _ := apiErr("register repo", err)
+				return code
+			}
 		}
-		member := contains(me.Teams, team)
-		for _, j := range me.JoinRequests {
-			member = member || j.Team == team
-		}
-		if !member {
+		if doJoin {
 			if _, err := hq.Join(ctx, team); err != nil {
 				code, _ := apiErr("join team", err)
 				return code
@@ -864,16 +874,26 @@ func statusCmd(ctx context.Context, args []string, getenv func(string) string, s
 	}
 	cursor := filepath.Join(ps.dir, "cursor")
 	n, err := localEvents(ctx, runner, cursor, false)
-	if err != nil {
-		return fail("count local events: %v", err)
-	}
-	f.CheckpointAtHead = n == 0
-	if me.Repo != nil && me.Repo.State == "registered_empty" {
-		if f.LocalEvents, err = localEvents(ctx, runner, cursor, true); err != nil {
-			return fail("count local events: %v", err)
+	if err == nil {
+		f.CheckpointAtHead = n == 0
+		if me.Repo != nil && me.Repo.State == "registered_empty" {
+			f.LocalEvents, err = localEvents(ctx, runner, cursor, true)
 		}
 	}
+	if err != nil && scanMatters(f) {
+		return fail("count local events: %v", err)
+	}
 	return out("")
+}
+
+// scanMatters reports whether the local-events scan can change the derived
+// state: it can when the best and worst scan outcomes derive differently.
+func scanMatters(f onboard.Facts) bool {
+	best, worst := f, f
+	best.CheckpointAtHead, best.LocalEvents = true, 0
+	worst.CheckpointAtHead, worst.LocalEvents = false, 1
+	a, b := onboard.Derive(best), onboard.Derive(worst)
+	return a.State != b.State || a.Exit != b.Exit
 }
 
 func uninstallCmd(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) int {
