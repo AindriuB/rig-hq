@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -105,6 +106,30 @@ func report(f onboard.Facts, errMsg string, extraNext []string, asJSON bool, std
 	return onboard.Derive(f).Exit
 }
 
+// errorReport prints the one --json document for a usage (2) or other (1) error.
+func errorReport(stdout io.Writer, code int, msg string) {
+	state := "error"
+	if code == onboard.ExitUsage {
+		state = "usage"
+	}
+	b, _ := json.Marshal(onboard.Report{State: state, Error: msg, Credential: onboard.Credential{State: "unknown"}})
+	fmt.Fprintf(stdout, "%s\n", b)
+}
+
+// wantsJSON says whether args ask for --json, before the flags are parsed.
+func wantsJSON(args []string) bool {
+	for _, a := range args {
+		if a == "--" {
+			return false
+		}
+		switch a {
+		case "-json", "--json", "-json=true", "--json=true":
+			return true
+		}
+	}
+	return false
+}
+
 // peek reads the clone's state without creating anything.
 type peek struct{ root, dir string }
 
@@ -177,7 +202,8 @@ func devCredential(ctx context.Context, st secret.Store, server string, now time
 }
 
 func installCmd(ctx context.Context, args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) int {
-	fs := newFlags("install", stderr)
+	var perr bytes.Buffer
+	fs := newFlags("install", &perr)
 	var c common
 	c.register(fs)
 	repo := fs.String("repo", ".", "the clone to relay")
@@ -191,14 +217,26 @@ func installCmd(ctx context.Context, args []string, getenv func(string) string, 
 	fromStart := fs.Bool("from-start", false, "send the whole feed again")
 	asJSON := fs.Bool("json", false, "print one JSON document")
 	if err := fs.Parse(args); err != nil {
+		stderr.Write(perr.Bytes())
+		if wantsJSON(args) {
+			errorReport(stdout, 2, strings.TrimSpace(strings.TrimPrefix(perr.String(), "rig-relay: ")))
+		}
 		return 2
 	}
 	usageErr := func(format string, a ...any) int {
-		fmt.Fprintf(stderr, "rig-relay: install: "+format+"\n", a...)
+		msg := fmt.Sprintf("install: "+format, a...)
+		fmt.Fprintf(stderr, "rig-relay: %s\n", msg)
+		if *asJSON {
+			errorReport(stdout, 2, msg)
+		}
 		return 2
 	}
 	fail := func(format string, a ...any) int {
-		fmt.Fprintf(stderr, "rig-relay: "+format+"\n", a...)
+		msg := fmt.Sprintf(format, a...)
+		fmt.Fprintf(stderr, "rig-relay: %s\n", msg)
+		if *asJSON {
+			errorReport(stdout, 1, msg)
+		}
 		return 1
 	}
 	switch {
@@ -251,8 +289,13 @@ func installCmd(ctx context.Context, args []string, getenv func(string) string, 
 		c.server, inviteCode = server, code
 	}
 
-	cfg, code := loadConf(c, relayconf.Overrides{Rig: *rigBin, Interval: *interval, Environment: *environment}, getenv, stderr)
+	var lerr bytes.Buffer
+	cfg, code := loadConf(c, relayconf.Overrides{Rig: *rigBin, Interval: *interval, Environment: *environment}, getenv, &lerr)
 	if code != 0 {
+		stderr.Write(lerr.Bytes())
+		if *asJSON {
+			errorReport(stdout, code, strings.TrimSpace(strings.TrimPrefix(lerr.String(), "rig-relay: ")))
+		}
 		return code
 	}
 	// stdout carries exactly one JSON document, so everything else moves to stderr.
@@ -597,26 +640,34 @@ func installCmd(ctx context.Context, args []string, getenv func(string) string, 
 }
 
 func statusCmd(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) int {
-	fs := newFlags("status", stderr)
+	var perr bytes.Buffer
+	fs := newFlags("status", &perr)
 	var c common
 	c.register(fs)
 	repo := fs.String("repo", ".", "the clone")
 	rigBin := fs.String("rig", "", "path to the rig binary")
 	asJSON := fs.Bool("json", false, "print one JSON document")
 	if err := fs.Parse(args); err != nil {
+		stderr.Write(perr.Bytes())
+		if wantsJSON(args) {
+			errorReport(stdout, 2, strings.TrimSpace(strings.TrimPrefix(perr.String(), "rig-relay: ")))
+		}
 		return 2
 	}
-	fail := func(format string, a ...any) int {
-		fmt.Fprintf(stderr, "rig-relay: status: "+format+"\n", a...)
-		return 1
+	exit := func(code int, format string, a ...any) int {
+		msg := fmt.Sprintf("status: "+format, a...)
+		fmt.Fprintf(stderr, "rig-relay: %s\n", msg)
+		if *asJSON {
+			errorReport(stdout, code, msg)
+		}
+		return code
 	}
+	fail := func(format string, a ...any) int { return exit(1, format, a...) }
 	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "rig-relay: status: unexpected argument %q\n", fs.Arg(0))
-		return 2
+		return exit(2, "unexpected argument %q", fs.Arg(0))
 	}
 	if *repo == "" {
-		fmt.Fprintln(stderr, "rig-relay: status: --repo must not be empty")
-		return 2
+		return exit(2, "--repo must not be empty")
 	}
 	plat, err := install.For(installGOOS)
 	if err != nil {
@@ -626,8 +677,13 @@ func statusCmd(ctx context.Context, args []string, getenv func(string) string, s
 	if err != nil {
 		return fail("--repo: %v", err)
 	}
-	cfg, code := loadConf(c, relayconf.Overrides{Rig: *rigBin}, getenv, stderr)
+	var lerr bytes.Buffer
+	cfg, code := loadConf(c, relayconf.Overrides{Rig: *rigBin}, getenv, &lerr)
 	if code != 0 {
+		stderr.Write(lerr.Bytes())
+		if *asJSON {
+			errorReport(stdout, code, strings.TrimSpace(strings.TrimPrefix(lerr.String(), "rig-relay: ")))
+		}
 		return code
 	}
 	st, err := openStore(cfg)
@@ -655,14 +711,12 @@ func statusCmd(ctx context.Context, args []string, getenv func(string) string, s
 	}
 	remote, err := source.ResolveRemote(ctx, absRepo, rec.Remote)
 	if err != nil {
-		fmt.Fprintf(stderr, "rig-relay: status: %v\n", err)
-		return 2
+		return exit(2, "%v", err)
 	}
 	runner.Remote = remote
 	repoKey, err := runner.RepoKey(ctx)
 	if err != nil {
-		fmt.Fprintf(stderr, "rig-relay: status: %v\n", err)
-		return 2
+		return exit(2, "%v", err)
 	}
 
 	now := time.Now()
@@ -788,21 +842,40 @@ func uninstallCmd(ctx context.Context, args []string, getenv func(string) string
 		return 1
 	}
 	id := saved.Clones[cloneID].ServiceTokenID
+	var cfg relayconf.Config
+	var st secret.Store
+	var svc credential
+	haveCfg := false
 	if id == "" {
-		return 0
+		// The record may lack the id (install used --config, or failed before
+		// recording it); the stored credential carries it too.
+		var code int
+		if cfg, code = loadConf(c, relayconf.Overrides{}, getenv, io.Discard); code != 0 {
+			return 0
+		}
+		var err error
+		if st, err = openStore(cfg); err != nil {
+			return 0
+		}
+		haveCfg = true
+		if svc, err = readCredential(ctx, st, svcAccount(cfg.Server, cloneID)); err != nil || svc.ID == "" {
+			return 0
+		}
+		id = svc.ID
 	}
 	keep := func(why string) int {
 		fmt.Fprintf(stderr, "rig-relay: uninstall: the service token %s was not revoked: %s\n", id, why)
 		fmt.Fprintf(stderr, "revoke it with: rig-hq admin token revoke %s\nor rerun rig-relay uninstall when HQ is reachable\n", id)
 		return 1
 	}
-	cfg, code := loadConf(c, relayconf.Overrides{}, getenv, stderr)
-	if code != 0 {
-		return keep("the server is not known")
-	}
-	st, err := openStore(cfg)
-	if err != nil {
-		return keep(err.Error())
+	if !haveCfg {
+		var code int
+		if cfg, code = loadConf(c, relayconf.Overrides{}, getenv, stderr); code != 0 {
+			return keep("the server is not known")
+		}
+		if st, err = openStore(cfg); err != nil {
+			return keep(err.Error())
+		}
 	}
 	account := svcAccount(cfg.Server, cloneID)
 	var secrets []string
