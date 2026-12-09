@@ -23,6 +23,7 @@ type hqFake struct {
 	svcKey    map[string]string // token id -> repo and clone_id it was minted for
 	revoked   map[string]bool   // token id
 	reqs      []hqReq
+	delStatus map[string][]int // token id -> status of each DELETE aimed at it
 
 	subject   string
 	mode      string
@@ -50,7 +51,7 @@ type hqReq struct{ Method, Path, Token, Body string }
 func newHQ(t *testing.T) *hqFake {
 	h := &hqFake{
 		devTokens: map[string]bool{"tok": true},
-		svc:       map[string]string{}, svcKey: map[string]string{}, revoked: map[string]bool{}, redeem: map[string]string{},
+		svc:       map[string]string{}, delStatus: map[string][]int{}, svcKey: map[string]string{}, revoked: map[string]bool{}, redeem: map[string]string{},
 		subject: "dev@example.com", mode: "builtin", scopes: []string{"rig.read", "rig.repos:register", "rig.teams:join"},
 		teams: []string{"t1"}, repoState: "not_registered",
 	}
@@ -146,16 +147,22 @@ func (h *hqFake) serve(w http.ResponseWriter, r *http.Request) {
 		js(200, map[string]any{"accepted": 0, "duplicates": 0, "gaps": []any{}})
 	case r.Method == "DELETE" && strings.HasPrefix(r.URL.Path, "/v1/relay-tokens/"):
 		id := strings.TrimPrefix(r.URL.Path, "/v1/relay-tokens/")
-		if (isSvc && h.denySvcAuth) || (!isSvc && !h.devTokens[tok]) || h.revokedTok(tok) {
+		code := 204
+		switch {
+		case (isSvc && h.denySvcAuth) || (!isSvc && !h.devTokens[tok]) || h.revokedTok(tok):
 			hqErr(w, 401, "UNAUTHORIZED", "bad token")
-			return
-		}
-		if h.revokeCode != 0 {
+			code = 401
+		case isSvc && h.svc[tok] != id: // a service token may revoke only itself
+			hqErr(w, 403, "REPO_TOKEN_RESTRICTED", "a service token may revoke only itself")
+			code = 403
+		case h.revokeCode != 0:
 			hqErr(w, h.revokeCode, "BOOM", "refused")
-			return
+			code = h.revokeCode
+		default:
+			h.revoked[id] = true
+			w.WriteHeader(204)
 		}
-		h.revoked[id] = true
-		w.WriteHeader(204)
+		h.delStatus[id] = append(h.delStatus[id], code)
 	case isSvc || !h.devTokens[tok] || h.revokedTok(tok):
 		if !isSvc || h.revokedTok(tok) {
 			hqErr(w, 401, "UNAUTHORIZED", "bad token")
@@ -203,6 +210,12 @@ func (h *hqFake) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h.minted++
+		key := str("repo") + "|" + str("clone_id")
+		for id, k := range h.svcKey { // one live token per repo and clone_id
+			if k == key {
+				h.revoked[id] = true
+			}
+		}
 		if h.mintLog != "" { // stamp into the same log the systemctl fake writes
 			if f, err := os.OpenFile(h.mintLog, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); err == nil {
 				fmt.Fprintln(f, "MINT")
@@ -212,6 +225,7 @@ func (h *hqFake) serve(w http.ResponseWriter, r *http.Request) {
 		id := fmt.Sprintf("tok-id-%d", h.minted)
 		st := fmt.Sprintf("svc-secret-%d", h.minted)
 		h.svc[st] = id
+		h.svcKey[id] = key
 		js(201, map[string]any{"id": id, "token": st, "expires_at": time.Now().Add(366 * 24 * time.Hour).UTC().Format(time.RFC3339)})
 	default:
 		hqErr(w, 404, "NOT_FOUND", "no route")

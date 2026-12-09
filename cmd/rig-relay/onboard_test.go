@@ -747,6 +747,10 @@ func TestOnboardRerunRevokesPrevious(t *testing.T) { // AC6
 		if len(del) != 1 || del[0].Token != "svc-secret-1" {
 			t.Errorf("old token revoke %+v", del)
 		}
+		// The fake revoked tok-id-1 at the mint, so the client's own revoke gets 401.
+		if got := e.hq.delStatus["tok-id-1"]; len(got) != 1 || got[0] != 401 {
+			t.Errorf("DELETE of tok-id-1 answered %v, want [401]", got)
+		}
 	})
 	t.Run("remote change revokes the old token with itself", func(t *testing.T) {
 		e := newIenv(t)
@@ -850,5 +854,99 @@ func TestOnboardInviteHQUnreachable(t *testing.T) { // AC14
 				t.Error("output holds the invite")
 			}
 		})
+	}
+}
+
+// at runs cmd against repo, with the flags every command here shares.
+func (e *ienv) at(repo, cmd string, extra ...string) (int, string, string) {
+	args := append([]string{cmd, "--repo", repo}, e.flags()...)
+	if cmd != "uninstall" {
+		args = append(args, "--rig", filepath.Join(e.bin, "rig"))
+	}
+	return e.run("", append(args, extra...)...)
+}
+
+func (e *ienv) units() []string {
+	m, _ := filepath.Glob(filepath.Join(e.home, ".config", "systemd", "user", "rig-relay-*.service"))
+	return m
+}
+
+// servicePathChecks runs status, a rerun and uninstall at other; the service
+// installed at e.repo must stay the only one and be the one removed.
+func (e *ienv) servicePathChecks(other string) {
+	e.t.Helper()
+	code, out, errOut := e.at(other, "status", "--json")
+	var r onboard.Report
+	if err := json.Unmarshal([]byte(out), &r); err != nil || code != 0 || r.State != "ready" || !r.Service.Installed {
+		e.t.Fatalf("status at %s: exit %d %q %s", other, code, out, errOut)
+	}
+	if code, _, errOut := e.at(other, "install"); code != 0 {
+		e.t.Fatalf("rerun at %s: %d %s", other, code, errOut)
+	}
+	if u := e.units(); len(u) != 1 || u[0] != e.unit(".service") {
+		e.t.Errorf("units after the rerun: %v", u)
+	}
+	if code, _, errOut := e.at(other, "uninstall"); code != 0 {
+		e.t.Fatalf("uninstall at %s: %d %s", other, code, errOut)
+	}
+	if u := e.units(); len(u) != 0 {
+		e.t.Errorf("units after uninstall: %v", u)
+	}
+	if !e.hq.revoked["tok-id-2"] {
+		e.t.Errorf("token not revoked: %s", e.hq.paths())
+	}
+}
+
+func TestOnboardServicePathSubdirectory(t *testing.T) { // AC15
+	e := newIenv(t)
+	sub := filepath.Join(e.repo, "pkg", "deep")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	e.installed()
+	e.servicePathChecks(sub)
+
+	// No record: install from a subdirectory writes the top level's unit.
+	f := newIenv(t)
+	sub = filepath.Join(f.repo, "pkg")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f.login()
+	if code, _, errOut := f.at(sub, "install"); code != 0 {
+		t.Fatalf("%d %s", code, errOut)
+	}
+	if u := f.units(); len(u) != 1 || u[0] != f.unit(".service") {
+		t.Errorf("units: %v, want only %s", u, f.unit(".service"))
+	}
+}
+
+func TestOnboardServicePathWorktree(t *testing.T) { // AC15
+	e := newIenv(t)
+	e.gitRemote("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "x")
+	wt := filepath.Join(t.TempDir(), "wt")
+	e.gitRemote("worktree", "add", "-q", "-b", "wt", wt)
+	e.installed()
+	e.servicePathChecks(wt)
+}
+
+func TestOnboardPositionalNotEchoed(t *testing.T) { // AC10
+	e := newIenv(t)
+	inv := e.server + "#" + testInviteCode
+	for _, cmd := range []string{"install", "status", "uninstall", "run", "login", "logout", inv} {
+		for _, asJSON := range []bool{false, true} {
+			args := []string{cmd}
+			if asJSON {
+				args = append(args, "--json")
+			}
+			args = append(args, e.flags()...)
+			if cmd != inv {
+				args = append(args, "--repo", e.repo, inv)
+			}
+			code, out, errOut := e.run("", args...)
+			if code != 2 || strings.Contains(out+errOut, testInviteCode) {
+				t.Errorf("%v: exit %d, output echoes the invite: %q %q", args[:2], code, out, errOut)
+			}
+		}
 	}
 }

@@ -91,7 +91,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdin i
 	case "uninstall":
 		return uninstallCmd(ctx, args[1:], getenv, stdout, stderr)
 	default:
-		fmt.Fprintf(stderr, "rig-relay: unknown command %q\n\n%s", args[0], usage)
+		fmt.Fprintf(stderr, "rig-relay: unknown command\n\n%s", usage)
 		return 2
 	}
 }
@@ -355,7 +355,7 @@ func runCmd(ctx context.Context, args []string, getenv func(string) string, stde
 		return 2
 	}
 	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "rig-relay: run: unexpected argument %q\n", fs.Arg(0))
+		fmt.Fprintln(stderr, "rig-relay: run: unexpected argument")
 		return 2
 	}
 	absRepo, err := filepath.Abs(*repo)
@@ -602,7 +602,7 @@ func logoutCmd(ctx context.Context, args []string, getenv func(string) string, s
 		return 2
 	}
 	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "rig-relay: logout: unexpected argument %q\n", fs.Arg(0))
+		fmt.Fprintln(stderr, "rig-relay: logout: unexpected argument")
 		return 2
 	}
 	cfg, code := loadConf(c, relayconf.Overrides{}, getenv, stderr)

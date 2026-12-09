@@ -144,6 +144,29 @@ func wantsJSON(args []string) bool {
 	return false
 }
 
+// servicePath is the path the clone's service is keyed by: the recorded path
+// while it is still a checkout of this clone, else the top level of repo, so a
+// subdirectory or a linked worktree finds the same service.
+func servicePath(ctx context.Context, repo, common string, rec relayconf.Clone) string {
+	if rec.Path != "" {
+		if c, err := (source.Runner{Repo: rec.Path}).CommonDir(ctx); err == nil && sameFile(c, common) {
+			return rec.Path
+		}
+	}
+	if out, err := exec.CommandContext(ctx, "git", "-C", repo, "rev-parse", "--show-toplevel").Output(); err == nil {
+		if p, err := install.CanonicalRepo(strings.TrimSpace(string(out))); err == nil {
+			return p
+		}
+	}
+	return repo
+}
+
+func sameFile(a, b string) bool {
+	x, err1 := os.Stat(a)
+	y, err2 := os.Stat(b)
+	return err1 == nil && err2 == nil && os.SameFile(x, y)
+}
+
 // peek reads the clone's state without creating anything.
 type peek struct{ root, dir string }
 
@@ -255,7 +278,7 @@ func installCmd(ctx context.Context, args []string, getenv func(string) string, 
 	}
 	switch {
 	case fs.NArg() > 0:
-		return usageErr("unexpected argument %q", fs.Arg(0))
+		return usageErr("unexpected argument")
 	case *repo == "":
 		return usageErr("--repo must not be empty")
 	case *timer != "" && *interval != "":
@@ -377,6 +400,8 @@ func installCmd(ctx context.Context, args []string, getenv func(string) string, 
 		return fail("install: %v", err)
 	}
 	rec := saved.Clones[cloneID]
+	absRepo = servicePath(ctx, absRepo, common, rec)
+	runner.Repo = absRepo
 	explicit := *remoteFlag
 	if explicit == "" {
 		explicit = rec.Remote
@@ -694,7 +719,7 @@ func statusCmd(ctx context.Context, args []string, getenv func(string) string, s
 	}
 	fail := func(format string, a ...any) int { return exit(1, format, a...) }
 	if fs.NArg() > 0 {
-		return exit(2, "unexpected argument %q", fs.Arg(0))
+		return exit(2, "unexpected argument")
 	}
 	if *repo == "" {
 		return exit(2, "--repo must not be empty")
@@ -739,6 +764,8 @@ func statusCmd(ctx context.Context, args []string, getenv func(string) string, s
 		}
 		rec = saved.Clones[cloneID]
 	}
+	absRepo = servicePath(ctx, absRepo, common, rec)
+	runner.Repo = absRepo
 	remote, err := source.ResolveRemote(ctx, absRepo, rec.Remote)
 	if err != nil {
 		return exit(2, "%v", err)
@@ -832,7 +859,7 @@ func uninstallCmd(ctx context.Context, args []string, getenv func(string) string
 		return 2
 	}
 	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "rig-relay: uninstall: unexpected argument %q\n", fs.Arg(0))
+		fmt.Fprintln(stderr, "rig-relay: uninstall: unexpected argument")
 		return 2
 	}
 	if *repo == "" {
@@ -850,6 +877,21 @@ func uninstallCmd(ctx context.Context, args []string, getenv func(string) string
 		return 1
 	}
 	env := install.Env{Getenv: getenv, Stdout: stdout, Stderr: stderr, LingerDir: lingerDir}
+	common, cerr := source.Runner{Repo: absRepo}.CommonDir(ctx)
+	var cloneID string
+	cfgPath, perr := configPath(c)
+	var saved relayconf.Saved
+	var serr error
+	if cerr == nil {
+		cloneID = peekState(common, "").cloneID()
+		if perr == nil && cfgPath != "" && cloneID != "" {
+			saved, serr = relayconf.ReadSaved(cfgPath, "")
+		}
+		// Act on the service at the recorded path, from a subdirectory or a linked worktree too.
+		if serr == nil {
+			absRepo = servicePath(ctx, absRepo, common, saved.Clones[cloneID])
+		}
+	}
 	// Step 1: stop and remove the service.
 	if err := plat.Uninstall(ctx, absRepo, env); err != nil {
 		fmt.Fprintf(stderr, "rig-relay: uninstall: %v\n", err)
@@ -857,18 +899,14 @@ func uninstallCmd(ctx context.Context, args []string, getenv func(string) string
 	}
 
 	// Step 2 and 3: revoke the clone's service token, if one is recorded.
-	common, err := source.Runner{Repo: absRepo}.CommonDir(ctx)
-	if err != nil {
+	if cerr != nil {
 		return 0 // the clone is gone: no record to find
 	}
-	cloneID := peekState(common, "").cloneID()
-	cfgPath, err := configPath(c)
-	if err != nil || cfgPath == "" || cloneID == "" {
+	if perr != nil || cfgPath == "" || cloneID == "" {
 		return 0
 	}
-	saved, err := relayconf.ReadSaved(cfgPath, "")
-	if err != nil {
-		fmt.Fprintf(stderr, "rig-relay: uninstall: %v\n", err)
+	if serr != nil {
+		fmt.Fprintf(stderr, "rig-relay: uninstall: %v\n", serr)
 		return 1
 	}
 	recID := saved.Clones[cloneID].ServiceTokenID
