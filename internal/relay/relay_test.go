@@ -13,6 +13,7 @@ import (
 
 	"github.com/AindriuB/rig-hq/internal/relay/client"
 	"github.com/AindriuB/rig-hq/internal/relay/source"
+	"github.com/AindriuB/rig-hq/internal/relay/state"
 )
 
 type fakeState struct {
@@ -397,5 +398,71 @@ func TestOversizeEvenBareStillFatal(t *testing.T) {
 	}
 	if !strings.Contains(r.logs.String(), "event too large to send") || len(r.po.batches) != 0 {
 		t.Fatalf("%s", r.logs)
+	}
+}
+
+// recState adds the real sync-time files to the fake cursor state.
+type recState struct {
+	*fakeState
+	d *state.Dir
+}
+
+func (s recState) WriteLastAck(t time.Time) error  { return s.d.WriteLastAck(t) }
+func (s recState) WriteLastFail(t time.Time) error { return s.d.WriteLastFail(t) }
+
+func newRecRig(t *testing.T) (*rig, *state.Dir) {
+	d, err := state.Open(t.TempDir(), "https://hq.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := newRig(3)
+	r.loop.State = recState{r.st, d}
+	return r, d
+}
+
+func TestLastAckWrittenAfterAcknowledgedCycle(t *testing.T) {
+	r, d := newRecRig(t)
+	before := time.Now().Add(-time.Second)
+	if code := r.loop.Run(context.Background()); code != 0 {
+		t.Fatalf("exit %d: %s", code, r.logs)
+	}
+	got, ok, err := d.LastAck()
+	if err != nil || !ok || got.Before(before) || got.After(time.Now().Add(time.Second)) {
+		t.Fatalf("last_ack %v %v %v", got, ok, err)
+	}
+	if _, ok, _ := d.LastFail(); ok {
+		t.Fatal("last_fail written on success")
+	}
+}
+
+func TestLastFailWrittenOnServerFailure(t *testing.T) {
+	r, d := newRecRig(t)
+	r.po.replies = []error{&client.Error{Class: client.Retryable, Status: 503}}
+	r.loop.Wait = func(ctx context.Context, _ time.Duration) error { return context.Canceled }
+	if code := r.loop.Run(context.Background()); code != 0 {
+		t.Fatalf("exit %d: %s", code, r.logs)
+	}
+	if _, ok, err := d.LastFail(); err != nil || !ok {
+		t.Fatalf("last_fail %v %v", ok, err)
+	}
+	if _, ok, _ := d.LastAck(); ok {
+		t.Fatal("last_ack written without an ack")
+	}
+}
+
+func TestLastFailWrittenOnTransportError(t *testing.T) {
+	r, d := newRecRig(t)
+	r.po.replies = []error{errors.New("dial tcp: connection refused")}
+	r.loop.Wait = func(ctx context.Context, _ time.Duration) error { return context.Canceled }
+	before := time.Now().Add(-time.Second)
+	if code := r.loop.Run(context.Background()); code != 0 {
+		t.Fatalf("exit %d: %s", code, r.logs)
+	}
+	got, ok, err := d.LastFail()
+	if err != nil || !ok || got.Before(before) || got.After(time.Now().Add(time.Second)) {
+		t.Fatalf("last_fail %v %v %v", got, ok, err)
+	}
+	if _, ok, _ := d.LastAck(); ok {
+		t.Fatal("last_ack written without an ack")
 	}
 }

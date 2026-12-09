@@ -36,6 +36,7 @@ type Runner struct {
 	Bin    string    // "" means "rig" on PATH
 	Repo   string    // the clone directory
 	Stderr io.Writer // receives every rig stderr line as it arrives; may be nil
+	Remote string    // the git remote for the repo key; "" means origin
 }
 
 func (r Runner) bin() string {
@@ -253,13 +254,54 @@ func definitionOf(out []byte) (json.RawMessage, string) {
 	return enc, ""
 }
 
-// RepoKey derives the repo key from the clone's origin remote.
+// RepoKey derives the repo key from the clone's chosen remote (origin by default).
 func (r Runner) RepoKey(ctx context.Context) (string, error) {
-	out, err := r.run(ctx, "git", "-C", r.Repo, "remote", "get-url", "origin")
+	name := r.Remote
+	if name == "" {
+		name = "origin"
+	}
+	out, err := r.run(ctx, "git", "-C", r.Repo, "remote", "get-url", name)
 	if err != nil {
-		return "", fmt.Errorf("origin remote: %w", err)
+		return "", fmt.Errorf("%s remote: %w", name, err)
 	}
 	return RepoKey(string(out))
+}
+
+// ErrNoRemote means the clone has no git remote.
+var ErrNoRemote = errors.New("no git remote in this clone; add one or give --remote")
+
+// ErrAmbiguousRemote means there is no origin and several other remotes.
+var ErrAmbiguousRemote = errors.New("no origin remote and several others; choose one with --remote")
+
+// ResolveRemote picks the remote the repo key comes from: explicit if set (it
+// must exist), else origin, else an error when none or several others exist.
+func ResolveRemote(ctx context.Context, repo, explicit string) (string, error) {
+	r := Runner{Repo: repo}
+	out, err := r.run(ctx, "git", "-C", repo, "remote")
+	if err != nil {
+		return "", err
+	}
+	names := strings.Fields(string(out))
+	has := func(n string) bool {
+		for _, x := range names {
+			if x == n {
+				return true
+			}
+		}
+		return false
+	}
+	switch {
+	case explicit != "":
+		if !has(explicit) {
+			return "", fmt.Errorf("--remote %q is not a remote of this clone (remotes: %s)", explicit, strings.Join(names, ", "))
+		}
+		return explicit, nil
+	case has("origin"):
+		return "origin", nil
+	case len(names) == 0:
+		return "", ErrNoRemote
+	}
+	return "", fmt.Errorf("%w (remotes: %s)", ErrAmbiguousRemote, strings.Join(names, ", "))
 }
 
 // CommonDir returns the absolute git common directory of the clone.

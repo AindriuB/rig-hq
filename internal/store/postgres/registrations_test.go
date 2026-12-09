@@ -336,3 +336,130 @@ func TestRepoRegistrationNonMemberRaceDecided(t *testing.T) {
 		t.Fatalf("%+v %v", got.r, got.err)
 	}
 }
+
+func regMapped(t *testing.T, s *postgres.Store, repo string) []string {
+	t.Helper()
+	var out []string
+	for _, tm := range []string{"a", "b", "x"} {
+		ts, err := s.ListTeams(ctx, 1, []string{tm})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, row := range ts {
+			for _, r := range row.Repos {
+				if r == repo {
+					out = append(out, tm)
+				}
+			}
+		}
+	}
+	return out
+}
+
+// regMappedToX returns a store where h/x is mapped to team x only.
+func regMappedToX(t *testing.T) *postgres.Store {
+	t.Helper()
+	s, _ := regSetup(t)
+	if err := s.CreateTeam(ctx, 1, "x"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AddMember(ctx, 1, "x", "xan"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RegisterRepo(ctx, 1, postgres.RegisterInput{Team: "x", RepoKey: "h/x", Subject: "xan"}); err != nil {
+		t.Fatal(err)
+	}
+	// ann is in a only; xan is in both a and x.
+	if err := s.AddMember(ctx, 1, "a", "xan"); err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func TestRepoRegistrationCrossTeamPending(t *testing.T) {
+	s := regMappedToX(t)
+	r, err := s.RegisterRepo(ctx, 1, postgres.RegisterInput{Team: "a", RepoKey: "h/x", Subject: "ann"})
+	if err != nil || r.Outcome != postgres.OutcomePending {
+		t.Fatalf("%+v %v", r, err)
+	}
+	if got := regMapped(t, s, "h/x"); !reflect.DeepEqual(got, []string{"x"}) {
+		t.Fatalf("mapped to %v", got)
+	}
+}
+
+func TestRepoRegistrationMemberOfBothPending(t *testing.T) {
+	s := regMappedToX(t)
+	r, err := s.RegisterRepo(ctx, 1, postgres.RegisterInput{Team: "a", RepoKey: "h/x", Subject: "xan"})
+	if err != nil || r.Outcome != postgres.OutcomePending {
+		t.Fatalf("%+v %v", r, err)
+	}
+	if got := regMapped(t, s, "h/x"); !reflect.DeepEqual(got, []string{"x"}) {
+		t.Fatalf("mapped to %v", got)
+	}
+}
+
+func TestRepoRegistrationConcurrentUnmapped(t *testing.T) {
+	s, _ := regSetup(t)
+	if err := s.AddMember(ctx, 1, "b", "bea"); err != nil {
+		t.Fatal(err)
+	}
+	type res struct {
+		r   postgres.Registration
+		err error
+	}
+	ch := make(chan res, 2)
+	for _, in := range []postgres.RegisterInput{
+		{Team: "a", RepoKey: "h/y", Subject: "ann"},
+		{Team: "b", RepoKey: "h/y", Subject: "bea"},
+	} {
+		go func() {
+			r, err := s.RegisterRepo(ctx, 1, in)
+			ch <- res{r, err}
+		}()
+	}
+	mapped, pending := 0, 0
+	for range 2 {
+		g := <-ch
+		if g.err != nil {
+			t.Fatal(g.err)
+		}
+		switch g.r.Outcome {
+		case postgres.OutcomeMapped:
+			mapped++
+		case postgres.OutcomePending:
+			pending++
+		}
+	}
+	if mapped != 1 || pending != 1 {
+		t.Fatalf("mapped %d pending %d", mapped, pending)
+	}
+	if got := regMapped(t, s, "h/y"); len(got) != 1 {
+		t.Fatalf("mapped to %v", got)
+	}
+}
+
+func TestCanWriteRepo(t *testing.T) {
+	s, _ := regSetup(t)
+	can := func(sub, repo string, want bool) {
+		t.Helper()
+		got, err := s.CanWriteRepo(ctx, 1, sub, repo)
+		if err != nil || got != want {
+			t.Fatalf("%s %s: %v %v, want %v", sub, repo, got, err, want)
+		}
+	}
+	if _, err := s.RegisterRepo(ctx, 1, postgres.RegisterInput{Team: "a", RepoKey: "h/m", Subject: "ann"}); err != nil {
+		t.Fatal(err)
+	}
+	can("ann", "h/m", true)
+	// A pending registration does not help once the repo is mapped elsewhere.
+	if _, err := s.RegisterRepo(ctx, 1, postgres.RegisterInput{Team: "b", RepoKey: "h/m", Subject: "bob"}); err != nil {
+		t.Fatal(err)
+	}
+	can("bob", "h/m", false)
+	can("ann", "h/none", false)
+	if _, err := s.RegisterRepo(ctx, 1, postgres.RegisterInput{Team: "b", RepoKey: "h/p", Subject: "bob"}); err != nil {
+		t.Fatal(err)
+	}
+	can("bob", "h/p", true)
+	can("cat", "h/p", false)
+}

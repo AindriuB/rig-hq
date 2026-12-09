@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 )
 
 const url = "https://hq.example/"
@@ -262,5 +263,29 @@ func TestCloneIDEmptyFileNamed(t *testing.T) {
 	_, err := d.CloneID()
 	if err == nil || !strings.Contains(err.Error(), p) {
 		t.Fatalf("err=%v, want it to name %s", err, p)
+	}
+}
+
+func TestLastAckAndFail(t *testing.T) {
+	d := open(t, t.TempDir(), url)
+	if _, ok, err := d.LastAck(); ok || err != nil {
+		t.Fatalf("empty: %v %v", ok, err)
+	}
+	a := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	f := a.Add(time.Hour)
+	if err := d.WriteLastAck(a); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.WriteLastFail(f); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok, err := d.LastAck(); err != nil || !ok || !got.Equal(a) {
+		t.Fatalf("ack %v %v %v", got, ok, err)
+	}
+	if got, ok, err := d.LastFail(); err != nil || !ok || !got.Equal(f) {
+		t.Fatalf("fail %v %v %v", got, ok, err)
+	}
+	if m := mode(t, filepath.Join(d.Path(), "last_ack")); m != 0o600 {
+		t.Fatalf("mode %o", m)
 	}
 }

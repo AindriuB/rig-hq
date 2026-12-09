@@ -45,6 +45,11 @@ func (authn) Authenticate(_ context.Context, tok string) (auth.Principal, error)
 
 func server(t *testing.T) (*postgres.Store, http.Handler) {
 	t.Helper()
+	return serverUI(t, "")
+}
+
+func serverUI(t *testing.T, uiURL string) (*postgres.Store, http.Handler) {
+	t.Helper()
 	s := pgtest.New(t)
 	for _, tm := range []string{"a", "b"} {
 		if err := s.CreateTeam(ctx, 1, tm); err != nil {
@@ -58,7 +63,7 @@ func server(t *testing.T) (*postgres.Store, http.Handler) {
 		t.Fatal(err)
 	}
 	mux := http.NewServeMux()
-	for _, r := range meapi.Routes(meapi.Deps{Store: s, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}) {
+	for _, r := range meapi.Routes(meapi.Deps{Store: s, UIURL: uiURL, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}) {
 		mux.Handle(r.Pattern, r.Handler)
 	}
 	return s, auth.Middleware(authn{})(mux)
@@ -376,5 +381,20 @@ func TestMeTeamsSorted(t *testing.T) {
 	_, m := do(t, h, "GET", "ann", "/v1/me", "")
 	if !reflect.DeepEqual(m["teams"], []any{"a", "b"}) {
 		t.Fatalf("teams %v", m["teams"])
+	}
+}
+
+func TestMeUIURL(t *testing.T) {
+	_, h := serverUI(t, "https://ui.example/")
+	_, m := do(t, h, "GET", "ann", "/v1/me?repo=github.com/o/r", "")
+	if m["ui_url"] != "https://ui.example/?repo=github.com%2Fo%2Fr" {
+		t.Fatalf("%v", m)
+	}
+	if _, m := do(t, h, "GET", "ann", "/v1/me", ""); m["ui_url"] != nil {
+		t.Fatalf("no repo: %v", m)
+	}
+	_, h = server(t)
+	if _, m := do(t, h, "GET", "ann", "/v1/me?repo=github.com/o/r", ""); m["ui_url"] != nil {
+		t.Fatalf("no UIURL: %v", m)
 	}
 }
