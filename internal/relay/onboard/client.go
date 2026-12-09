@@ -69,21 +69,25 @@ type Client struct {
 	Token  func(ctx context.Context) (string, error)
 }
 
+// Redeemed is the result of redeeming an invite code.
 type Redeemed struct {
 	Token, Subject, Team, ServerURL string
 	ExpiresAt                       time.Time
 }
 
+// JoinRequest is a pending team join request on /v1/me.
 type JoinRequest struct {
 	Team string
 }
 
+// RepoView is the caller's view of one repo on /v1/me.
 type RepoView struct {
 	State       string
 	Teams       []string
 	PendingTeam string
 }
 
+// Me is the /v1/me response.
 type Me struct {
 	Subject, Mode string
 	Scopes, Teams []string
@@ -92,11 +96,13 @@ type Me struct {
 	UIURL         string
 }
 
+// Outcome is the status of a register or join call.
 type Outcome struct {
 	Status         int
 	ApproveCommand string
 }
 
+// ServiceToken is a minted relay service token.
 type ServiceToken struct {
 	ID, Token string
 	ExpiresAt time.Time

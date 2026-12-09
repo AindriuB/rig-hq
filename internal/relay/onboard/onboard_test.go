@@ -94,21 +94,21 @@ func TestClientRequests(t *testing.T) {
 	if err != nil || o.Status != 202 || !strings.Contains(o.ApproveCommand, "approve") {
 		t.Fatalf("register %+v %v", o, err)
 	}
-	if s.path != "/v1/repo-registrations" || s.body != `{"repo":"h/r","team":"t"}` || s.auth == "" {
+	if s.method != "POST" || s.auth != "Bearer tok-secret" || s.path != "/v1/repo-registrations" || s.body != `{"repo":"h/r","team":"t"}` || s.auth == "" {
 		t.Fatalf("register sent %+v", s)
 	}
 
 	ts = server(t, 200, `{"state":"member"}`, &s)
 	o, err = client(ts.URL).Join(ctx, "t")
 	ts.Close()
-	if err != nil || o.Status != 200 || s.path != "/v1/join-requests" || s.body != `{"team":"t"}` {
+	if err != nil || o.Status != 200 || s.method != "POST" || s.auth != "Bearer tok-secret" || s.path != "/v1/join-requests" || s.body != `{"team":"t"}` {
 		t.Fatalf("join %+v %v %+v", o, err, s)
 	}
 
 	ts = server(t, 201, `{"id":"i1","token":"svc","expires_at":"`+exp+`"}`, &s)
 	st, err := client(ts.URL).MintServiceToken(ctx, "h/r", "c-1")
 	ts.Close()
-	if err != nil || st.ID != "i1" || st.Token != "svc" || s.path != "/v1/relay-tokens" || s.body != `{"clone_id":"c-1","repo":"h/r"}` {
+	if err != nil || st.ID != "i1" || st.Token != "svc" || s.method != "POST" || s.auth != "Bearer tok-secret" || s.path != "/v1/relay-tokens" || s.body != `{"clone_id":"c-1","repo":"h/r"}` {
 		t.Fatalf("mint %+v %v %+v", st, err, s)
 	}
 
@@ -240,6 +240,11 @@ func TestDeriveTable(t *testing.T) {
 		{"mint refused", func() Facts {
 			f := base(CmdInstall, me("not_registered", ""))
 			f.ServiceTokenPresent, f.MintRefused = false, true
+			return f
+		}(), StateNotVisible, 6},
+		{"mint refused on registered_empty", func() Facts {
+			f := base(CmdInstall, me("registered_empty", ""))
+			f.ServiceTokenPresent, f.MintRefused, f.LocalEvents = false, true, 0
 			return f
 		}(), StateNotVisible, 6},
 	}

@@ -162,6 +162,9 @@ func derive(f Facts) Result {
 	if f.Me != nil && f.Me.Repo != nil {
 		repo = f.Me.Repo.State
 	}
+	if f.MintRefused && !f.ServiceTokenPresent {
+		return Result{StateNotVisible, ExitNotVisible, []string{"ask an admin to map " + f.Repo + " to team " + f.Team}}
+	}
 	switch {
 	case repo == "visible" && f.CheckpointAtHead:
 		return Result{State: StateReady, Exit: ExitOK}
@@ -192,16 +195,19 @@ type Report struct {
 	Error        string       `json:"error,omitempty"`
 }
 
+// Credential is the sign-in state of the stored credential.
 type Credential struct {
 	State     string     `json:"state"`
 	ExpiresAt *time.Time `json:"expires_at"`
 }
 
+// TokenReport is the service token section of the report.
 type TokenReport struct {
 	Present   bool       `json:"present"`
 	ExpiresAt *time.Time `json:"expires_at"`
 }
 
+// ServiceState is the service section of the report.
 type ServiceState struct {
 	Installed bool `json:"installed"`
 	Running   bool `json:"running"`
