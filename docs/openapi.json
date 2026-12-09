@@ -2030,7 +2030,7 @@
     "/v1/notices": {
       "post": {
         "summary": "Publish a notice",
-        "description": "Requires scope `rig.notices:write`. A notice is advisory: it never changes task state and writes no events. The sender must belong to a team. `audience` lists the teams to address; when empty it defaults to the sender's only team, and a sender in several teams must name it. The sender need not belong to the audience teams (interim rule).",
+        "description": "Requires scope `rig.notices:write`. A notice is advisory: it never changes task state and writes no events. `to` lists the addresses to send to: `team/<team>` or `topic/<name>`. Posting to a team needs membership of that team; cross-team announcements go through topics. When neither `to` nor `audience` is given (absent or `[]`), the notice goes to the sender's team: if the sender is in one team, that team; if in several, the one of them mapped to `subject.repo`; otherwise `AUDIENCE_REQUIRED`. A sender in no team may post to topics only. `audience` (team names) is deprecated: it is mapped to `team/<t>`; giving both `to` and `audience` is `INVALID_NOTICE`. Sender responsibility: every topic reaches the whole realm, and the server does not check what a notice says. Do not put details restricted to some teams (for example a `subject.repo` or `subject.task` only some teams can see) into a notice addressed to a topic or to several teams.",
         "tags": [
           "notices"
         ],
@@ -2071,7 +2071,7 @@
             }
           },
           "403": {
-            "description": "`INSUFFICIENT_SCOPE`: the token lacks `rig.notices:write`; or `NOT_A_TEAM_MEMBER`: the sender belongs to no team.",
+            "description": "`INSUFFICIENT_SCOPE`: the token lacks `rig.notices:write`; or `NOT_A_TEAM_MEMBER`: the sender belongs to no team (and addressed no topic only), or a `team/<t>` address names a team the sender is not in. A team that does not exist gets the same 403 with the same body, so publish cannot be used to find which teams exist.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -2081,7 +2081,7 @@
             }
           },
           "422": {
-            "description": "`INVALID_NOTICE`: the body is unreadable, over 64 KiB, not one JSON object of the documented shape, or a field breaks its limit; `AUDIENCE_REQUIRED`: `audience` is empty and the sender is in several teams; `UNKNOWN_TEAM`: `audience` names a team that does not exist.",
+            "description": "`INVALID_NOTICE`: the body is unreadable, over 64 KiB, not one JSON object of the documented shape, both `to` and `audience` are given, more than 20 entries in `to` or `audience`, `audience` holds an invalid team name, or a field breaks its limit; `INVALID_ADDRESS`: a `to` entry is not a well-formed `team/<team>` or `topic/<name>` (the entry is in `field`); `UNKNOWN_TOPIC`: a `topic/<name>` address names a topic that does not exist or is retired; `AUDIENCE_REQUIRED`: neither `to` nor `audience` is given and the destination is ambiguous (the sender is in several teams and `subject.repo` does not single out one).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -2122,7 +2122,7 @@
       },
       "get": {
         "summary": "Notice inbox",
-        "description": "Requires scope `rig.read`. Notices addressed to the caller's teams, oldest first, each with the caller's own `acked_at`. A notice is advisory. `since` is a client-held cursor: pass the `next_since` of the previous page; the server stores nothing per reader. Re-reading a page returns the same notices once each.",
+        "description": "Requires scope `rig.read`. Notices addressed to any of the caller's addresses (their teams as `team/<t>`, the topics they or their teams subscribe to), oldest first, each with the caller's own `acked_at`. Org-wide readers see every notice. A notice is advisory. `since` is a client-held cursor: pass the `next_since` of the previous page; the server stores nothing per reader. Re-reading a page returns the same notices once each. The response carries `addresses`, the caller's current address set: when it grows, backfill each new address once with `?address=<addr>&since=0` and dedupe by notice id. With `address`, the single-address read returns every notice sent to that address whatever the caller subscribes to; only `since` and `limit` may go with it.",
         "tags": [
           "notices"
         ],
@@ -2132,6 +2132,15 @@
           }
         ],
         "parameters": [
+          {
+            "name": "address",
+            "in": "query",
+            "required": false,
+            "description": "Read one address (`team/<team>` or `topic/<name>`) instead of the inbox. `topic/...` needs a live topic. `team/...` needs membership; a non-member and a missing team get the same 403 `NOT_A_TEAM_MEMBER`, except that org-wide readers may read any team address. Items have `via` = `[address]`. `next_since` then covers only that address.",
+            "schema": {
+              "type": "string"
+            }
+          },
           {
             "name": "since",
             "in": "query",
@@ -2158,7 +2167,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Notices after `since`, oldest first. `next_since` is the `pos` of the last item, or the request's `since` when the page is empty.",
+            "description": "Notices after `since`, oldest first. `next_since` is the `pos` of the last item, or the request's `since` when the page is empty. With `address`, a client must not store `next_since` as its inbox cursor: it covers only that address.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2168,7 +2177,7 @@
             }
           },
           "400": {
-            "description": "Unknown parameter: `UNKNOWN_PARAMETER`. Present-but-empty value (`x=`), a `since` that is not a non-negative integer, or a bad `limit`: `INVALID_PARAMETER`.",
+            "description": "Unknown parameter: `UNKNOWN_PARAMETER`. Present-but-empty value (`x=`), a `since` that is not a non-negative integer, a bad `limit`, or a malformed `address` (for example `topic/A`, `topic/` with an empty name, or an unknown kind): `INVALID_PARAMETER`.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -2188,7 +2197,17 @@
             }
           },
           "403": {
-            "description": "`INSUFFICIENT_SCOPE`: the token lacks `rig.read`.",
+            "description": "`INSUFFICIENT_SCOPE`: the token lacks `rig.read`; or `NOT_A_TEAM_MEMBER`: `address` is a `team/<t>` the caller is not in, or a team that does not exist (the same body for both; org-wide readers are exempt).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Applies only to a well-formed `address` that does not exist: `UNKNOWN_TOPIC` (no live topic of that name) or `UNKNOWN_TEAM` (org-wide reader, and the name has neither a team nor any notice sent to it). A malformed `address` is 400 `INVALID_PARAMETER`, not 404.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -2231,7 +2250,7 @@
     "/v1/notices/{id}/ack": {
       "post": {
         "summary": "Acknowledge a notice",
-        "description": "Requires scope `rig.notices:write` (not `rig.read`: an acknowledgement is a write), and the notice must be visible to the caller, otherwise 404. A notice is advisory; acknowledging it changes no task state. The acknowledgement is keyed by the token's subject and the notice, so repeating it returns 200 with the original `acked_at`. The body is optional: `{\"task\": REF}` records the task the reader linked it to.",
+        "description": "Requires scope `rig.notices:write` (not `rig.read`: an acknowledgement is a write), and the notice must be visible to the caller, otherwise 404: one of its addresses is a team the caller belongs to, it has any topic address (live or retired; no subscription needed), or the caller is an org-wide reader. A notice is advisory; acknowledging it changes no task state. The acknowledgement is keyed by the token's subject and the notice, so repeating it returns 200 with the original `acked_at`. The body is optional: `{\"task\": REF}` records the task the reader linked it to.",
         "tags": [
           "notices"
         ],
@@ -2314,6 +2333,447 @@
           },
           "422": {
             "description": "`INVALID_ACK`: the body is unreadable, over 4 KiB, not a JSON object with only `task`, or `task` is over 4 KiB or has control characters.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "`INTERNAL`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`STORE_UNAVAILABLE` or `AUTH_UNAVAILABLE`; retry after the `Retry-After` delay.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/topics": {
+      "get": {
+        "summary": "List topics",
+        "description": "Requires scope `rig.read`. Live topics in the realm, sorted by name, each with whether the caller subscribes personally and which of the caller's teams subscribe. Retired topics are omitted. Topics are created and retired only through the admin CLI.",
+        "tags": [
+          "topics"
+        ],
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "Live topics.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TopicList"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "`UNAUTHENTICATED` (no token) or `INVALID_TOKEN`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`INSUFFICIENT_SCOPE`: the token lacks `rig.read`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "`INTERNAL`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`STORE_UNAVAILABLE` or `AUTH_UNAVAILABLE`; retry after the `Retry-After` delay.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/me/topics/{name}": {
+      "put": {
+        "summary": "Subscribe yourself to a topic",
+        "description": "Requires scope `rig.notices:write`. Subscribes the caller personally; idempotent. A subscription never grants access (topics are open to the whole realm): it only decides what appears in the caller's inbox.",
+        "tags": [
+          "topics"
+        ],
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "Topic name: one to four `/`-separated segments, each a valid team-name segment. The path wildcard carries `/`. An empty or invalid name is 404 `UNKNOWN_TOPIC`; a path the server cleans (`a//b`) gets a 301 and writes nothing.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Subscribed (also when already subscribed)."
+          },
+          "401": {
+            "description": "`UNAUTHENTICATED` (no token) or `INVALID_TOKEN`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`INSUFFICIENT_SCOPE`: the token lacks `rig.notices:write`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "`UNKNOWN_TOPIC`: no live topic of that name, or the name is invalid.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "`INTERNAL`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`STORE_UNAVAILABLE` or `AUTH_UNAVAILABLE`; retry after the `Retry-After` delay.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Unsubscribe yourself from a topic",
+        "description": "Requires scope `rig.notices:write`. Idempotent, 204 even when not subscribed. The caller still receives the topic through any team that subscribes.",
+        "tags": [
+          "topics"
+        ],
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "Topic name: one to four `/`-separated segments, each a valid team-name segment. The path wildcard carries `/`. An empty or invalid name is 404 `UNKNOWN_TOPIC`; a path the server cleans (`a//b`) gets a 301 and writes nothing.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Unsubscribed (also when not subscribed)."
+          },
+          "401": {
+            "description": "`UNAUTHENTICATED` (no token) or `INVALID_TOKEN`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`INSUFFICIENT_SCOPE`: the token lacks `rig.notices:write`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "`UNKNOWN_TOPIC`: no live topic of that name, or the name is invalid.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "`INTERNAL`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`STORE_UNAVAILABLE` or `AUTH_UNAVAILABLE`; retry after the `Retry-After` delay.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/teams/{team}/topics/{name}": {
+      "put": {
+        "summary": "Subscribe a team to a topic",
+        "description": "Requires scope `rig.notices:write`. Any member may subscribe the team, which changes every teammate's inbox; it changes no visibility. The subscribing subject is recorded as `subscribed_by`. Idempotent. Any member (or the admin CLI) can undo it.",
+        "tags": [
+          "topics"
+        ],
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "team",
+            "in": "path",
+            "required": true,
+            "description": "Team name.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "Topic name: one to four `/`-separated segments, each a valid team-name segment. The path wildcard carries `/`. An empty or invalid name is 404 `UNKNOWN_TOPIC`; a path the server cleans (`a//b`) gets a 301 and writes nothing.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Team subscribed (also when already subscribed)."
+          },
+          "401": {
+            "description": "`UNAUTHENTICATED` (no token) or `INVALID_TOKEN`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`INSUFFICIENT_SCOPE`: the token lacks `rig.notices:write`. `NOT_A_TEAM_MEMBER`: the caller is not a member of the team, or the team does not exist (the same 403 and body).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "`UNKNOWN_TOPIC`: no live topic of that name, or the name is invalid. Checked after membership.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "`INTERNAL`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`STORE_UNAVAILABLE` or `AUTH_UNAVAILABLE`; retry after the `Retry-After` delay.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Unsubscribe a team from a topic",
+        "description": "Requires scope `rig.notices:write`. Any member may unsubscribe the team. Idempotent.",
+        "tags": [
+          "topics"
+        ],
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "team",
+            "in": "path",
+            "required": true,
+            "description": "Team name.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "Topic name: one to four `/`-separated segments, each a valid team-name segment. The path wildcard carries `/`. An empty or invalid name is 404 `UNKNOWN_TOPIC`; a path the server cleans (`a//b`) gets a 301 and writes nothing.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Team unsubscribed (also when not subscribed)."
+          },
+          "401": {
+            "description": "`UNAUTHENTICATED` (no token) or `INVALID_TOKEN`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`INSUFFICIENT_SCOPE`: the token lacks `rig.notices:write`. `NOT_A_TEAM_MEMBER`: the caller is not a member of the team, or the team does not exist (the same 403 and body).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "`UNKNOWN_TOPIC`: no live topic of that name, or the name is invalid. Checked after membership.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -3497,13 +3957,22 @@
         ],
         "additionalProperties": false,
         "properties": {
+          "to": {
+            "type": "array",
+            "maxItems": 20,
+            "items": {
+              "type": "string"
+            },
+            "description": "Addresses: `team/<team>` or `topic/<name>`, at most 20, deduped and sorted on store. Empty or absent means not given (the default destination applies). Not allowed together with a non-empty `audience`. Sender responsibility: every topic reaches the whole realm, and the server does not check what a notice says. Do not put details restricted to some teams (for example a `subject.repo` or `subject.task` only some teams can see) into a notice addressed to a topic or to several teams."
+          },
           "audience": {
             "type": "array",
             "maxItems": 20,
             "items": {
               "type": "string"
             },
-            "description": "Team names; empty means the sender's only team."
+            "description": "Deprecated: use `to`. Team names, mapped to `team/<t>`; empty means not given. Not allowed together with a non-empty `to`.",
+            "deprecated": true
           },
           "title": {
             "type": "string",
@@ -3545,7 +4014,8 @@
         "required": [
           "id",
           "pos",
-          "created_at"
+          "created_at",
+          "to"
         ],
         "properties": {
           "id": {
@@ -3557,6 +4027,13 @@
           "created_at": {
             "type": "string",
             "format": "date-time"
+          },
+          "to": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The addresses actually stored, sorted."
           }
         }
       },
@@ -3571,7 +4048,9 @@
           "body",
           "subject",
           "audience",
-          "acked_at"
+          "acked_at",
+          "to",
+          "via"
         ],
         "properties": {
           "id": {
@@ -3601,7 +4080,9 @@
             "type": "array",
             "items": {
               "type": "string"
-            }
+            },
+            "deprecated": true,
+            "description": "Deprecated: use `to`. The team names of `to`; `[]` for a notice sent only to topics."
           },
           "acked_at": {
             "type": [
@@ -3610,6 +4091,20 @@
             ],
             "format": "date-time",
             "description": "The caller's own acknowledgement time, or null."
+          },
+          "to": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The notice's addresses. Team addresses are trimmed to the caller's teams (all teams for org-wide readers); topic addresses are always shown."
+          },
+          "via": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The subset of `to` that is in the caller's address set. Empty for an org-wide reader matched only through their org-wide scope."
           }
         }
       },
@@ -3617,7 +4112,8 @@
         "type": "object",
         "required": [
           "items",
-          "next_since"
+          "next_since",
+          "addresses"
         ],
         "properties": {
           "items": {
@@ -3628,7 +4124,14 @@
           },
           "next_since": {
             "type": "integer",
-            "description": "Pass as `since` for the next page."
+            "description": "Pass as `since` for the next page. With `address`, do not store it as your inbox cursor: it covers only that address."
+          },
+          "addresses": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The caller's current address set, sorted (org-wide readers get their own set, not everything). Keep the last set seen: backfill each added address once with `?address=<addr>&since=0`, and drop cached notices that no remaining address covers."
           }
         }
       },
@@ -3662,6 +4165,57 @@
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "Topic": {
+        "type": "object",
+        "required": [
+          "name",
+          "created_at",
+          "subscribed"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "subscribed": {
+            "type": "object",
+            "required": [
+              "self",
+              "teams"
+            ],
+            "properties": {
+              "self": {
+                "type": "boolean",
+                "description": "The caller subscribes personally."
+              },
+              "teams": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Only the caller's teams that subscribe."
+              }
+            }
+          }
+        }
+      },
+      "TopicList": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Topic"
+            }
           }
         }
       }
