@@ -69,6 +69,16 @@ func TestTopicsSubscribeUnsubscribeIdempotent(t *testing.T) {
 			}
 		}
 	}
+	const subs = `select count(*) from topic_subscriptions where topic = 'dependencies/shared-sdk'`
+	me := e.base + "/v1/me/topics/dependencies/shared-sdk"
+	wantCode(t, "PUT", me, e.ann, 204, "")
+	if n := count(t, e, subs); n != 1 {
+		t.Fatalf("topic_subscriptions after PUT %d", n)
+	}
+	wantCode(t, "DELETE", me, e.ann, 204, "")
+	if n := count(t, e, subs); n != 0 {
+		t.Fatalf("topic_subscriptions after DELETE %d", n)
+	}
 	wantCode(t, "PUT", e.base+"/v1/teams/t1/topics/x", e.ann, 204, "")
 	if n := count(t, e, `select count(*) from team_topics`); n != 1 {
 		t.Fatalf("team_topics %d", n)
