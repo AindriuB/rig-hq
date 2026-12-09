@@ -44,6 +44,7 @@ func (l lookup) TokenByHash(ctx context.Context, hash string) (builtin.Token, er
 	return builtin.Token{
 		ID: t.ID, RealmID: t.RealmID, Subject: t.Subject, Name: t.Name, Scopes: t.Scopes,
 		CreatedAt: t.CreatedAt, ExpiresAt: t.ExpiresAt, RevokedAt: t.RevokedAt,
+		RepoKey: t.RepoKey,
 	}, nil
 }
 
