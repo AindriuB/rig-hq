@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -154,7 +155,7 @@ func TestInvalidNameNoWrite(t *testing.T) {
 		for _, p := range []string{"/v1/me/topics/", "/v1/teams/api/topics/"} {
 			for _, m := range []string{"PUT", "DELETE"} {
 				code, body := do(h, m, p+n)
-				if code != 404 || !contains(body, "UNKNOWN_TOPIC") {
+				if code != 404 || !strings.Contains(body, "UNKNOWN_TOPIC") {
 					t.Fatalf("%s %s%q: %d %s", m, p, n, code, body)
 				}
 			}
@@ -165,31 +166,19 @@ func TestInvalidNameNoWrite(t *testing.T) {
 	}
 }
 
-func contains(s, sub string) bool {
-	return len(s) >= len(sub) && (func() bool { return indexOf(s, sub) >= 0 })()
-}
-func indexOf(s, sub string) int {
-	for i := 0; i+len(sub) <= len(s); i++ {
-		if s[i:i+len(sub)] == sub {
-			return i
-		}
-	}
-	return -1
-}
-
 func TestTeamMembership(t *testing.T) {
 	f := newFake()
 	h := handler(f)
 	c1, b1 := do(h, "PUT", "/v1/teams/other/topics/a")    // exists, not a member
 	c2, b2 := do(h, "PUT", "/v1/teams/ghost/topics/a")    // missing team
 	c3, b3 := do(h, "PUT", "/v1/teams/ghost/topics/nope") // missing team and topic
-	if c1 != 403 || c2 != 403 || c3 != 403 || b1 != b2 || b2 != b3 || !contains(b1, "NOT_A_TEAM_MEMBER") {
+	if c1 != 403 || c2 != 403 || c3 != 403 || b1 != b2 || b2 != b3 || !strings.Contains(b1, "NOT_A_TEAM_MEMBER") {
 		t.Fatalf("%d %s | %d %s | %d %s", c1, b1, c2, b2, c3, b3)
 	}
-	if code, body := do(h, "PUT", "/v1/teams/api/topics/nope"); code != 404 || !contains(body, "UNKNOWN_TOPIC") {
+	if code, body := do(h, "PUT", "/v1/teams/api/topics/nope"); code != 404 || !strings.Contains(body, "UNKNOWN_TOPIC") {
 		t.Fatalf("%d %s", code, body)
 	}
-	if code, body := do(h, "DELETE", "/v1/me/topics/nope"); code != 404 || !contains(body, "UNKNOWN_TOPIC") {
+	if code, body := do(h, "DELETE", "/v1/me/topics/nope"); code != 404 || !strings.Contains(body, "UNKNOWN_TOPIC") {
 		t.Fatalf("%d %s", code, body)
 	}
 }
@@ -216,7 +205,7 @@ func TestList(t *testing.T) {
 	}
 	want := `{"items":[{"name":"a","created_at":"2026-01-02T02:04:05.0000006Z","subscribed":{"self":true,"teams":["api"]}},` +
 		`{"name":"b","created_at":"1970-01-01T00:00:00Z","subscribed":{"self":false,"teams":[]}}]}`
-	if indexOf(body, want) < 0 {
+	if !strings.Contains(body, want) {
 		t.Fatalf("body %s", body)
 	}
 	if f.gotSub != "ann" || !slices.Equal(f.gotTms, []string{"api"}) {
