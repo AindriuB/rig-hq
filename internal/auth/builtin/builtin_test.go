@@ -208,3 +208,40 @@ func TestValidateScopesWrite(t *testing.T) {
 		}
 	}
 }
+
+func TestAuthenticateRepoKey(t *testing.T) {
+	for _, key := range []string{"h/r", ""} {
+		l := &fakeLookup{tok: Token{ID: "id1", Scopes: []string{auth.ScopeRead}, ExpiresAt: t0.Add(time.Second), RepoKey: key}}
+		p, err := newAuth(l).Authenticate(context.Background(), goodToken(t))
+		if err != nil || p.RepoKey != key {
+			t.Fatalf("key %q: %+v, %v", key, p, err)
+		}
+	}
+}
+
+func TestInviteCode(t *testing.T) {
+	re := regexp.MustCompile(`^rhqi_[A-Z2-7]{32}$`)
+	seen := map[string]bool{}
+	for i := 0; i < 1000; i++ {
+		c, h, err := NewInviteCode()
+		if err != nil || !re.MatchString(c) || len(c) != 37 || h != Hash(c) || !ValidInviteCode(c) {
+			t.Fatalf("%q %q %v", c, h, err)
+		}
+		seen[c] = true
+	}
+	if len(seen) != 1000 {
+		t.Fatalf("%d distinct", len(seen))
+	}
+}
+
+func TestValidInviteCode(t *testing.T) {
+	ok := "rhqi_" + strings.Repeat("A", 26)
+	if !ValidInviteCode(ok) {
+		t.Fatal("26 chars rejected")
+	}
+	for _, s := range []string{"rhqx_" + strings.Repeat("A", 26), "rhqi_" + strings.Repeat("a", 26), "rhqi_" + strings.Repeat("A", 25) + "0", "rhqi_" + strings.Repeat("A", 25) + "1", "rhqi_" + strings.Repeat("A", 25) + "8", "rhqi_" + strings.Repeat("A", 25)} {
+		if ValidInviteCode(s) {
+			t.Errorf("accepted %q", s)
+		}
+	}
+}

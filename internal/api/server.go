@@ -31,6 +31,8 @@ type ReadyCheck struct {
 type Route struct {
 	Pattern string
 	Handler http.Handler
+	// Public marks a route served without a bearer; read by the wiring.
+	Public bool
 }
 
 type Options struct {

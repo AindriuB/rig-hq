@@ -35,6 +35,8 @@ type Principal struct {
 	Teams   []string
 	Mode    string
 	TokenID string
+	// RepoKey confines a repo-bound principal; empty means unrestricted.
+	RepoKey string
 }
 
 // HasScope reports whether the principal holds exactly scope.
@@ -111,5 +113,26 @@ func RequireScope(scope string, h http.Handler) http.Handler {
 			return
 		}
 		h.ServeHTTP(w, r)
+	})
+}
+
+// RepoGuard confines a repo-bound principal to POST /v1/events and the
+// revocation of its own token. pattern is the matched route pattern. It must
+// run behind Middleware; with no principal or an unbound one it calls next.
+func RepoGuard(pattern string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p, ok := FromContext(r.Context())
+		if !ok || p.RepoKey == "" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		switch {
+		case pattern == "POST /v1/events":
+		case pattern == "DELETE /v1/relay-tokens/{id}" && r.PathValue("id") == p.TokenID:
+		default:
+			writeError(w, http.StatusForbidden, "", "REPO_TOKEN_RESTRICTED", "repo-bound token cannot call this endpoint")
+			return
+		}
+		next.ServeHTTP(w, r)
 	})
 }
