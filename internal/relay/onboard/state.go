@@ -162,7 +162,7 @@ func derive(f Facts) Result {
 	if f.Me != nil && f.Me.Repo != nil {
 		repo = f.Me.Repo.State
 	}
-	if f.MintRefused && !f.ServiceTokenPresent {
+	if f.MintRefused {
 		return Result{StateNotVisible, ExitNotVisible, []string{"ask an admin to map " + f.Repo + " to team " + f.Team}}
 	}
 	switch {

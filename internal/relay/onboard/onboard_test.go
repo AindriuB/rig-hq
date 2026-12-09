@@ -247,6 +247,16 @@ func TestDeriveTable(t *testing.T) {
 			f.ServiceTokenPresent, f.MintRefused, f.LocalEvents = false, true, 0
 			return f
 		}(), StateNotVisible, 6},
+		{"mint refused with old token, visible", func() Facts {
+			f := base(CmdInstall, me("visible", ""))
+			f.ServiceTokenPresent, f.MintRefused, f.CheckpointAtHead = true, true, true
+			return f
+		}(), StateNotVisible, 6},
+		{"mint refused with old token, registered_empty", func() Facts {
+			f := base(CmdInstall, me("registered_empty", ""))
+			f.ServiceTokenPresent, f.MintRefused, f.LocalEvents = true, true, 0
+			return f
+		}(), StateNotVisible, 6},
 	}
 	for _, c := range cases {
 		if r := Derive(c.f); r.State != c.state || r.Exit != c.exit {
