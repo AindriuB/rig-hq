@@ -170,7 +170,7 @@ func bootout(ctx context.Context, label string) error {
 }
 
 func (launchd) Install(ctx context.Context, s Spec, env Env) error {
-	for _, v := range []string{s.Repo, s.RigRelay, s.Rig, s.Path, s.Server, s.Config, s.StoreFile, s.Interval, s.Environment} {
+	for _, v := range []string{s.Repo, s.RigRelay, s.Rig, s.Path, s.Server, s.Config, s.StoreFile, s.Interval, s.Environment, s.CredentialAccount} {
 		if err := CheckPath(v); err != nil {
 			return err
 		}
@@ -238,4 +238,32 @@ func (launchd) Uninstall(ctx context.Context, repo string, env Env) error {
 	}
 	fmt.Fprintf(env.Stdout, "removed %s\n", plist)
 	return nil
+}
+
+func (launchd) Stop(ctx context.Context, repo string, env Env) error {
+	return bootout(ctx, labelPrefix+ID(repo))
+}
+
+func (launchd) Status(ctx context.Context, repo string, env Env) (Status, error) {
+	h, err := home(env)
+	if err != nil {
+		return Status{}, err
+	}
+	id := ID(repo)
+	if !exists(plistPath(h, id)) {
+		return Status{}, nil
+	}
+	out, err := launchctlOutput(ctx, "print", fmt.Sprintf("gui/%d/%s", launchdUID(), labelPrefix+id))
+	if err != nil {
+		var le *launchctlError
+		if errors.As(err, &le) && notLoaded(err) {
+			// print exits non-zero for a service that is not loaded.
+			return Status{Installed: true}, nil
+		}
+		return Status{}, err
+	}
+	// A timer-mode job is loaded but idle between runs; loop mode must be running.
+	plist, _ := os.ReadFile(plistPath(h, id))
+	timer := strings.Contains(string(plist), "<key>StartInterval</key>")
+	return Status{Installed: true, Running: timer || strings.Contains(out, "state = running")}, nil
 }
