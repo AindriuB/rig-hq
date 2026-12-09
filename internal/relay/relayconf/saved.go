@@ -26,23 +26,6 @@ type Saved struct {
 	Clones map[string]Clone
 }
 
-// refuseSavedInRepo applies refuseInRepo against the nearest working tree
-// above path, found by its .git entry.
-func refuseSavedInRepo(path string) error {
-	abs, err := resolve(path)
-	if err != nil {
-		return fmt.Errorf("resolve %s: %w", path, err)
-	}
-	for d := filepath.Dir(abs); ; d = filepath.Dir(d) {
-		if _, err := os.Lstat(filepath.Join(d, ".git")); err == nil {
-			return refuseInRepo(path, d)
-		}
-		if filepath.Dir(d) == d {
-			return nil
-		}
-	}
-}
-
 // readMembers returns the file's top-level members; a missing file gives none.
 func readMembers(path string) (map[string]json.RawMessage, error) {
 	data, err := os.ReadFile(path)
@@ -75,8 +58,9 @@ func savedFrom(path string, m map[string]json.RawMessage) (Saved, error) {
 }
 
 // ReadSaved returns the saved members of the file; a missing file is empty.
-func ReadSaved(path string) (Saved, error) {
-	if err := refuseSavedInRepo(path); err != nil {
+// A path inside repoRoot is refused, as Load does.
+func ReadSaved(path, repoRoot string) (Saved, error) {
+	if err := refuseInRepo(path, repoRoot); err != nil {
 		return Saved{}, err
 	}
 	m, err := readMembers(path)
@@ -89,8 +73,8 @@ func ReadSaved(path string) (Saved, error) {
 // UpdateSaved reads the file under an exclusive lock, applies fn, and writes it
 // back (0600, temp file then rename). Members other than server, team and
 // clones keep their values.
-func UpdateSaved(path string, fn func(*Saved) error) error {
-	if err := refuseSavedInRepo(path); err != nil {
+func UpdateSaved(path, repoRoot string, fn func(*Saved) error) error {
+	if err := refuseInRepo(path, repoRoot); err != nil {
 		return err
 	}
 	dir := filepath.Dir(path)
