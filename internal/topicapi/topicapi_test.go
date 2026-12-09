@@ -200,6 +200,11 @@ func TestTeamVanishesMidRequest(t *testing.T) {
 			t.Fatalf("%s: %d %s, want 403 %s", m, code, body, want)
 		}
 	}
+}
+
+func TestTeamStoreUnknownTopic(t *testing.T) {
+	f := newFake()
+	h := handler(f)
 	f.teamErr = postgres.ErrUnknownTopic
 	for _, m := range []string{"PUT", "DELETE"} {
 		if code, body := do(h, m, "/v1/teams/api/topics/a"); code != 404 || !strings.Contains(body, "UNKNOWN_TOPIC") {
