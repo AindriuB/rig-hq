@@ -443,7 +443,7 @@ func TestNoSecretsInResponsesOrLogs(t *testing.T) {
 	// Issued tokens belong in their own response, so only hashes are checked there.
 	var inResp []string
 	for _, s := range secrets {
-		if !strings.HasPrefix(s, "righq_pat_") && s != liveCode {
+		if !strings.HasPrefix(s, "righq_pat_") {
 			inResp = append(inResp, s)
 		}
 	}
