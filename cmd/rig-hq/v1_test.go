@@ -21,6 +21,7 @@ import (
 	"github.com/AindriuB/rig-hq/internal/orgapi"
 	"github.com/AindriuB/rig-hq/internal/store/postgres/pgtest"
 	"github.com/AindriuB/rig-hq/internal/tasksapi"
+	"github.com/AindriuB/rig-hq/internal/topicapi"
 	"github.com/AindriuB/rig-hq/internal/workflowapi"
 )
 
@@ -246,6 +247,7 @@ func routePatterns() []string {
 		patterns(meapi.Routes(meapi.Deps{})),
 		patterns(joinapi.Routes(joinapi.Deps{})),
 		patterns(noticeapi.Routes(noticeapi.Deps{})),
+		patterns(topicapi.Routes(topicapi.Deps{})),
 	} {
 		out = append(out, rs...)
 	}
@@ -291,6 +293,12 @@ func TestOpenAPICoversRoutes(t *testing.T) {
 	}
 	sort.Strings(got)
 	want := routePatterns()
+	for i, w := range want {
+		if strings.HasSuffix(w, "...}") {
+			want[i] = strings.TrimSuffix(w, "...}") + "}"
+		}
+	}
+	sort.Strings(want)
 	if strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("operations\n got %v\nwant %v", got, want)
 	}
@@ -339,6 +347,12 @@ func TestOpenAPIDecisions(t *testing.T) {
 	}
 	if s, _ := resp("/v1/notices", "get", "400")["description"].(string); !strings.Contains(s, "INVALID_PARAMETER") {
 		t.Errorf("GET /v1/notices 400: %q", s)
+	}
+	if s, _ := resp("/v1/notices", "post", "403")["description"].(string); !strings.Contains(s, "NOT_A_TEAM_MEMBER") {
+		t.Errorf("POST /v1/notices 403: %q", s)
+	}
+	if s, _ := resp("/v1/me/topics/{name}", "put", "404")["description"].(string); !strings.Contains(s, "UNKNOWN_TOPIC") {
+		t.Errorf("PUT /v1/me/topics/{name} 404: %q", s)
 	}
 	if s, _ := resp("/v1/notices/{id}/ack", "post", "404")["description"].(string); !strings.Contains(s, "NOT_FOUND") {
 		t.Errorf("ack 404: %q", s)
