@@ -33,6 +33,13 @@ type State interface {
 	Reset() error
 }
 
+// timeRecorder is the optional part of State that keeps sync times;
+// *state.Dir implements it.
+type timeRecorder interface {
+	WriteLastAck(time.Time) error
+	WriteLastFail(time.Time) error
+}
+
 const (
 	minBackoff = time.Second
 	maxBackoff = 60 * time.Second
@@ -220,6 +227,7 @@ func (l *Loop) flush(ctx context.Context, p *pending, src client.Source) outcome
 		res, err := l.Poster.Post(ctx, src, items)
 		if err == nil {
 			l.logGaps(res)
+			l.record(true)
 			p.b.Reset()
 			p.ids = p.ids[:0]
 			return committed
@@ -227,6 +235,7 @@ func (l *Loop) flush(ctx context.Context, p *pending, src client.Source) outcome
 		if ctx.Err() != nil {
 			return stopped
 		}
+		l.record(false)
 		var ce *client.Error
 		if !errors.As(err, &ce) {
 			ce = &client.Error{Class: client.Retryable, Detail: err.Error()}
@@ -251,6 +260,23 @@ func (l *Loop) flush(ctx context.Context, p *pending, src client.Source) outcome
 			l.logRejected(ce, p.ids)
 			return fatal
 		}
+	}
+}
+
+// record stamps last_ack or last_fail; a write error is logged, never fatal.
+func (l *Loop) record(ack bool) {
+	r, ok := l.State.(timeRecorder)
+	if !ok {
+		return
+	}
+	var err error
+	if ack {
+		err = r.WriteLastAck(time.Now())
+	} else {
+		err = r.WriteLastFail(time.Now())
+	}
+	if err != nil {
+		l.Log.Warn("record sync time", "err", err)
 	}
 }
 
