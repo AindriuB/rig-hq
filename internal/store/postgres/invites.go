@@ -97,7 +97,7 @@ func (s *Store) RevokeInvite(ctx context.Context, realm int64, id string, at tim
 
 // RedeemInvite consumes the live invite with codeHash in one transaction: it
 // adds the subject to the team and stores dev, with realm and subject taken
-// from the invite. Otherwise it returns the invite error that applies.
+// from the invite and the name invite:<invite id>. Otherwise it returns the invite error that applies.
 func (s *Store) RedeemInvite(ctx context.Context, codeHash string, now time.Time, dev Token) (Invite, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -118,7 +118,7 @@ func (s *Store) RedeemInvite(ctx context.Context, codeHash string, now time.Time
 		on conflict do nothing`, inv.RealmID, inv.Team, inv.Subject); err != nil {
 		return Invite{}, fmt.Errorf("redeem invite: %w", err)
 	}
-	dev.RealmID, dev.Subject = inv.RealmID, inv.Subject
+	dev.RealmID, dev.Subject, dev.Name = inv.RealmID, inv.Subject, "invite:"+inv.ID
 	if err := insertToken(ctx, tx, dev); err != nil {
 		return Invite{}, fmt.Errorf("redeem invite: %w", err)
 	}

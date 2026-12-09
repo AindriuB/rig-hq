@@ -37,9 +37,13 @@ type fakeStore struct {
 	minted     []postgres.Token
 	tokens     map[string]postgres.Token
 	revoked    []string
+	hold       time.Duration // RedeemInvite blocks this long, outside the lock
 }
 
 func (f *fakeStore) RedeemInvite(_ context.Context, hash string, _ time.Time, dev postgres.Token) (postgres.Invite, error) {
+	if f.hold > 0 {
+		time.Sleep(f.hold)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.redeemCall++
@@ -69,6 +73,8 @@ func (f *fakeStore) RelayToken(_ context.Context, _ int64, id string) (postgres.
 	return postgres.Token{}, postgres.ErrNotFound
 }
 func (f *fakeStore) RevokeToken(_ context.Context, _ int64, id string, _ time.Time) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.revoked = append(f.revoked, id)
 	return nil
 }
@@ -217,6 +223,51 @@ func TestLimiterSuccessNeverCharges(t *testing.T) {
 	}
 }
 
+func TestLimiterConcurrentBadCodes(t *testing.T) {
+	const n, burst = 200, 20
+	r := setup("builtin")
+	r.s.hold = 300 * time.Millisecond // long enough for all n requests to arrive
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	limited := 0
+	for range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if c, _, _ := r.redeem("rhqi_EEEEEEEEEEEEEEEEEEEEEEEEEE"); c == 429 {
+				mu.Lock()
+				limited++
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	if r.s.redeemCall > burst || limited != n-r.s.redeemCall {
+		t.Fatalf("store calls %d, 429s %d", r.s.redeemCall, limited)
+	}
+}
+
+func TestLimiterSuccessLeavesBucketUnchanged(t *testing.T) {
+	r := setup("builtin")
+	for range 20 {
+		r.redeem("rhqi_EEEEEEEEEEEEEEEEEEEEEEEEEE")
+	}
+	*r.now = t0.Add(time.Second) // 10 tokens back
+	for range 10 {
+		if c, _, _ := r.redeem(liveCode); c != 200 {
+			t.Fatalf("good redeem: %d", c)
+		}
+	}
+	for i := range 10 {
+		if c, _, _ := r.redeem("rhqi_EEEEEEEEEEEEEEEEEEEEEEEEEE"); c != 404 {
+			t.Fatalf("bad %d: %d", i, c)
+		}
+	}
+	if c, _, _ := r.redeem("rhqi_EEEEEEEEEEEEEEEEEEEEEEEEEE"); c != 429 {
+		t.Fatalf("want 429, got %d", c)
+	}
+}
+
 func body() string { return `{"repo":"` + repo + `","clone_id":"` + cloneID + `"}` }
 
 func TestMintOK(t *testing.T) {
@@ -289,8 +340,16 @@ func TestDelete(t *testing.T) {
 		{"admin", "adm-made", 404},
 	} {
 		r := setup("builtin")
-		if c, _, _ := r.do("DELETE", "/v1/relay-tokens/"+tc.id, tc.tok, ""); c != tc.want {
+		c, _, _ := r.do("DELETE", "/v1/relay-tokens/"+tc.id, tc.tok, "")
+		if c != tc.want {
 			t.Errorf("%s %s: %d want %d", tc.tok, tc.id, c, tc.want)
+		}
+		wantRevoked := []string{}
+		if tc.want == 204 {
+			wantRevoked = []string{tc.id}
+		}
+		if got := append([]string{}, r.s.revoked...); !slices.Equal(got, wantRevoked) {
+			t.Errorf("%s %s: revoked %v want %v", tc.tok, tc.id, got, wantRevoked)
 		}
 	}
 	r := setup("builtin")

@@ -70,35 +70,33 @@ const (
 	burst = 20.0
 )
 
-// limiter is a token bucket charged only by failed redeems.
+// limiter is a token bucket. A redeem takes a token up front and a success
+// gives it back, so only failures stay charged.
 type limiter struct {
 	mu     sync.Mutex
 	tokens float64
 	at     time.Time // last refill
-	charge time.Time // last charge
 }
 
-func (l *limiter) refill(now time.Time) {
+// take removes one token, refilling first; false when none is left.
+func (l *limiter) take(now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	if !l.at.IsZero() && now.After(l.at) {
 		l.tokens = min(burst, l.tokens+now.Sub(l.at).Seconds()*rate)
 	}
 	l.at = now
+	if l.tokens < 1 {
+		return false
+	}
+	l.tokens--
+	return true
 }
 
-// blocked reports whether the bucket is empty and was charged within 1 s.
-func (l *limiter) blocked(now time.Time) bool {
+func (l *limiter) refund() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.refill(now)
-	return l.tokens < 1 && now.Sub(l.charge) <= time.Second
-}
-
-func (l *limiter) chargeOne(now time.Time) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.refill(now)
-	l.tokens = max(0, l.tokens-1)
-	l.charge = now
+	l.tokens = min(burst, l.tokens+1)
 }
 
 func (h *handler) unsupported(w http.ResponseWriter) bool {
@@ -128,7 +126,7 @@ func (h *handler) redeem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := h.d.Now()
-	if h.lim.blocked(now) {
+	if !h.lim.take(now) {
 		w.Header().Set("Retry-After", "1")
 		httpx.Problem(w, http.StatusTooManyRequests, "RATE_LIMITED", "too many failed redemptions, retry shortly", nil)
 		return
@@ -140,7 +138,6 @@ func (h *handler) redeem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	fail := func(status int, code, detail string) {
-		h.lim.chargeOne(now)
 		httpx.Problem(w, status, code, detail, nil)
 	}
 	if !builtin.ValidInviteCode(b.Code) {
@@ -152,9 +149,9 @@ func (h *handler) redeem(w http.ResponseWriter, r *http.Request) {
 		httpx.StoreError(w, h.d.Log, errors.New("generate token"))
 		return
 	}
-	// The invite id is not known before redemption, so the name cannot carry it.
+	// RedeemInvite names the token invite:<invite id>.
 	dev := postgres.Token{
-		ID: builtin.NewID(), Name: "invite", Hash: hash,
+		ID: builtin.NewID(), Hash: hash,
 		Scopes:    []string{auth.ScopeRead, auth.ScopeReposRegister, auth.ScopeTeamsJoin},
 		CreatedAt: now, ExpiresAt: now.Add(devTTL),
 	}
@@ -177,6 +174,7 @@ func (h *handler) redeem(w http.ResponseWriter, r *http.Request) {
 		httpx.StoreError(w, h.d.Log, err)
 		return
 	}
+	h.lim.refund()
 	httpx.JSON(w, http.StatusOK, map[string]any{
 		"token": tok, "subject": inv.Subject, "team": inv.Team,
 		"server_url": h.d.PublicURL, "expires_at": dev.ExpiresAt,
