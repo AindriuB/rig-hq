@@ -1749,7 +1749,7 @@
             }
           },
           "403": {
-            "description": "`INSUFFICIENT_SCOPE`: the token lacks `rig.read`.",
+            "description": "`INSUFFICIENT_SCOPE`: the token lacks `rig.read`; or `INVALID_PRINCIPAL`: the token subject is empty.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -3977,13 +3977,11 @@
           "title": {
             "type": "string",
             "minLength": 1,
-            "maxLength": 200,
-            "description": "Bytes, no control characters."
+            "description": "1 to 200 bytes, no control characters."
           },
           "body": {
             "type": "string",
-            "maxLength": 8192,
-            "description": "UTF-8, at most 8 KiB."
+            "description": "UTF-8, at most 8192 bytes."
           },
           "subject": {
             "$ref": "#/components/schemas/NoticeSubject"
@@ -4082,7 +4080,7 @@
               "type": "string"
             },
             "deprecated": true,
-            "description": "Deprecated: use `to`. The team names of `to`; `[]` for a notice sent only to topics."
+            "description": "Deprecated: use `to`. The team names of `to`; `[]` for a notice sent only to topics. Like `to`, it is limited to the teams of the caller, and covers all teams for an org-wide reader."
           },
           "acked_at": {
             "type": [
@@ -4140,7 +4138,7 @@
         "properties": {
           "task": {
             "type": "string",
-            "maxLength": 4096
+            "description": "At most 4096 bytes."
           }
         }
       },
