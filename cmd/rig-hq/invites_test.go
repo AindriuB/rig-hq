@@ -83,8 +83,13 @@ func TestInviteCreateURLAndInputs(t *testing.T) {
 	if c, _, e := inviteRun(t, dsn, nil, "team", "invite", "t", "--subject", "s", "--public-url", "http://127.0.0.1:8080"); c != 0 {
 		t.Fatalf("loopback http: %d %q", c, e)
 	}
+	for _, u := range []string{"http://127.0.0.2:8080", "http://LOCALHOST:8080", "http://[::1]:8080"} {
+		if c, _, e := inviteRun(t, dsn, nil, "team", "invite", "t", "--subject", "s", "--public-url", u); c != 0 {
+			t.Fatalf("loopback %s: %d %q", u, c, e)
+		}
+	}
 	n := len(inviteRows(t, dsn))
-	for _, u := range []string{"http://h", "https://h#x", "https://h?a=1", "ftp://h", "h"} {
+	for _, u := range []string{"https://u:p@h", "https://u@h", "http://u@127.0.0.1", "http://h", "https://h#x", "https://h?a=1", "ftp://h", "h"} {
 		if c, _, _ := inviteRun(t, dsn, nil, "team", "invite", "t", "--subject", "s", "--public-url", u); c != 2 {
 			t.Fatalf("url %s: %d", u, c)
 		}

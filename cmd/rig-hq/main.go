@@ -631,12 +631,20 @@ func checkPublicURL(s string) error {
 		u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(s, "#") {
 		return errors.New("public URL must be an absolute http or https URL with no query or fragment")
 	}
-	if u.Scheme == "http" {
-		switch u.Hostname() {
-		case "localhost", "127.0.0.1", "::1":
-		default:
-			return errors.New("public URL: http is only allowed for a loopback host")
-		}
+	if u.User != nil {
+		return errors.New("public URL must not contain userinfo")
+	}
+	if u.Scheme == "http" && !loopbackHost(u.Hostname()) {
+		return errors.New("public URL: http is only allowed for a loopback host")
 	}
 	return nil
+}
+
+// loopbackHost matches relayconf: localhost, 127.0.0.0/8 and ::1.
+func loopbackHost(h string) bool {
+	if strings.EqualFold(h, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && (ip.Equal(net.IPv6loopback) || (ip.To4() != nil && ip.To4()[0] == 127))
 }
