@@ -1749,7 +1749,7 @@
             }
           },
           "403": {
-            "description": "`INSUFFICIENT_SCOPE`: the token lacks `rig.read`.",
+            "description": "`INSUFFICIENT_SCOPE`: the token lacks `rig.read`; or `INVALID_PRINCIPAL`: the token subject is empty.",
             "content": {
               "application/problem+json": {
                 "schema": {
