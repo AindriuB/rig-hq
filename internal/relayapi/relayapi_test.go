@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -403,20 +404,58 @@ func TestDelete(t *testing.T) {
 }
 
 func TestNoSecretsInResponsesOrLogs(t *testing.T) {
+	const used, boom, dead = "rhqi_BBBBBBBBBBBBBBBBBBBBBBBBBB", "rhqi_EEEEEEEEEEEEEEEEEEEEEEEEEE", "rhqi_DDDDDDDDDDDDDDDDDDDDDDDDDD"
 	r := setup("builtin")
-	r.s.redeemErrs = map[string]error{builtin.Hash("rhqi_BBBBBBBBBBBBBBBBBBBBBBBBBB"): postgres.ErrInviteUsed}
+	r.s.redeemErrs = map[string]error{
+		builtin.Hash(used): postgres.ErrInviteUsed,
+		builtin.Hash(boom): errors.New("db down"), // reaches httpx.StoreError, the log path
+	}
 	var out []string
-	_, _, raw := r.redeem("rhqi_BBBBBBBBBBBBBBBBBBBBBBBBBB")
+	_, m, raw := r.redeem(liveCode)
 	out = append(out, raw)
-	_, _, raw = r.redeem("rhqi_EEEEEEEEEEEEEEEEEEEEEEEEEE")
+	secrets := []string{used, boom, dead, liveCode, builtin.Hash(liveCode)}
+	if tok, _ := m["token"].(string); tok != "" {
+		secrets = append(secrets, tok, builtin.Hash(tok))
+	} else {
+		t.Fatalf("no token in redeem response: %s", raw)
+	}
+	_, m, raw = r.do("POST", "/v1/relay-tokens", "ann", body())
 	out = append(out, raw)
-	r.s.mintErr = postgres.ErrParentRevoked
+	if tok, _ := m["token"].(string); tok != "" {
+		secrets = append(secrets, tok, builtin.Hash(tok))
+	} else {
+		t.Fatalf("no token in mint response: %s", raw)
+	}
+	for _, c := range []string{used, boom, dead} {
+		_, _, raw := r.redeem(c)
+		out = append(out, raw)
+	}
+	r.s.mintErr = errors.New("db down")
 	_, _, raw = r.do("POST", "/v1/relay-tokens", "ann", body())
-	out = append(out, raw, r.logs.String())
-	for _, c := range []string{"rhqi_BBBBBBBBBBBBBBBBBBBBBBBBBB", "rhqi_EEEEEEEEEEEEEEEEEEEEEEEEEE"} {
+	out = append(out, raw)
+	logs := r.logs.String()
+	if n := strings.Count(logs, "store error"); n != 2 {
+		t.Fatalf("want 2 store error log lines, got %d: %s", n, logs)
+	}
+	for _, c := range []string{used, boom, dead} {
+		secrets = append(secrets, builtin.Hash(c))
+	}
+	// Issued tokens belong in their own response, so only hashes are checked there.
+	var inResp []string
+	for _, s := range secrets {
+		if !strings.HasPrefix(s, "righq_pat_") && s != liveCode {
+			inResp = append(inResp, s)
+		}
+	}
+	for _, s := range secrets {
+		if strings.Contains(logs, s) {
+			t.Fatalf("leak of %s in logs: %s", s, logs)
+		}
+	}
+	for _, s := range inResp {
 		for _, o := range out {
-			if strings.Contains(o, c) || strings.Contains(o, builtin.Hash(c)) {
-				t.Fatalf("leak of %s in %s", c, o)
+			if strings.Contains(o, s) {
+				t.Fatalf("leak of %s in %s", s, o)
 			}
 		}
 	}
