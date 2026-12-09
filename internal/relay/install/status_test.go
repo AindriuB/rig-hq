@@ -113,6 +113,14 @@ func TestStopSystemd(t *testing.T) {
 	}
 }
 
+func TestStopSystemdMissingSystemctl(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	env := systemdEnv(t, "/r", ".service")
+	if err := (systemd{}).Stop(context.Background(), "/r", env); err == nil {
+		t.Fatal("missing systemctl treated as not loaded")
+	}
+}
+
 func launchdStatusEnv(t *testing.T, repo string, installed bool, printOut string, printExit int) (Env, string) {
 	t.Helper()
 	dir := t.TempDir()
@@ -139,14 +147,20 @@ func TestStatusLaunchd(t *testing.T) {
 		installed bool
 		out       string
 		exit      int
+		timer     bool
 		want      Status
 	}{
-		{"none", false, "state = running", 0, Status{}},
-		{"not loaded", true, "Could not find service", 113, Status{Installed: true}},
-		{"waiting", true, "state = not running", 0, Status{Installed: true}},
-		{"running", true, "\tstate = running", 0, Status{true, true}},
+		{"none", false, "state = running", 0, false, Status{}},
+		{"not loaded", true, "Could not find service", 113, false, Status{Installed: true}},
+		{"waiting", true, "state = not running", 0, false, Status{Installed: true}},
+		{"running", true, "\tstate = running", 0, false, Status{true, true}},
+		{"timer idle", true, "state = not running", 0, true, Status{true, true}},
+		{"timer not loaded", true, "Could not find service", 113, true, Status{Installed: true}},
 	} {
 		env, _ := launchdStatusEnv(t, "/r", c.installed, c.out, c.exit)
+		if c.timer {
+			os.WriteFile(plistPath(env.Getenv("HOME"), ID("/r")), []byte("<key>StartInterval</key>"), 0o644)
+		}
 		got, err := (launchd{}).Status(ctx, "/r", env)
 		if err != nil || got != c.want {
 			t.Errorf("%s: got %+v, %v want %+v", c.name, got, err, c.want)

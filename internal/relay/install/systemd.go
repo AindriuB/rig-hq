@@ -220,6 +220,10 @@ func (systemd) Stop(ctx context.Context, repo string, env Env) error {
 
 // unitNotLoaded reports a stop failure that only means the unit was not loaded.
 func unitNotLoaded(err error) bool {
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) {
+		return false
+	}
 	m := strings.ToLower(err.Error())
 	return strings.Contains(m, "not loaded") || strings.Contains(m, "not found")
 }

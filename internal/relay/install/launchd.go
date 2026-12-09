@@ -262,5 +262,8 @@ func (launchd) Status(ctx context.Context, repo string, env Env) (Status, error)
 		}
 		return Status{}, err
 	}
-	return Status{Installed: true, Running: strings.Contains(out, "state = running")}, nil
+	// A timer-mode job is loaded but idle between runs; loop mode must be running.
+	plist, _ := os.ReadFile(plistPath(h, id))
+	timer := strings.Contains(string(plist), "<key>StartInterval</key>")
+	return Status{Installed: true, Running: timer || strings.Contains(out, "state = running")}, nil
 }

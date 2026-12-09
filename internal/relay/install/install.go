@@ -65,7 +65,7 @@ type Controller interface {
 	Status(ctx context.Context, repo string, env Env) (Status, error)
 }
 
-// Status is what Platform.Status reports.
+// Status is what Controller.Status reports.
 type Status struct{ Installed, Running bool }
 
 var (
