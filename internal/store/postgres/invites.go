@@ -9,6 +9,8 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+// Reasons RedeemInvite can refuse a code. A revoked invite reports revoked even
+// if it is also used or expired.
 var (
 	ErrInviteUsed     = errors.New("postgres: invite already used")
 	ErrInviteExpired  = errors.New("postgres: invite expired")

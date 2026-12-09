@@ -35,12 +35,7 @@ func scanToken(row pgx.Row) (Token, error) {
 	var repo, parent *string
 	err := row.Scan(&t.ID, &t.RealmID, &t.Subject, &t.Name, &t.Scopes, &t.Hash,
 		&t.CreatedAt, &t.ExpiresAt, &t.RevokedAt, &repo, &parent)
-	if repo != nil {
-		t.RepoKey = *repo
-	}
-	if parent != nil {
-		t.ParentTokenID = *parent
-	}
+	t.RepoKey, t.ParentTokenID = deref(repo), deref(parent)
 	return t, err
 }
 
@@ -62,15 +57,8 @@ func insertToken(ctx context.Context, db execer, t Token) error {
 	}
 	_, err := db.Exec(ctx, `insert into tokens (`+tokenCols+`) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
 		t.ID, t.RealmID, t.Subject, t.Name, t.Scopes, t.Hash, t.CreatedAt, t.ExpiresAt, t.RevokedAt,
-		nullIfEmpty(t.RepoKey), nullIfEmpty(t.ParentTokenID))
+		nullStr(t.RepoKey), nullStr(t.ParentTokenID))
 	return err
-}
-
-func nullIfEmpty(s string) *string {
-	if s == "" {
-		return nil
-	}
-	return &s
 }
 
 // ListTokens returns the realm's tokens, oldest first, as stored.
