@@ -3,6 +3,8 @@ package admin
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -112,5 +114,66 @@ func TestCreateRejectsBadInputWithoutWriting(t *testing.T) {
 	}
 	if rows, _ := ListTokens(ctx, s, now); len(rows) != 0 {
 		t.Fatal(rows)
+	}
+}
+
+func storeToken(t *testing.T, s *postgres.Store, repoKey string) string {
+	t.Helper()
+	plain, hash, err := builtin.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	err = s.CreateToken(context.Background(), postgres.Token{
+		ID: builtin.NewID(), RealmID: auth.DefaultRealmID, Subject: "svc", Scopes: []string{auth.ScopeRead},
+		Hash: hash, CreatedAt: now, ExpiresAt: now.Add(time.Hour), RepoKey: repoKey,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return plain
+}
+
+func TestLookupRepoKey(t *testing.T) {
+	s := pgtest.New(t)
+	ctx := context.Background()
+	for _, want := range []string{"h/r", ""} {
+		got, err := Lookup(s).TokenByHash(ctx, builtin.Hash(storeToken(t, s, want)))
+		if err != nil || got.RepoKey != want {
+			t.Errorf("want %q: %+v %v", want, got, err)
+		}
+	}
+}
+
+func TestLookupRepoKeyGuard(t *testing.T) {
+	s := pgtest.New(t)
+	a := builtin.New(Lookup(s), time.Now)
+	bound, unbound := storeToken(t, s, "h/r"), storeToken(t, s, "")
+	call := func(tok, pattern string) (int, bool, string) {
+		var called bool
+		var repo string
+		next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			called = true
+			if p, ok := auth.FromContext(r.Context()); ok {
+				repo = p.RepoKey
+			}
+		})
+		h := auth.Middleware(a)(auth.RepoGuard(pattern, next))
+		r := httptest.NewRequest("GET", "/", nil)
+		r.Header.Set("Authorization", "Bearer "+tok)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w.Code, called, repo
+	}
+	for _, pat := range []string{"GET /v1/me", "POST /v1/repo-registrations"} {
+		if code, called, _ := call(bound, pat); code != 403 || called {
+			t.Errorf("%s: code=%d called=%v", pat, code, called)
+		}
+	}
+	if code, called, repo := call(bound, "POST /v1/events"); code != 200 || !called || repo != "h/r" {
+		t.Errorf("events: code=%d called=%v repo=%q", code, called, repo)
+	}
+	if code, called, _ := call(unbound, "GET /v1/me"); code != 200 || !called {
+		t.Errorf("unbound: code=%d called=%v", code, called)
 	}
 }
