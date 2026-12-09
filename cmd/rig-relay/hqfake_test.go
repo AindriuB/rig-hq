@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -31,6 +32,8 @@ type hqFake struct {
 	pendingTo string
 	redeem    map[string]string // invite code -> team
 
+	redeemOIDC  bool   // redeem answers 409 MODE_UNSUPPORTED
+	mintLog     string // file that gets a MINT line per mint
 	mintRefused bool
 	mintErr     int
 	revokeCode  int  // 0 = 204
@@ -114,6 +117,10 @@ func (h *hqFake) serve(w http.ResponseWriter, r *http.Request) {
 	_, isSvc := h.svc[tok]
 	switch {
 	case r.URL.Path == "/v1/invites/redeem":
+		if h.redeemOIDC {
+			hqErr(w, 409, "MODE_UNSUPPORTED", "server uses OIDC")
+			return
+		}
 		team, ok := h.redeem[str("code")]
 		if !ok {
 			hqErr(w, 404, "INVITE_NOT_FOUND", "no such invite")
@@ -190,6 +197,12 @@ func (h *hqFake) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h.minted++
+		if h.mintLog != "" { // stamp into the same log the systemctl fake writes
+			if f, err := os.OpenFile(h.mintLog, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); err == nil {
+				fmt.Fprintln(f, "MINT")
+				f.Close()
+			}
+		}
 		id := fmt.Sprintf("tok-id-%d", h.minted)
 		st := fmt.Sprintf("svc-secret-%d", h.minted)
 		h.svc[st] = id

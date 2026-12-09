@@ -135,8 +135,8 @@ func TestOnboardTeamPrecedence(t *testing.T) { // AC2
 	if got := e.saved().Clones[e.cloneID()].Team; got != "t2" {
 		t.Fatalf("invite team: record has %q", got)
 	}
-	// The clone record beats the invite's team.
-	if code, _, errOut := e.install(); code != 0 {
+	// The clone record (t2) beats a later invite that names t1.
+	if code, _, errOut := e.installJSON2(e.invite("t1"), "--invite", "-"); code != 0 {
 		t.Fatalf("record: exit %d: %s", code, errOut)
 	}
 	if got := e.saved().Clones[e.cloneID()].Team; got != "t2" {
@@ -267,11 +267,16 @@ func TestOnboardRerunRenews(t *testing.T) { // AC6
 	if err := os.WriteFile(e.calls, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
+	e.hq.mintLog = e.calls
 	if code, _, errOut := e.install(); code != 0 {
 		t.Fatalf("%d %s", code, errOut)
 	}
-	if got := e.systemctlCalls(); len(got) == 0 || got[0] != "systemctl --user stop rig-relay-"+e.id()+".service" {
-		t.Errorf("stop does not come first: %v", got)
+	b, _ := os.ReadFile(e.calls)
+	log := string(b)
+	stop := strings.Index(log, "systemctl --user stop rig-relay-"+e.id()+".service")
+	mint := strings.Index(log, "MINT")
+	if stop < 0 || mint < 0 || stop > mint {
+		t.Errorf("stop must precede the mint:\n%s", log)
 	}
 	svc, err := e.cred(e.svcAccount())
 	if err != nil || svc.ID != "tok-id-2" {
@@ -543,5 +548,20 @@ func TestOnboardOIDCSkipsServiceToken(t *testing.T) { // spec "OIDC mode"
 	b, _ := os.ReadFile(e.unit(".service"))
 	if strings.Contains(string(b), "--credential") {
 		t.Errorf("unit names a credential:\n%s", b)
+	}
+}
+
+func TestOnboardInviteAgainstOIDC(t *testing.T) { // spec "OIDC mode"
+	e := newIenv(t)
+	e.hq.redeemOIDC = true
+	code, r, out, errOut := e.installJSON(e.invite("t1")+"\n", "--invite", "-")
+	if code != 4 || !strings.Contains(r.Error, "MODE_UNSUPPORTED") {
+		t.Fatalf("exit %d error %q: %s", code, r.Error, errOut)
+	}
+	if len(r.NextAction) != 1 || !strings.Contains(r.NextAction[0], "login --device") {
+		t.Errorf("next action %v", r.NextAction)
+	}
+	if strings.Contains(out, testInviteCode) {
+		t.Error("output holds the invite")
 	}
 }

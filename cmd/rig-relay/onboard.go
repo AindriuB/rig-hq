@@ -93,7 +93,9 @@ func report(f onboard.Facts, errMsg string, extraNext []string, asJSON bool, std
 	if errMsg != "" && r.Error == "" {
 		r.Error = errMsg
 	}
-	r.NextAction = append(r.NextAction, extraNext...)
+	if len(extraNext) > 0 { // the caller's hint replaces the derived action
+		r.NextAction = extraNext
+	}
 	if asJSON {
 		b, _ := json.Marshal(r)
 		fmt.Fprintf(stdout, "%s\n", b)
