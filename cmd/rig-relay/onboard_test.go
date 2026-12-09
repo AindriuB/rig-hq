@@ -1158,3 +1158,121 @@ func TestOnboardStatusHQDown(t *testing.T) { // AC8
 		t.Errorf("exit %d state %q, want 5 sync_failed", code, r.State)
 	}
 }
+
+// otherCloneAtOld installs at e.repo (R), moves it to R2 and puts another
+// clone's service at R. It returns R2 and R's unit file.
+func (e *ienv) otherCloneAtOld() (moved, oldUnit string) {
+	e.t.Helper()
+	e.installed()
+	e.baseline = len(e.systemctlCalls())
+	oldUnit = e.unit(".service")
+	canon, _ := install.CanonicalRepo(e.repo)
+	moved = filepath.Join(e.t.TempDir(), "moved")
+	if err := os.Rename(e.repo, moved); err != nil {
+		e.t.Fatal(err)
+	}
+	if err := os.MkdirAll(e.repo, 0o755); err != nil {
+		e.t.Fatal(err)
+	}
+	e.gitRemote("init", "-q")
+	if got := e.saved().Clones[e.cloneIDAt(moved)].Path; got != canon {
+		e.t.Fatalf("record path %q, want %q", got, canon)
+	}
+	return moved, oldUnit
+}
+
+func (e *ienv) cloneIDAt(repo string) string {
+	b, err := os.ReadFile(filepath.Join(repo, ".git", "rig-relay", "clone-id"))
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return strings.TrimSpace(string(b))
+}
+
+func TestOnboardOldPathHoldsAnotherClone(t *testing.T) { // AC15
+	untouched := func(t *testing.T, e *ienv, oldUnit string) {
+		t.Helper()
+		if _, err := os.Stat(oldUnit); err != nil {
+			t.Errorf("the other clone's unit is gone: %v", err)
+		}
+		canon, _ := install.CanonicalRepo(e.repo)
+		for _, c := range e.systemctlCalls()[e.baseline:] {
+			if strings.Contains(c, "rig-relay-"+install.ID(canon)+".") {
+				t.Errorf("the other clone's service was touched: %s", c)
+			}
+		}
+	}
+	t.Run("install", func(t *testing.T) {
+		e := newIenv(t)
+		moved, oldUnit := e.otherCloneAtOld()
+		if code, _, errOut := e.at(moved, "install"); code != 0 {
+			t.Fatalf("%d %s", code, errOut)
+		}
+		untouched(t, e, oldUnit)
+		canon, _ := install.CanonicalRepo(moved)
+		if got := e.saved().Clones[e.cloneIDAt(moved)].Path; got != canon {
+			t.Errorf("record path %q, want %q", got, canon)
+		}
+	})
+	t.Run("status", func(t *testing.T) {
+		e := newIenv(t)
+		moved, oldUnit := e.otherCloneAtOld()
+		code, out, errOut := e.at(moved, "status", "--json")
+		var r onboard.Report
+		if err := json.Unmarshal([]byte(out), &r); err != nil || r.Service.Installed {
+			t.Fatalf("exit %d %q %s: want the service not installed", code, out, errOut)
+		}
+		untouched(t, e, oldUnit)
+	})
+	t.Run("uninstall", func(t *testing.T) {
+		e := newIenv(t)
+		moved, oldUnit := e.otherCloneAtOld()
+		code, _, errOut := e.at(moved, "uninstall")
+		if code != 0 || !strings.Contains(errOut, "belongs to another clone") {
+			t.Fatalf("exit %d %s", code, errOut)
+		}
+		untouched(t, e, oldUnit)
+		if !e.hq.revoked["tok-id-1"] {
+			t.Errorf("token not revoked: %s", e.hq.paths())
+		}
+	})
+}
+
+func TestOnboardServicePathSeparateGitDir(t *testing.T) { // AC15
+	e := newIenv(t)
+	sep := filepath.Join(t.TempDir(), "sep.git")
+	e.gitRemote("init", "-q", "--separate-git-dir", sep, e.repo)
+	e.login()
+	if code, _, errOut := e.at(e.repo, "install"); code != 0 {
+		t.Fatalf("%d %s", code, errOut)
+	}
+	if u := e.units(); len(u) != 1 || u[0] != e.unit(".service") {
+		t.Errorf("units %v, want only the working tree's %s", u, e.unit(".service"))
+	}
+}
+
+func TestOnboardServicePathBareMain(t *testing.T) { // AC15
+	e := newIenv(t)
+	e.gitRemote("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "x")
+	dir := t.TempDir()
+	bare, wt := filepath.Join(dir, "bare.git"), filepath.Join(dir, "wt")
+	gitBin, _ := exec.LookPath("git")
+	for _, a := range [][]string{
+		{"clone", "-q", "--bare", e.repo, bare},
+		{"-C", bare, "remote", "set-url", "origin", "git@github.com:Org/Repo.git"},
+		{"-C", bare, "worktree", "add", "-q", wt},
+	} {
+		if out, err := exec.Command(gitBin, a...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", a, err, out)
+		}
+	}
+	e.login()
+	if code, _, errOut := e.at(wt, "install"); code != 0 {
+		t.Fatalf("%d %s", code, errOut)
+	}
+	canon, _ := install.CanonicalRepo(wt)
+	want := filepath.Join(e.home, ".config", "systemd", "user", "rig-relay-"+install.ID(canon)+".service")
+	if u := e.units(); len(u) != 1 || u[0] != want {
+		t.Errorf("units %v, want only the worktree's %s", u, want)
+	}
+}

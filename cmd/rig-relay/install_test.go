@@ -29,6 +29,7 @@ exit 0
 // ienv is one install test: a temp HOME, fake systemctl and loginctl on PATH,
 // a fake rig, a credential file and a clone. Nothing touches the real user manager.
 type ienv struct {
+	baseline int // systemctl calls made before the step under test
 	t        *testing.T
 	home     string
 	bin      string

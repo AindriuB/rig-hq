@@ -145,33 +145,41 @@ func wantsJSON(args []string) bool {
 }
 
 // servicePath is the path the clone's service is keyed by. The record's path
-// names it; install alone (moveFallback) drops a record path that is gone or
-// holds another clone. With none, it is the main working tree. repo stays the
-// path for git and rig commands.
-func servicePath(ctx context.Context, repo, common string, rec relayconf.Clone, moveFallback bool) string {
+// names it; install alone (moveFallback) drops a record path that is gone. A
+// record path now in another clone (other) is never used: the top level
+// serves. With no record, it is the main working tree. repo stays the path for
+// git and rig commands.
+func servicePath(ctx context.Context, repo, common string, rec relayconf.Clone, moveFallback bool) (path string, other bool) {
 	if rec.Path != "" {
-		if !moveFallback {
-			return rec.Path
-		}
-		if c, err := (source.Runner{Repo: rec.Path}).CommonDir(ctx); err == nil && sameFile(c, common) {
-			return rec.Path
+		if c, err := (source.Runner{Repo: rec.Path}).CommonDir(ctx); err == nil {
+			if sameFile(c, common) {
+				return rec.Path, false
+			}
+			other = true
+		} else if !moveFallback {
+			return rec.Path, false
 		}
 	}
 	if out, err := exec.CommandContext(ctx, "git", "-C", repo, "worktree", "list", "--porcelain").Output(); err == nil {
 		// The first entry is the main working tree; a bare main has none, so repo's own top level serves.
+		// A submodule or --separate-git-dir clone lists its git dir there, which is no work tree.
 		lines := strings.Split(string(out), "\n")
 		if len(lines) > 1 && strings.HasPrefix(lines[0], "worktree ") && lines[1] != "bare" {
-			if p, err := install.CanonicalRepo(strings.TrimPrefix(lines[0], "worktree ")); err == nil {
-				return p
+			first := strings.TrimPrefix(lines[0], "worktree ")
+			top, terr := exec.CommandContext(ctx, "git", "-C", first, "rev-parse", "--show-toplevel").Output()
+			if terr == nil && sameFile(strings.TrimSpace(string(top)), first) {
+				if p, err := install.CanonicalRepo(first); err == nil {
+					return p, other
+				}
 			}
 		}
 	}
 	if out, err := exec.CommandContext(ctx, "git", "-C", repo, "rev-parse", "--show-toplevel").Output(); err == nil {
 		if p, err := install.CanonicalRepo(strings.TrimSpace(string(out))); err == nil {
-			return p
+			return p, other
 		}
 	}
-	return repo
+	return repo, other
 }
 
 func sameFile(a, b string) bool {
@@ -413,7 +421,7 @@ func installCmd(ctx context.Context, args []string, getenv func(string) string, 
 		return fail("install: %v", err)
 	}
 	rec := saved.Clones[cloneID]
-	svc := servicePath(ctx, absRepo, common, rec, true)
+	svc, otherClone := servicePath(ctx, absRepo, common, rec, true)
 	explicit := *remoteFlag
 	if explicit == "" {
 		explicit = rec.Remote
@@ -594,7 +602,7 @@ func installCmd(ctx context.Context, args []string, getenv func(string) string, 
 			return fail("install: stop service: %v", err)
 		}
 	}
-	if rec.ServiceID != "" && rec.Path != "" && rec.ServiceID != install.ID(svc) {
+	if !otherClone && rec.ServiceID != "" && rec.Path != "" && rec.ServiceID != install.ID(svc) {
 		if err := plat.Uninstall(ctx, rec.Path, env); err != nil {
 			return fail("install: remove the service at %s: %v", rec.Path, err)
 		}
@@ -776,7 +784,7 @@ func statusCmd(ctx context.Context, args []string, getenv func(string) string, s
 		}
 		rec = saved.Clones[cloneID]
 	}
-	svc := servicePath(ctx, absRepo, common, rec, false)
+	svc, _ := servicePath(ctx, absRepo, common, rec, false)
 	remote, err := source.ResolveRemote(ctx, absRepo, rec.Remote)
 	if err != nil {
 		return exit(2, "%v", err)
@@ -890,6 +898,7 @@ func uninstallCmd(ctx context.Context, args []string, getenv func(string) string
 	env := install.Env{Getenv: getenv, Stdout: stdout, Stderr: stderr, LingerDir: lingerDir}
 	common, cerr := source.Runner{Repo: absRepo}.CommonDir(ctx)
 	var cloneID string
+	skipUnit := false
 	cfgPath, perr := configPath(c)
 	var saved relayconf.Saved
 	var serr error
@@ -903,10 +912,16 @@ func uninstallCmd(ctx context.Context, args []string, getenv func(string) string
 		if serr == nil {
 			rec = saved.Clones[cloneID]
 		}
-		absRepo = servicePath(ctx, absRepo, common, rec, false)
+		var other bool
+		absRepo, other = servicePath(ctx, absRepo, common, rec, false)
+		if other {
+			fmt.Fprintf(stderr, "rig-relay: uninstall: the service at %s belongs to another clone; left in place\n", rec.Path)
+			skipUnit = true
+		}
 	}
 	// Step 1: stop and remove the service.
-	if err := plat.Uninstall(ctx, absRepo, env); err != nil {
+	if skipUnit {
+	} else if err := plat.Uninstall(ctx, absRepo, env); err != nil {
 		fmt.Fprintf(stderr, "rig-relay: uninstall: %v\n", err)
 		return 1
 	}
