@@ -2122,7 +2122,7 @@
       },
       "get": {
         "summary": "Notice inbox",
-        "description": "Requires scope `rig.read`. Notices addressed to any of the caller's addresses (their teams as `team/<t>`, the topics they or their teams subscribe to), oldest first, each with the caller's own `acked_at`. Org-wide readers see every notice. A notice is advisory. `since` is a client-held cursor: pass the `next_since` of the previous page; the server stores nothing per reader. Re-reading a page returns the same notices once each. The response carries `addresses`, the caller's current address set: when it grows, backfill each new address once with `?address=<addr>&since=0` and dedupe by notice id. With `address`, the single-address read returns every notice sent to that address whatever the caller subscribes to; only `since` and `limit` may go with it.",
+        "description": "Requires scope `rig.read`. Notices addressed to any of the caller's addresses (their teams as `team/<t>`, the topics they or their teams subscribe to), oldest first, each with the caller's own `acked_at`. Org-wide readers see every notice. A notice is advisory. `since` is a client-held cursor: pass the `next_since` of the previous page; the server stores nothing per reader. Re-reading a page returns the same notices once each. Without `address`, the response carries `addresses` (absent with `address`), the caller's current address set: when it grows, backfill each new address once with `?address=<addr>&since=0` and dedupe by notice id. With `address`, the single-address read returns every notice sent to that address whatever the caller subscribes to; only `since` and `limit` may go with it.",
         "tags": [
           "notices"
         ],
@@ -4112,8 +4112,7 @@
         "type": "object",
         "required": [
           "items",
-          "next_since",
-          "addresses"
+          "next_since"
         ],
         "properties": {
           "items": {
@@ -4131,7 +4130,7 @@
             "items": {
               "type": "string"
             },
-            "description": "The caller's current address set, sorted (org-wide readers get their own set, not everything). Keep the last set seen: backfill each added address once with `?address=<addr>&since=0`, and drop cached notices that no remaining address covers."
+            "description": "Absent when `address` is given. The caller's current address set, sorted (org-wide readers get their own set, not everything). Keep the last set seen: backfill each added address once with `?address=<addr>&since=0`, and drop cached notices that no remaining address covers."
           }
         }
       },
