@@ -17,14 +17,15 @@ import (
 )
 
 type fake struct {
-	teams  []string
-	topics []postgres.Topic
-	live   map[string]bool
-	self   map[string]bool
-	team   map[string]string // "team/topic" -> by
-	writes int
-	gotSub string
-	gotTms []string
+	teams   []string
+	topics  []postgres.Topic
+	live    map[string]bool
+	self    map[string]bool
+	team    map[string]string // "team/topic" -> by
+	writes  int
+	gotSub  string
+	gotTms  []string
+	teamErr error // returned by SubscribeTeam/UnsubscribeTeam when set
 }
 
 func (f *fake) TeamsOf(_ context.Context, _ int64, _ string) ([]string, error) { return f.teams, nil }
@@ -54,6 +55,9 @@ func (f *fake) UnsubscribeSelf(_ context.Context, _ int64, topic, _ string) erro
 	return nil
 }
 func (f *fake) SubscribeTeam(_ context.Context, _ int64, team, topic, by string) error {
+	if f.teamErr != nil {
+		return f.teamErr
+	}
 	if err := f.check(topic); err != nil {
 		return err
 	}
@@ -63,6 +67,9 @@ func (f *fake) SubscribeTeam(_ context.Context, _ int64, team, topic, by string)
 	return nil
 }
 func (f *fake) UnsubscribeTeam(_ context.Context, _ int64, team, topic string) error {
+	if f.teamErr != nil {
+		return f.teamErr
+	}
 	if err := f.check(topic); err != nil {
 		return err
 	}
@@ -180,6 +187,29 @@ func TestTeamMembership(t *testing.T) {
 	}
 	if code, body := do(h, "DELETE", "/v1/me/topics/nope"); code != 404 || !strings.Contains(body, "UNKNOWN_TOPIC") {
 		t.Fatalf("%d %s", code, body)
+	}
+}
+
+func TestTeamVanishesMidRequest(t *testing.T) {
+	f := newFake()
+	h := handler(f)
+	_, want := do(h, "PUT", "/v1/teams/other/topics/a") // the non-member 403
+	f.teamErr = postgres.ErrNotFound
+	for _, m := range []string{"PUT", "DELETE"} {
+		if code, body := do(h, m, "/v1/teams/api/topics/a"); code != 403 || body != want {
+			t.Fatalf("%s: %d %s, want 403 %s", m, code, body, want)
+		}
+	}
+}
+
+func TestTeamStoreUnknownTopic(t *testing.T) {
+	f := newFake()
+	h := handler(f)
+	f.teamErr = postgres.ErrUnknownTopic
+	for _, m := range []string{"PUT", "DELETE"} {
+		if code, body := do(h, m, "/v1/teams/api/topics/a"); code != 404 || !strings.Contains(body, "UNKNOWN_TOPIC") {
+			t.Fatalf("%s: %d %s", m, code, body)
+		}
 	}
 }
 

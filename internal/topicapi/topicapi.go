@@ -142,6 +142,10 @@ func (h *handler) team(sub bool) http.HandlerFunc {
 		} else {
 			err = h.d.Store.UnsubscribeTeam(r.Context(), p.RealmID, team, name)
 		}
+		if errors.Is(err, postgres.ErrNotFound) { // team deleted after the TeamsOf check
+			notMember(w)
+			return
+		}
 		h.done(w, err)
 	}
 }
