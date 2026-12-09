@@ -376,10 +376,7 @@ func TestNoticesCursorAndChangeSignal(t *testing.T) {
 
 	w.publish(author, note("topic/t"), 201)
 	last := w.publish(author, note("topic/t"), 201)
-	pre := []string{}
-	for _, it := range items(t, w.inbox(org, "?since=0")) {
-		pre = append(pre, it.(map[string]any)["id"].(string))
-	}
+	pre := len(noticeIDs(t, w.inbox(org, "?since=0")))
 	if ids := noticeIDs(t, w.inbox(e, "?since=0")); len(ids) != 0 {
 		t.Fatalf("before subscribing e sees %v", ids)
 	}
@@ -413,7 +410,7 @@ func TestNoticesCursorAndChangeSignal(t *testing.T) {
 			viaNone++
 		}
 	}
-	if viaAPI != 1 || viaNone != len(pre)+1 {
+	if viaAPI != 1 || viaNone != pre+1 {
 		t.Fatalf("via counts api=%d none=%d in %v", viaAPI, viaNone, op)
 	}
 

@@ -53,6 +53,12 @@ func TestAdminTopicTeamSubscribe(t *testing.T) {
 	if c, _, e := orgRun(t, dsn, "team", "topic", "add", "nope", "a/b"); c != 1 || !strings.Contains(e, "nope") {
 		t.Fatalf("unknown team: %d %q", c, e)
 	}
+	if c, _, e := orgRun(t, dsn, "team", "topic", "remove", "nope", "a/b"); c != 1 || !strings.Contains(e, "nope") {
+		t.Fatalf("remove unknown team: %d %q", c, e)
+	}
+	if c, _, e := orgRun(t, dsn, "team", "topic", "remove", "t", "x/y"); c != 1 || !strings.Contains(e, "x/y") {
+		t.Fatalf("remove unknown topic: %d %q", c, e)
+	}
 	if c, _, e := orgRun(t, dsn, "team", "topic", "add", "t", "x/y"); c != 1 || !strings.Contains(e, "x/y") {
 		t.Fatalf("unknown topic: %d %q", c, e)
 	}
