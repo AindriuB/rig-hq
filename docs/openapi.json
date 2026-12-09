@@ -2464,7 +2464,7 @@
             "name": "name",
             "in": "path",
             "required": true,
-            "description": "Topic name: one to four `/`-separated segments, each a valid team-name segment. The path wildcard carries `/`. An empty or invalid name is 404 `UNKNOWN_TOPIC`; a path the server cleans (`a//b`) gets a 301 and writes nothing.",
+            "description": "Topic name: one to four `/`-separated segments, each a valid team-name segment. The path wildcard carries `/`. An empty or invalid name is 404 `UNKNOWN_TOPIC`; a path the server cleans (`a//b`) gets a 307 redirect whose `Location` is the cleaned path (e.g. `/v1/me/topics/a/b`). The redirect itself writes nothing; a client that follows it re-sends the same method to the cleaned path, so a followed PUT subscribes.",
             "schema": {
               "type": "string"
             }
@@ -2550,7 +2550,7 @@
             "name": "name",
             "in": "path",
             "required": true,
-            "description": "Topic name: one to four `/`-separated segments, each a valid team-name segment. The path wildcard carries `/`. An empty or invalid name is 404 `UNKNOWN_TOPIC`; a path the server cleans (`a//b`) gets a 301 and writes nothing.",
+            "description": "Topic name: one to four `/`-separated segments, each a valid team-name segment. The path wildcard carries `/`. An empty or invalid name is 404 `UNKNOWN_TOPIC`; a path the server cleans (`a//b`) gets a 307 redirect whose `Location` is the cleaned path (e.g. `/v1/me/topics/a/b`). The redirect itself writes nothing; a client that follows it re-sends the same method to the cleaned path, so a followed PUT subscribes.",
             "schema": {
               "type": "string"
             }
@@ -2647,7 +2647,7 @@
             "name": "name",
             "in": "path",
             "required": true,
-            "description": "Topic name: one to four `/`-separated segments, each a valid team-name segment. The path wildcard carries `/`. An empty or invalid name is 404 `UNKNOWN_TOPIC`; a path the server cleans (`a//b`) gets a 301 and writes nothing.",
+            "description": "Topic name: one to four `/`-separated segments, each a valid team-name segment. The path wildcard carries `/`. An empty or invalid name is 404 `UNKNOWN_TOPIC`; a path the server cleans (`a//b`) gets a 307 redirect whose `Location` is the cleaned path (e.g. `/v1/me/topics/a/b`). The redirect itself writes nothing; a client that follows it re-sends the same method to the cleaned path, so a followed PUT subscribes.",
             "schema": {
               "type": "string"
             }
@@ -2742,7 +2742,7 @@
             "name": "name",
             "in": "path",
             "required": true,
-            "description": "Topic name: one to four `/`-separated segments, each a valid team-name segment. The path wildcard carries `/`. An empty or invalid name is 404 `UNKNOWN_TOPIC`; a path the server cleans (`a//b`) gets a 301 and writes nothing.",
+            "description": "Topic name: one to four `/`-separated segments, each a valid team-name segment. The path wildcard carries `/`. An empty or invalid name is 404 `UNKNOWN_TOPIC`; a path the server cleans (`a//b`) gets a 307 redirect whose `Location` is the cleaned path (e.g. `/v1/me/topics/a/b`). The redirect itself writes nothing; a client that follows it re-sends the same method to the cleaned path, so a followed PUT subscribes.",
             "schema": {
               "type": "string"
             }
