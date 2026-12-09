@@ -224,10 +224,29 @@ var (
 	ErrBodyTrailing   = errors.New("trailing data after body")
 )
 
+// unknownKeyError is the ErrBodyShape error for a body with a key v lacks.
+type unknownKeyError struct{ key string }
+
+func (e *unknownKeyError) Error() string { return ErrBodyShape.Error() }
+func (e *unknownKeyError) Unwrap() error { return ErrBodyShape }
+
+// UnknownKey returns the first unknown JSON key named by an error from
+// DecodeBody, unquoted. It reports false for any other error.
+func UnknownKey(err error) (string, bool) {
+	var u *unknownKeyError
+	if errors.As(err, &u) {
+		return u.key, true
+	}
+	return "", false
+}
+
+const unknownFieldPrefix = "json: unknown field "
+
 // DecodeBody reads at most max bytes of JSON into v, rejecting unknown fields
 // and trailing data. An empty body is accepted when allowEmpty; any other
 // body must be a JSON object, so null, arrays and scalars are rejected. It
-// writes nothing to w and returns only nil or one of the Err* sentinels.
+// writes nothing to w and returns nil, one of the Err* sentinels, or an error
+// that matches ErrBodyShape and carries the unknown key (see UnknownKey).
 func DecodeBody(w http.ResponseWriter, r *http.Request, max int64, allowEmpty bool, v any) error {
 	b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, max))
 	if err != nil {
@@ -243,6 +262,12 @@ func DecodeBody(w http.ResponseWriter, r *http.Request, max int64, allowEmpty bo
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(v); err != nil {
+		// encoding/json has no typed error for this; the key is Go-quoted.
+		if q, ok := strings.CutPrefix(err.Error(), unknownFieldPrefix); ok {
+			if key, uerr := strconv.Unquote(q); uerr == nil {
+				return &unknownKeyError{key: key}
+			}
+		}
 		return ErrBodyShape
 	}
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {

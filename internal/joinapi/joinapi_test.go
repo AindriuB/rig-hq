@@ -144,3 +144,11 @@ func TestCommandShellSafe(t *testing.T) {
 		t.Fatalf("%q from %q", words, cmd)
 	}
 }
+
+func TestUnknownKeyField(t *testing.T) {
+	_, h := server(t)
+	code, m := post(h, "ann", `{"team":"core","subject":"x","other":1}`)
+	if code != 422 || m["code"] != "INVALID_JOIN_REQUEST" || m["field"] != "subject" {
+		t.Fatalf("%d %v", code, m)
+	}
+}

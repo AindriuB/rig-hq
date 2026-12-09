@@ -56,6 +56,13 @@ func (h *handler) join(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, httpx.ErrBodyTrailing):
 		invalid(w, "body", "body must be a single JSON object")
 		return
+	case errors.Is(err, httpx.ErrBodyShape):
+		field := "body"
+		if k, ok := httpx.UnknownKey(err); ok {
+			field = k
+		}
+		invalid(w, field, shape)
+		return
 	default: // ErrBodyUnreadable, ErrBodyShape
 		invalid(w, "body", shape)
 		return
