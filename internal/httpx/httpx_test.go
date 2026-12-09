@@ -265,3 +265,35 @@ func TestDecodeBody(t *testing.T) {
 		})
 	}
 }
+
+func TestDecodeBodyUnknownKey(t *testing.T) {
+	type target struct {
+		Team string `json:"team"`
+	}
+	cases := []struct {
+		name, body string
+		key        string
+		ok         bool
+	}{
+		{"unknown", `{"team":"a","x":1}`, "x", true},
+		{"first of several", `{"b":1,"team":"a","a":2}`, "b", true},
+		{"quoted key", `{"we\"ird":1}`, `we"ird`, true},
+		{"malformed", `{"team":`, "", false},
+		{"non-object", `[]`, "", false},
+		{"trailing", `{"team":"a"} x`, "", false},
+		{"valid", `{"team":"a"}`, "", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(c.body))
+			err := DecodeBody(httptest.NewRecorder(), r, 64, false, &target{})
+			key, ok := UnknownKey(err)
+			if ok != c.ok || key != c.key {
+				t.Fatalf("UnknownKey = %q, %v; want %q, %v (err %v)", key, ok, c.key, c.ok, err)
+			}
+			if c.ok && !errors.Is(err, ErrBodyShape) {
+				t.Fatalf("err %v does not match ErrBodyShape", err)
+			}
+		})
+	}
+}
