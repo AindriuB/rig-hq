@@ -43,6 +43,7 @@ type Store interface {
 	TouchSource(ctx context.Context, realm int64, src postgres.Source, at time.Time) error
 	PutWorkflowDefinition(ctx context.Context, realm int64, name string, version int, def []byte, at time.Time) error
 	Gaps(ctx context.Context, realm int64, repoKey, taskID string) ([]postgres.SeqRange, error)
+	CanWriteRepo(ctx context.Context, realm int64, subject, repoKey string) (bool, error)
 }
 
 // Deps are the handler's dependencies. Zero limits mean 8 MiB and 1000 events.
@@ -207,6 +208,20 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	src := env.Source
+	if p.RepoKey != "" {
+		ok := p.RepoKey == src.Repo
+		if ok {
+			var err error
+			if ok, err = h.Store.CanWriteRepo(r.Context(), p.RealmID, p.Subject, src.Repo); err != nil {
+				httpx.StoreError(w, h.Log, err)
+				return
+			}
+		}
+		if !ok {
+			httpx.Problem(w, http.StatusForbidden, "REPO_NOT_ALLOWED", "this token may not write events for that repo", nil)
+			return
+		}
+	}
 	recs := make([]postgres.EventRecord, len(env.Events))
 	var bad []eventError
 	for i, it := range env.Events {
