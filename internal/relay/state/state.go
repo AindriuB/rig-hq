@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // ErrLocked reports that another relay holds the lock for this server dir.
@@ -152,4 +153,53 @@ func removeIfExists(p string) error {
 		return err
 	}
 	return nil
+}
+
+// WriteLastAck records when the server last acknowledged a batch.
+func (d *Dir) WriteLastAck(t time.Time) error { return d.writeTime("last_ack", t) }
+
+// LastAck returns the last acknowledgement time; false when none is recorded.
+func (d *Dir) LastAck() (time.Time, bool, error) { return d.readTime("last_ack") }
+
+// WriteLastFail records when a cycle last failed on the server or transport.
+func (d *Dir) WriteLastFail(t time.Time) error { return d.writeTime("last_fail", t) }
+
+// LastFail returns the last failure time; false when none is recorded.
+func (d *Dir) LastFail() (time.Time, bool, error) { return d.readTime("last_fail") }
+
+func (d *Dir) writeTime(name string, t time.Time) error {
+	tmp, err := os.CreateTemp(d.dir, name+".tmp")
+	if err != nil {
+		return err
+	}
+	_, werr := tmp.WriteString(t.UTC().Format(time.RFC3339Nano))
+	var serr error
+	if werr == nil {
+		serr = tmp.Sync()
+	}
+	cerr := tmp.Close()
+	if err := errors.Join(werr, serr, cerr); err != nil {
+		os.Remove(tmp.Name())
+		return err
+	}
+	if err := os.Rename(tmp.Name(), filepath.Join(d.dir, name)); err != nil {
+		os.Remove(tmp.Name())
+		return err
+	}
+	return syncDir(d.dir)
+}
+
+func (d *Dir) readTime(name string) (time.Time, bool, error) {
+	b, err := os.ReadFile(filepath.Join(d.dir, name))
+	if errors.Is(err, os.ErrNotExist) {
+		return time.Time{}, false, nil
+	}
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	t, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(string(b)))
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("relay state: %s: %w", name, err)
+	}
+	return t, true, nil
 }

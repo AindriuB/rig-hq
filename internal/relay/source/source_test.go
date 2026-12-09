@@ -386,3 +386,30 @@ func TestWorkflowDropsPseudoFinalState(t *testing.T) {
 		t.Fatalf("%q %s", reason, def)
 	}
 }
+
+func TestResolveRemote(t *testing.T) {
+	repo := t.TempDir()
+	git(t, repo, "init", "-q")
+	ctx := context.Background()
+	if _, err := ResolveRemote(ctx, repo, ""); !errors.Is(err, ErrNoRemote) || !strings.Contains(err.Error(), "--remote") {
+		t.Fatalf("none: %v", err)
+	}
+	git(t, repo, "remote", "add", "a", "git@h.com:x/a.git")
+	git(t, repo, "remote", "add", "b", "git@h.com:x/b.git")
+	if _, err := ResolveRemote(ctx, repo, ""); !errors.Is(err, ErrAmbiguousRemote) || !strings.Contains(err.Error(), "--remote") {
+		t.Fatalf("ambiguous: %v", err)
+	}
+	if got, err := ResolveRemote(ctx, repo, "b"); err != nil || got != "b" {
+		t.Fatalf("explicit: %q %v", got, err)
+	}
+	if _, err := ResolveRemote(ctx, repo, "nope"); err == nil || !strings.Contains(err.Error(), `"nope"`) {
+		t.Fatalf("unknown explicit: %v", err)
+	}
+	git(t, repo, "remote", "add", "origin", "git@h.com:x/o.git")
+	if got, err := ResolveRemote(ctx, repo, ""); err != nil || got != "origin" {
+		t.Fatalf("origin: %q %v", got, err)
+	}
+	if k, err := (Runner{Repo: repo, Remote: "a"}).RepoKey(ctx); err != nil || k != "h.com/x/a" {
+		t.Fatalf("Remote a: %q %v", k, err)
+	}
+}

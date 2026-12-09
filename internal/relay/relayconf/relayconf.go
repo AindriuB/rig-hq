@@ -107,7 +107,7 @@ var ErrBadEnvironment = errors.New("invalid environment")
 var statFn = os.Stat
 
 // fileMembers are the documented member names; matching is case-sensitive.
-var fileMembers = map[string]bool{"server": true, "rig": true, "interval": true, "store": true, "storeFile": true, "maxEvents": true, "maxBytes": true, "environment": true}
+var fileMembers = map[string]bool{"server": true, "rig": true, "interval": true, "store": true, "storeFile": true, "maxEvents": true, "maxBytes": true, "environment": true, "team": true, "clones": true}
 
 type fileConfig struct {
 	Server    *string `json:"server"`
@@ -119,6 +119,10 @@ type fileConfig struct {
 	MaxBytes  *int    `json:"maxBytes"`
 
 	Environment *string `json:"environment"`
+
+	// Written by the relay commands (see Saved); Load only accepts them.
+	Team   *string          `json:"team"`
+	Clones map[string]Clone `json:"clones"`
 }
 
 // DefaultPath is <UserConfigDir>/rig-relay/config.json.
