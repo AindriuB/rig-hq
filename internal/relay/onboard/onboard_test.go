@@ -272,7 +272,9 @@ func TestDeriveOrdering(t *testing.T) {
 		t.Errorf("join request vs sync_failed: %s", r.State)
 	}
 	for _, m := range []*Me{nil, me("visible", ""), me("registered_empty", "")} {
-		if r := Derive(base(CmdInstall, m)); r.State == StateNotInstalled {
+		f := base(CmdInstall, m)
+		f.ServiceTokenPresent, f.ServiceInstalled = false, false
+		if r := Derive(f); r.State == StateNotInstalled {
 			t.Errorf("install returned not_installed")
 		}
 	}
