@@ -32,6 +32,7 @@ import (
 	"github.com/AindriuB/rig-hq/internal/noticeapi"
 	"github.com/AindriuB/rig-hq/internal/orgapi"
 	"github.com/AindriuB/rig-hq/internal/projection"
+	"github.com/AindriuB/rig-hq/internal/relayapi"
 	"github.com/AindriuB/rig-hq/internal/store/postgres"
 	"github.com/AindriuB/rig-hq/internal/tasksapi"
 	"github.com/AindriuB/rig-hq/internal/topicapi"
@@ -206,14 +207,18 @@ func serve(ctx context.Context, args []string, getenv func(string) string, stder
 	routes = append(routes, orgapi.Routes(orgapi.Deps{Store: st, Log: log, Now: time.Now, FinalStates: cfg.FinalStates})...)
 	routes = append(routes, metricsapi.Routes(metricsapi.Deps{Store: st, Log: log, Now: time.Now, FinalStates: cfg.FinalStates})...)
 	routes = append(routes, workflowapi.Routes(workflowapi.Deps{Store: st, Log: log, FinalStates: cfg.FinalStates})...)
-	routes = append(routes, meapi.Routes(meapi.Deps{Store: st, Log: log})...)
+	routes = append(routes, meapi.Routes(meapi.Deps{Store: st, Log: log, UIURL: cfg.UIURL})...)
+	routes = append(routes, relayapi.Routes(relayapi.Deps{Store: st, Log: log, Mode: cfg.Auth.Mode, PublicURL: cfg.PublicURL, Now: time.Now})...)
 	routes = append(routes, joinapi.Routes(joinapi.Deps{Store: st, Log: log})...)
 	routes = append(routes, noticeapi.Routes(noticeapi.Deps{Store: st, Log: log})...)
 	routes = append(routes, topicapi.Routes(topicapi.Deps{Store: st, Log: log})...)
 	routes = append(routes, feedapi.Routes(feedapi.Deps{Store: st, Log: log})...)
 	routes = append(routes, feedapi.StreamRoutes(feedapi.StreamDeps{Store: st, Wake: listener, Log: log})...)
 	for i := range routes {
-		routes[i].Handler = auth.Middleware(a)(routes[i].Handler)
+		if routes[i].Public {
+			continue
+		}
+		routes[i].Handler = auth.Middleware(a)(auth.RepoGuard(routes[i].Pattern, routes[i].Handler))
 	}
 	srvAPI := api.NewServer(api.Options{
 		Version: version, Logger: log,

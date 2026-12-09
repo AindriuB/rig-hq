@@ -200,7 +200,7 @@
             }
           },
           "403": {
-            "description": "`INSUFFICIENT_SCOPE`: the token lacks `rig.events:write`; or `INVALID_PRINCIPAL`: the token subject is empty, over 256 bytes or holds NUL.",
+            "description": "`INSUFFICIENT_SCOPE`: the token lacks `rig.events:write`; or `INVALID_PRINCIPAL`: the token subject is empty, over 256 bytes or holds NUL.; `REPO_NOT_ALLOWED`: the token is bound to a repo other than `source.repo`, or its subject may no longer write that repo.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -1792,7 +1792,7 @@
     "/v1/repo-registrations": {
       "post": {
         "summary": "Register a repo for a team",
-        "description": "Requires scope `rig.repos:register`. Body: `{\"repo\": KEY, \"team\": NAME}` and nothing else, at most 4 KiB. A caller who is a member of `team` maps the repo at once (201). Anyone else records a pending request that an admin approves with `rig-hq admin repo approve TEAM KEY` (202, whose body carries that command); no relay reinstall is needed afterwards. A member repeating a registration of a repo already mapped to the team gets 200. Repeating a pending request returns the same pending request (202).",
+        "description": "Requires scope `rig.repos:register`. Body: `{\"repo\": KEY, \"team\": NAME}` and nothing else, at most 4 KiB. A caller who is a member of `team` maps the repo at once (201). Anyone else records a pending request that an admin approves with `rig-hq admin repo approve TEAM KEY` (202, whose body carries that command); no relay reinstall is needed afterwards. A member repeating a registration of a repo already mapped to the team gets 200. Repeating a pending request returns the same pending request (202). A member registering a repo already mapped to another team does not map it: that is a pending request (202), like a non-member's.",
         "tags": [
           "me"
         ],
@@ -1833,7 +1833,7 @@
             }
           },
           "202": {
-            "description": "The caller is not a member of the team: a request is pending admin approval. `state` is `pending` and the body carries `approve_command`.",
+            "description": "A request is pending admin approval: the caller is not a member of the team, or the repo is already mapped to another team. `state` is `pending` and the body carries `approve_command`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2812,6 +2812,315 @@
           }
         }
       }
+    },
+    "/v1/invites/redeem": {
+      "post": {
+        "summary": "Redeem an invite for a developer token",
+        "description": "Public: needs no `Authorization` header and never answers 401. Body: `{\"code\": CODE}` and nothing else, at most 4 KiB. A valid, unused, unexpired, unrevoked code is spent once and yields a developer token for the invite's subject; concurrent redeems of one code give one 200 and the rest 410. Failed redemptions are rate limited (429).",
+        "tags": [
+          "me"
+        ],
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InviteRedeemBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The invite is spent.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InviteRedeemed"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "`INVITE_NOT_FOUND`: no such invite, or the code is malformed.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`MODE_UNSUPPORTED`: the server is not in builtin auth mode.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "`INVITE_USED`, `INVITE_EXPIRED` or `INVITE_REVOKED`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "`INVALID_REQUEST`: the body is unreadable, over 4 KiB, or not one JSON object with only `code`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`RATE_LIMITED`: too many failed redemptions; retry after the `Retry-After` delay.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "`INTERNAL`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`STORE_UNAVAILABLE` or `AUTH_UNAVAILABLE`; retry after the `Retry-After` delay.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/relay-tokens": {
+      "post": {
+        "summary": "Mint a repo-bound service token",
+        "description": "Requires scope `rig.repos:register` and a token not bound to a repo. Body: `{\"repo\": KEY, \"clone_id\": ID}` and nothing else, at most 4 KiB. The repo must be mapped to a team the caller is in, or mapped to no team with a pending registration by the caller. The service token may only post events for that repo and is revoked with its parent developer token.",
+        "tags": [
+          "me"
+        ],
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RelayTokenRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "The service token, shown once.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RelayToken"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "`UNAUTHENTICATED` (no token) or `INVALID_TOKEN`, including a token whose parent was revoked.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`INSUFFICIENT_SCOPE`: the token lacks `rig.repos:register`; `REPO_TOKEN_RESTRICTED`: the token is repo-bound; or `REPO_NOT_REGISTERED`: the repo is not registered for this caller.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`MODE_UNSUPPORTED`: the server is not in builtin auth mode.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "`INVALID_REQUEST`: the body is unreadable, over 4 KiB, not one JSON object with only `repo` and `clone_id`, or a field is not valid.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "`INTERNAL`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`STORE_UNAVAILABLE` or `AUTH_UNAVAILABLE`; retry after the `Retry-After` delay.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/relay-tokens/{id}": {
+      "delete": {
+        "summary": "Revoke a service token",
+        "description": "Allowed for the service token itself, for its owner holding `rig.repos:register`, and for `rig.admin`. Only tokens minted by `POST /v1/relay-tokens` are visible here; any other token, or one the caller may not revoke, is 404.",
+        "tags": [
+          "me"
+        ],
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Revoked."
+          },
+          "401": {
+            "description": "`UNAUTHENTICATED` (no token) or `INVALID_TOKEN`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`REPO_TOKEN_RESTRICTED`: a repo-bound token may revoke only itself.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "`NOT_FOUND`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "`INTERNAL`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`STORE_UNAVAILABLE` or `AUTH_UNAVAILABLE`; retry after the `Retry-After` delay.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -2819,7 +3128,7 @@
       "bearer": {
         "type": "http",
         "scheme": "bearer",
-        "description": "Bearer token with one or more scopes. rig.events:write posts events. rig.read reads every GET route, limited to the caller's teams. rig.read:org grants nothing alone; together with rig.read it widens reads to all teams. rig.admin reads all teams. rig.cost:read is reserved for future cost endpoints, is never implied by a read scope, and no route uses it yet. rig.repos:register registers a repo for a team. rig.notices:write publishes and acknowledges advisory notices."
+        "description": "Bearer token with one or more scopes. rig.events:write posts events. rig.read reads every GET route, limited to the caller's teams. rig.read:org grants nothing alone; together with rig.read it widens reads to all teams. rig.admin reads all teams. rig.cost:read is reserved for future cost endpoints, is never implied by a read scope, and no route uses it yet. rig.repos:register registers a repo for a team. rig.notices:write publishes and acknowledges advisory notices. A token bound to one repo (a service token from `POST /v1/relay-tokens`) is refused on every bearer route except `POST /v1/events` for its own repo and `DELETE /v1/relay-tokens/{id}` for itself: `403 REPO_TOKEN_RESTRICTED`. On `POST /v1/events` it gets `403 REPO_NOT_ALLOWED` for another repo or once its subject may no longer write the repo."
       }
     },
     "schemas": {
@@ -3807,6 +4116,10 @@
                 ]
               }
             }
+          },
+          "ui_url": {
+            "type": "string",
+            "description": "Present only with `?repo=` and when the server has `RIGHQ_UI_URL`: the UI base address with a trailing slash removed, then `/?repo=` and the escaped repo key."
           }
         }
       },
@@ -4213,6 +4526,89 @@
             "items": {
               "$ref": "#/components/schemas/Topic"
             }
+          }
+        }
+      },
+      "InviteRedeemBody": {
+        "type": "object",
+        "required": [
+          "code"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "The one-time invite code an admin printed."
+          }
+        }
+      },
+      "InviteRedeemed": {
+        "type": "object",
+        "required": [
+          "token",
+          "subject",
+          "team",
+          "server_url",
+          "expires_at"
+        ],
+        "properties": {
+          "token": {
+            "type": "string",
+            "description": "A developer token with scopes `rig.read`, `rig.repos:register` and `rig.teams:join`. Shown once."
+          },
+          "subject": {
+            "type": "string"
+          },
+          "team": {
+            "type": "string"
+          },
+          "server_url": {
+            "type": "string",
+            "description": "The server's public URL (`RIGHQ_PUBLIC_URL`); empty when unset."
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "RelayTokenRequest": {
+        "type": "object",
+        "required": [
+          "repo",
+          "clone_id"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "A repo key (`host/owner/name`)."
+          },
+          "clone_id": {
+            "type": "string",
+            "description": "`c-` followed by 26 base32 characters."
+          }
+        }
+      },
+      "RelayToken": {
+        "type": "object",
+        "required": [
+          "id",
+          "token",
+          "expires_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Pass to `DELETE /v1/relay-tokens/{id}`."
+          },
+          "token": {
+            "type": "string",
+            "description": "A service token bound to one repo with scope `rig.events:write`. Shown once."
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
           }
         }
       }
