@@ -106,6 +106,20 @@ func report(f onboard.Facts, errMsg string, extraNext []string, asJSON bool, std
 	return onboard.Derive(f).Exit
 }
 
+// syncFailed prints a sync_failed report (exit 5) for a failure Derive cannot
+// reach: the credential is not signed-in yet, but HQ gave no verdict on it.
+func syncFailed(f onboard.Facts, msg string, asJSON bool, stdout io.Writer) int {
+	r := onboard.NewReport(f)
+	r.State, r.Error, r.NextAction = onboard.StateSyncFailed, msg, []string{"rig relay install"}
+	if asJSON {
+		b, _ := json.Marshal(r)
+		fmt.Fprintf(stdout, "%s\n", b)
+	} else {
+		fmt.Fprint(stdout, onboard.Text(r))
+	}
+	return onboard.ExitSyncFailed
+}
+
 // errorReport prints the one --json document for a usage (2) or other (1) error.
 func errorReport(stdout io.Writer, code int, msg string) {
 	state := "error"
@@ -396,6 +410,11 @@ func installCmd(ctx context.Context, args []string, getenv func(string) string, 
 	if inviteCode != "" {
 		rd, err := hq.Redeem(ctx, inviteCode)
 		if err != nil {
+			if status, _ := apiStatus(err); errors.Is(err, onboard.ErrUnreachable) || status >= 500 {
+				// HQ did not answer: report the stored developer credential as it stands.
+				_, f.Cred, _ = devCredential(ctx, st, cfg.Server, now)
+				return syncFailed(f, redact(err.Error(), inviteCode), *asJSON, stdout)
+			}
 			f.Cred = onboard.CredRejected
 			if st, code := apiStatus(err); st == http.StatusConflict && code == "MODE_UNSUPPORTED" {
 				return finish(redact(err.Error(), inviteCode), "rig-relay login --device --issuer URL --client-id ID")
@@ -481,6 +500,9 @@ func installCmd(ctx context.Context, args []string, getenv func(string) string, 
 		team = inviteTeam
 	}
 	if team == "" {
+		team = saved.Team
+	}
+	if team == "" {
 		switch len(me.Teams) {
 		case 1:
 			team = me.Teams[0]
@@ -546,6 +568,7 @@ func installCmd(ctx context.Context, args []string, getenv func(string) string, 
 	account := svcAccount(cfg.Server, cloneID)
 	syncTokens := tokens
 	if !oidc {
+		old, _ := readCredential(ctx, st, account) // K before the mint: its token revokes the one it replaces
 		tok, err := hq.MintServiceToken(ctx, repoKey, cloneID)
 		if status, code := apiStatus(err); err != nil && status == http.StatusForbidden && code == "REPO_NOT_REGISTERED" {
 			f.MintRefused = true
@@ -570,6 +593,13 @@ func installCmd(ctx context.Context, args []string, getenv func(string) string, 
 		})
 		if err != nil {
 			return fail("install: record service token %s: %v", tok.ID, err)
+		}
+		if old.ID != "" && old.ID != tok.ID {
+			// 204 and 401 (the server already revoked it at the mint) need no word.
+			err := hqClient(cfg.Server, staticFn(old.Token)).RevokeServiceToken(ctx, old.ID)
+			if status, _ := apiStatus(err); err != nil && status != http.StatusUnauthorized {
+				fmt.Fprintf(stderr, "rig-relay: install: the previous service token %s was not revoked: %s\nrevoke it with: rig-hq admin token revoke %s\n", old.ID, redact(err.Error(), old.Token, tok.Token), old.ID)
+			}
 		}
 		syncTokens = staticToken(tok.Token)
 		f.ServiceTokenPresent, f.ServiceTokenExpires = true, tok.ExpiresAt
@@ -841,63 +871,62 @@ func uninstallCmd(ctx context.Context, args []string, getenv func(string) string
 		fmt.Fprintf(stderr, "rig-relay: uninstall: %v\n", err)
 		return 1
 	}
-	id := saved.Clones[cloneID].ServiceTokenID
-	var cfg relayconf.Config
+	recID := saved.Clones[cloneID].ServiceTokenID
+	// K is the source of truth; R is used only when K is missing.
+	cfg, lcode := loadConf(c, relayconf.Overrides{}, getenv, io.Discard)
 	var st secret.Store
-	var svc credential
-	haveCfg := false
+	var k credential
+	if lcode == 0 {
+		if st, err = openStore(cfg); err == nil {
+			k, err = readCredential(ctx, st, svcAccount(cfg.Server, cloneID))
+		}
+		if err != nil {
+			k = credential{}
+		}
+	}
+	id := k.ID
 	if id == "" {
-		// The record may lack the id (install used --config, or failed before
-		// recording it); the stored credential carries it too.
-		var code int
-		if cfg, code = loadConf(c, relayconf.Overrides{}, getenv, io.Discard); code != 0 {
-			return 0
-		}
-		var err error
-		if st, err = openStore(cfg); err != nil {
-			return 0
-		}
-		haveCfg = true
-		if svc, err = readCredential(ctx, st, svcAccount(cfg.Server, cloneID)); err != nil || svc.ID == "" {
-			return 0
-		}
-		id = svc.ID
+		id = recID
+	}
+	if id == "" {
+		return 0
 	}
 	keep := func(why string) int {
 		fmt.Fprintf(stderr, "rig-relay: uninstall: the service token %s was not revoked: %s\n", id, why)
 		fmt.Fprintf(stderr, "revoke it with: rig-hq admin token revoke %s\nor rerun rig-relay uninstall when HQ is reachable\n", id)
 		return 1
 	}
-	if !haveCfg {
-		var code int
-		if cfg, code = loadConf(c, relayconf.Overrides{}, getenv, stderr); code != 0 {
-			return keep("the server is not known")
-		}
-		if st, err = openStore(cfg); err != nil {
-			return keep(err.Error())
-		}
+	if lcode != 0 || st == nil {
+		return keep("the server or credential store is not available")
 	}
 	account := svcAccount(cfg.Server, cloneID)
 	var secrets []string
-	revoke := func(account string) error {
-		cred, err := readCredential(ctx, st, account)
+	revokeWith := func(tok string) error {
+		secrets = append(secrets, tok)
+		return hqClient(cfg.Server, staticFn(tok)).RevokeServiceToken(ctx, id)
+	}
+	revokeDev := func() error {
+		dev, err := readCredential(ctx, st, cfg.Server)
 		if err != nil {
 			return err
 		}
-		secrets = append(secrets, cred.Token)
-		return hqClient(cfg.Server, staticFn(cred.Token)).RevokeServiceToken(ctx, id)
+		return revokeWith(dev.Token)
 	}
-	err = revoke(account)
-	if errors.Is(err, secret.ErrNotFound) {
-		err = revoke(cfg.Server) // no service token entry: use the developer credential
-	} else if s, _ := apiStatus(err); s == http.StatusUnauthorized {
-		err = revoke(cfg.Server)
+	if k.ID != "" {
+		err = revokeWith(k.Token)
+		if s, _ := apiStatus(err); s == http.StatusUnauthorized {
+			err = revokeDev()
+		}
+	} else {
+		err = revokeDev()
 	}
 	if err != nil {
 		return keep(redact(err.Error(), secrets...))
 	}
-	if err := st.Delete(ctx, account); err != nil {
-		return keep("delete the keychain entry: " + redact(err.Error(), secrets...))
+	if k.ID != "" {
+		if err := st.Delete(ctx, account); err != nil {
+			return keep("delete the keychain entry: " + redact(err.Error(), secrets...))
+		}
 	}
 	err = relayconf.UpdateSaved(cfgPath, "", func(s *relayconf.Saved) error {
 		r := s.Clones[cloneID]

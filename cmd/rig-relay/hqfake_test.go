@@ -20,6 +20,7 @@ type hqFake struct {
 
 	devTokens map[string]bool
 	svc       map[string]string // service token -> id
+	svcKey    map[string]string // token id -> repo and clone_id it was minted for
 	revoked   map[string]bool   // token id
 	reqs      []hqReq
 
@@ -32,6 +33,7 @@ type hqFake struct {
 	pendingTo string
 	redeem    map[string]string // invite code -> team
 
+	redeemCode  int    // non-zero: redeem answers this status
 	redeemOIDC  bool   // redeem answers 409 MODE_UNSUPPORTED
 	mintLog     string // file that gets a MINT line per mint
 	mintRefused bool
@@ -48,7 +50,7 @@ type hqReq struct{ Method, Path, Token, Body string }
 func newHQ(t *testing.T) *hqFake {
 	h := &hqFake{
 		devTokens: map[string]bool{"tok": true},
-		svc:       map[string]string{}, revoked: map[string]bool{}, redeem: map[string]string{},
+		svc:       map[string]string{}, svcKey: map[string]string{}, revoked: map[string]bool{}, redeem: map[string]string{},
 		subject: "dev@example.com", mode: "builtin", scopes: []string{"rig.read", "rig.repos:register", "rig.teams:join"},
 		teams: []string{"t1"}, repoState: "not_registered",
 	}
@@ -117,6 +119,10 @@ func (h *hqFake) serve(w http.ResponseWriter, r *http.Request) {
 	_, isSvc := h.svc[tok]
 	switch {
 	case r.URL.Path == "/v1/invites/redeem":
+		if h.redeemCode != 0 {
+			hqErr(w, h.redeemCode, "BOOM", "down")
+			return
+		}
 		if h.redeemOIDC {
 			hqErr(w, 409, "MODE_UNSUPPORTED", "server uses OIDC")
 			return
@@ -151,7 +157,7 @@ func (h *hqFake) serve(w http.ResponseWriter, r *http.Request) {
 		h.revoked[id] = true
 		w.WriteHeader(204)
 	case isSvc || !h.devTokens[tok] || h.revokedTok(tok):
-		if !isSvc {
+		if !isSvc || h.revokedTok(tok) {
 			hqErr(w, 401, "UNAUTHORIZED", "bad token")
 			return
 		}

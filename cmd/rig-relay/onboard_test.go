@@ -667,3 +667,188 @@ func TestOnboardUninstallWithoutConfig(t *testing.T) { // AC9
 		t.Error("service token entry remains")
 	}
 }
+
+func (e *ienv) setRecord(fn func(r *relayconf.Clone)) {
+	e.t.Helper()
+	id := e.cloneID()
+	err := relayconf.UpdateSaved(filepath.Join(e.cfgDir, "config.json"), "", func(s *relayconf.Saved) error {
+		r := s.Clones[id]
+		fn(&r)
+		s.Clones[id] = r
+		return nil
+	})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+func (e *ienv) installed() {
+	e.t.Helper()
+	e.login()
+	if code, _, errOut := e.install(); code != 0 {
+		e.t.Fatalf("install %d %s", code, errOut)
+	}
+}
+
+func TestOnboardUninstallStaleRecord(t *testing.T) { // AC9
+	e := newIenv(t)
+	e.installed()
+	id, acct := e.cloneID(), e.svcAccount()
+	e.setRecord(func(r *relayconf.Clone) { r.ServiceTokenID = "tok-id-stale" })
+	if code, _, errOut := e.uninstall(); code != 0 {
+		t.Fatalf("exit %d: %s", code, errOut)
+	}
+	if del := e.hq.calls("DELETE", "/v1/relay-tokens/"); len(del) != 1 || del[0].Path != "/v1/relay-tokens/tok-id-1" || del[0].Token != "svc-secret-1" {
+		t.Errorf("revoke %+v", del)
+	}
+	if _, err := e.cred(acct); err == nil {
+		t.Error("service token entry remains")
+	}
+	if e.saved().Clones[id].ServiceTokenID != "" {
+		t.Error("record id remains")
+	}
+}
+
+func TestOnboardUninstallRecordOnly(t *testing.T) { // AC9
+	e := newIenv(t)
+	e.installed()
+	id := e.cloneID()
+	if err := secret.File(e.store).Delete(context.Background(), e.svcAccount()); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, errOut := e.uninstall(); code != 0 {
+		t.Fatalf("exit %d: %s", code, errOut)
+	}
+	if del := e.hq.calls("DELETE", "/v1/relay-tokens/"); len(del) != 1 || del[0].Path != "/v1/relay-tokens/tok-id-1" || del[0].Token != "tok" {
+		t.Errorf("revoke %+v", del)
+	}
+	if e.saved().Clones[id].ServiceTokenID != "" {
+		t.Error("record id remains")
+	}
+}
+
+func (e *ienv) gitRemote(args ...string) {
+	e.t.Helper()
+	gitBin, _ := exec.LookPath("git")
+	if out, err := exec.Command(gitBin, append([]string{"-C", e.repo}, args...)...).CombinedOutput(); err != nil {
+		e.t.Fatalf("git %v: %v %s", args, err, out)
+	}
+}
+
+func TestOnboardRerunRevokesPrevious(t *testing.T) { // AC6
+	t.Run("same name, server already revoked it", func(t *testing.T) {
+		e := newIenv(t)
+		e.installed()
+		code, _, errOut := e.install()
+		if code != 0 || strings.Contains(errOut, "tok-id-1") {
+			t.Fatalf("exit %d: %s", code, errOut)
+		}
+		del := e.hq.calls("DELETE", "/v1/relay-tokens/tok-id-1")
+		if len(del) != 1 || del[0].Token != "svc-secret-1" {
+			t.Errorf("old token revoke %+v", del)
+		}
+	})
+	t.Run("remote change revokes the old token with itself", func(t *testing.T) {
+		e := newIenv(t)
+		e.installed()
+		e.gitRemote("remote", "add", "other", "git@github.com:Org/Other.git")
+		if code, _, errOut := e.install("--remote", "other"); code != 0 || strings.Contains(errOut, "tok-id-1") {
+			t.Fatalf("exit %d: %s", code, errOut)
+		}
+		if !e.hq.revoked["tok-id-1"] {
+			t.Errorf("old token not revoked: %s", e.hq.paths())
+		}
+		if svc, err := e.cred(e.svcAccount()); err != nil || svc.ID != "tok-id-2" {
+			t.Errorf("K %+v %v", svc, err)
+		}
+	})
+	t.Run("a failing revoke warns and exits 0", func(t *testing.T) {
+		e := newIenv(t)
+		e.installed()
+		e.gitRemote("remote", "add", "other", "git@github.com:Org/Other.git")
+		e.hq.revokeCode = 500
+		code, _, errOut := e.install("--remote", "other")
+		if code != 0 || !strings.Contains(errOut, "rig-hq admin token revoke tok-id-1") {
+			t.Fatalf("exit %d: %s", code, errOut)
+		}
+	})
+}
+
+func TestOnboardServiceTokenStoreFailureRerun(t *testing.T) { // AC5
+	e := newIenv(t)
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	e.store = filepath.Join(dir, "creds.json")
+	e.installed()
+	id := e.cloneID()
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(dir, 0o700)
+	if f, err := os.CreateTemp(dir, "x"); err == nil {
+		f.Close()
+		t.Skip("store directory stays writable")
+	}
+	if code, _, errOut := e.install(); code != 1 {
+		t.Fatalf("exit %d: %s", code, errOut)
+	}
+	if del := e.hq.calls("DELETE", "/v1/relay-tokens/tok-id-2"); len(del) != 1 || del[0].Token != "svc-secret-2" {
+		t.Errorf("new token revoke %+v", del)
+	}
+	if del := e.hq.calls("DELETE", "/v1/relay-tokens/tok-id-1"); len(del) != 0 {
+		t.Errorf("old token revoked: %+v", del)
+	}
+	if svc, err := e.cred(e.svcAccount()); err != nil || svc.ID != "tok-id-1" {
+		t.Errorf("K %+v %v", svc, err)
+	}
+	if got := e.saved().Clones[id].ServiceTokenID; got != "tok-id-1" {
+		t.Errorf("R %q", got)
+	}
+}
+
+func TestOnboardTeamSavedDefault(t *testing.T) { // AC2
+	e := newIenv(t)
+	e.login()
+	e.hq.teams = []string{"t1", "t2"}
+	err := relayconf.UpdateSaved(filepath.Join(e.cfgDir, "config.json"), "", func(s *relayconf.Saved) error {
+		s.Team = "t1"
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code, _, errOut := e.install(); code != 0 {
+		t.Fatalf("exit %d: %s", code, errOut)
+	}
+	if got := e.saved().Clones[e.cloneID()].Team; got != "t1" {
+		t.Errorf("team %q", got)
+	}
+}
+
+func TestOnboardInviteHQUnreachable(t *testing.T) { // AC14
+	for _, c := range []struct {
+		name string
+		set  func(h *hqFake)
+	}{
+		{"network", func(h *hqFake) { h.down = true }},
+		{"5xx", func(h *hqFake) { h.redeemCode = 503 }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := newIenv(t)
+			inv := e.invite("t1")
+			c.set(e.hq)
+			code, r, out, _ := e.installJSON(inv+"\n", "--invite", "-")
+			if code != 5 || r.State != "sync_failed" || r.Error == "" {
+				t.Fatalf("exit %d state %q error %q", code, r.State, r.Error)
+			}
+			if r.Credential.State != "missing" {
+				t.Errorf("credential %q", r.Credential.State)
+			}
+			if strings.Contains(out, testInviteCode) {
+				t.Error("output holds the invite")
+			}
+		})
+	}
+}
