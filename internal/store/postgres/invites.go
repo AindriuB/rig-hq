@@ -56,7 +56,10 @@ func (s *Store) CreateInvite(ctx context.Context, i Invite) error {
 		i.UsedAt, i.UsedTokenID, i.RevokedAt); err != nil {
 		return fmt.Errorf("create invite: %w", err)
 	}
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("create invite: %w", err)
+	}
+	return nil
 }
 
 // ListInvites returns the realm's invites, oldest first.

@@ -10,6 +10,10 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
+// ErrParentRevoked is returned by MintRelayToken when the parent token is
+// revoked or expired.
+var ErrParentRevoked = errors.New("postgres: parent token revoked or expired")
+
 // Token is a builtin PAT record. Hash is the stored digest, never the secret.
 type Token struct {
 	ID                   string
@@ -95,13 +99,19 @@ func (s *Store) RevokeToken(ctx context.Context, realmID int64, id string, at ti
 		return fmt.Errorf("revoke token: %w", err)
 	}
 	defer tx.Rollback(ctx)
-	tag, err := tx.Exec(ctx, `update tokens set revoked_at = coalesce(revoked_at, $3)
-		where realm_id=$1 and id=$2`, realmID, id, at)
+	// The row lock keeps a concurrent MintRelayToken under this parent from
+	// interleaving with the cascade.
+	var locked string
+	err = tx.QueryRow(ctx, `select id from tokens where realm_id=$1 and id=$2 for update`, realmID, id).Scan(&locked)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
 	if err != nil {
 		return fmt.Errorf("revoke token: %w", err)
 	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
+	if _, err := tx.Exec(ctx, `update tokens set revoked_at = coalesce(revoked_at, $3)
+		where realm_id=$1 and id=$2`, realmID, id, at); err != nil {
+		return fmt.Errorf("revoke token: %w", err)
 	}
 	if _, err := tx.Exec(ctx, `update tokens set revoked_at = $3
 		where realm_id=$1 and parent_token_id=$2 and revoked_at is null`, realmID, id, at); err != nil {
@@ -113,10 +123,14 @@ func (s *Store) RevokeToken(ctx context.Context, realmID int64, id string, at ti
 	return nil
 }
 
-// MintRelayToken revokes the live repo-bound tokens with t's realm, subject and
-// name, then stores t, in one transaction. A race on the live-token unique
-// index retries once.
+// MintRelayToken locks t's parent row, revokes the live repo-bound tokens with
+// t's realm, subject and name, then stores t, in one transaction. A revoked or
+// expired parent (at t.CreatedAt) is ErrParentRevoked and changes nothing. A
+// race on the live-token unique index retries once.
 func (s *Store) MintRelayToken(ctx context.Context, realm int64, t Token) error {
+	if t.ParentTokenID == "" {
+		return errors.New("mint relay token: parent token id required")
+	}
 	t.RealmID = realm
 	err := s.mintRelay(ctx, t)
 	var pe *pgconn.PgError
@@ -135,6 +149,19 @@ func (s *Store) mintRelay(ctx context.Context, t Token) error {
 		return err
 	}
 	defer tx.Rollback(ctx)
+	var revoked *time.Time
+	var expires time.Time
+	err = tx.QueryRow(ctx, `select revoked_at, expires_at from tokens where realm_id=$1 and id=$2 for update`,
+		t.RealmID, t.ParentTokenID).Scan(&revoked, &expires)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if revoked != nil || !expires.After(t.CreatedAt) {
+		return ErrParentRevoked
+	}
 	// Serialise mints of one subject and name so concurrent calls queue
 	// instead of colliding on the unique index; the retry above is the backstop.
 	if _, err := tx.Exec(ctx, `select pg_advisory_xact_lock(hashtextextended($1, 0))`,

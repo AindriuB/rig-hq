@@ -90,7 +90,7 @@ func TestInviteRedeem(t *testing.T) {
 func TestInviteRedeemErrors(t *testing.T) {
 	s, dsn := inviteStore(t)
 	now := time.Now().UTC().Truncate(time.Microsecond)
-	for _, id := range []string{"used", "exp", "rev", "ok"} {
+	for _, id := range []string{"used", "exp", "rev", "both", "ok"} {
 		if err := s.CreateInvite(ctx, inv(id, "h-"+id, now)); err != nil {
 			t.Fatal(err)
 		}
@@ -98,10 +98,14 @@ func TestInviteRedeemErrors(t *testing.T) {
 	if _, err := s.RedeemInvite(ctx, "h-used", now, tok("u0", "hu0", now)); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.RevokeInvite(ctx, 1, "rev", now); err != nil {
+	if _, err := s.RedeemInvite(ctx, "h-both", now, tok("u1", "hu1", now)); err != nil {
 		t.Fatal(err)
 	}
-	// Revoked and used both: revoked wins.
+	for _, id := range []string{"rev", "both"} {
+		if err := s.RevokeInvite(ctx, 1, id, now); err != nil {
+			t.Fatal(err)
+		}
+	}
 	cases := []struct {
 		hash string
 		at   time.Time
@@ -110,6 +114,7 @@ func TestInviteRedeemErrors(t *testing.T) {
 		{"h-used", now, postgres.ErrInviteUsed},
 		{"h-exp", now.Add(2 * time.Hour), postgres.ErrInviteExpired},
 		{"h-rev", now, postgres.ErrInviteRevoked},
+		{"h-both", now, postgres.ErrInviteRevoked}, // used then revoked: revoked wins
 		{"h-none", now, postgres.ErrInviteNotFound},
 	}
 	for i, c := range cases {
@@ -118,8 +123,8 @@ func TestInviteRedeemErrors(t *testing.T) {
 			t.Errorf("%s: got %v want %v", c.hash, err, c.want)
 		}
 	}
-	if n := rawCount(t, dsn, `select count(*) from tokens`); n != 1 {
-		t.Fatalf("%d tokens, want only the first redeem's", n)
+	if n := rawCount(t, dsn, `select count(*) from tokens`); n != 2 {
+		t.Fatalf("%d tokens, want only the two successful redeems'", n)
 	}
 }
 

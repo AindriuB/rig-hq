@@ -14,8 +14,15 @@ import (
 
 func relayTok(id string, now time.Time) postgres.Token {
 	t := tok(id, "h-"+id, now)
-	t.Name, t.RepoKey = "relay:r1", "github.com/x/y"
+	t.Name, t.RepoKey, t.ParentTokenID = "relay:r1", "github.com/x/y", "par"
 	return t
+}
+
+func mintParent(t *testing.T, s *postgres.Store, now time.Time) {
+	t.Helper()
+	if err := s.CreateToken(ctx, tok("par", "h-par", now)); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func rawCount(t *testing.T, dsn, q string, args ...any) int {
@@ -39,12 +46,13 @@ func TestTokenMigrationSchema(t *testing.T) {
 		t.Fatal(err)
 	}
 	for q, want := range map[string]int{
-		`select count(*) from information_schema.columns where table_name='tokens' and column_name in ('repo_key','parent_token_id') and is_nullable='YES'`:                                       2,
-		`select count(*) from information_schema.columns where table_name='tokens' and column_name='expires_at' and is_nullable='NO'`:                                                             1,
-		`select count(*) from pg_indexes where indexname in ('tokens_parent_idx','tokens_relay_live_idx') and indexdef like '%parent_token_id%' or indexdef like '%UNIQUE%repo_key IS NOT NULL%'`: 2,
-		`select count(*) from information_schema.columns where table_name='invites'`:                                                                                                              11,
-		`select count(*) from pg_indexes where tablename='invites' and indexdef like '%UNIQUE%code_hash%'`:                                                                                        1,
-		`select count(*) from pg_constraint where conrelid='tokens'::regclass and contype='f' and confrelid='tokens'::regclass`:                                                                   1,
+		`select count(*) from information_schema.columns where table_name='tokens' and column_name in ('repo_key','parent_token_id') and is_nullable='YES'`:                                                                                                 2,
+		`select count(*) from information_schema.columns where table_name='tokens' and column_name='expires_at' and is_nullable='NO'`:                                                                                                                       1,
+		`select count(*) from pg_indexes where indexname='tokens_parent_idx' and indexdef like '%(parent_token_id)'`:                                                                                                                                        1,
+		`select count(*) from pg_indexes where indexname='tokens_relay_live_idx' and indexdef = 'CREATE UNIQUE INDEX tokens_relay_live_idx ON public.tokens USING btree (realm_id, subject, name) WHERE ((revoked_at IS NULL) AND (repo_key IS NOT NULL))'`: 1,
+		`select count(*) from information_schema.columns where table_name='invites'`:                                                                                                                                                                        11,
+		`select count(*) from pg_indexes where tablename='invites' and indexdef like '%UNIQUE%code_hash%'`:                                                                                                                                                  1,
+		`select count(*) from pg_constraint where conrelid='tokens'::regclass and contype='f' and confrelid='tokens'::regclass`:                                                                                                                             1,
 	} {
 		if got := rawCount(t, dsn, q); got != want {
 			t.Errorf("%s: got %d want %d", q, got, want)
@@ -98,6 +106,7 @@ func TestTokenRevokeCascadesToChildren(t *testing.T) {
 func TestTokenMintRelayReplaces(t *testing.T) {
 	s := pgtest.New(t)
 	now := time.Now().UTC().Truncate(time.Microsecond)
+	mintParent(t, s, now)
 	for _, id := range []string{"a", "b"} {
 		if err := s.MintRelayToken(ctx, 1, relayTok(id, now)); err != nil {
 			t.Fatal(err)
@@ -117,6 +126,7 @@ func TestTokenMintRelayConcurrent(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC().Truncate(time.Microsecond)
+	mintParent(t, s, now)
 	var wg sync.WaitGroup
 	errs := make(chan error, 20)
 	for i := range 20 {
@@ -133,7 +143,7 @@ func TestTokenMintRelayConcurrent(t *testing.T) {
 			t.Errorf("mint: %v", err)
 		}
 	}
-	if n := rawCount(t, dsn, `select count(*) from tokens where revoked_at is null`); n != 1 {
+	if n := rawCount(t, dsn, `select count(*) from tokens where revoked_at is null and parent_token_id is not null`); n != 1 {
 		t.Fatalf("%d live tokens", n)
 	}
 }
@@ -141,6 +151,7 @@ func TestTokenMintRelayConcurrent(t *testing.T) {
 func TestRelayTokenLookup(t *testing.T) {
 	s := pgtest.New(t)
 	now := time.Now().UTC().Truncate(time.Microsecond)
+	mintParent(t, s, now)
 	if err := s.MintRelayToken(ctx, 1, relayTok("r", now)); err != nil {
 		t.Fatal(err)
 	}
@@ -154,6 +165,87 @@ func TestRelayTokenLookup(t *testing.T) {
 	for _, id := range []string{"plain", "nope"} {
 		if _, err := s.RelayToken(ctx, 1, id); !errors.Is(err, postgres.ErrNotFound) {
 			t.Errorf("%s: %v", id, err)
+		}
+	}
+}
+
+func TestTokenMintRelayParentGuards(t *testing.T) {
+	dsn := pgtest.DSN(t)
+	s := pgtest.Open(t, dsn)
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	mintParent(t, s, now)
+	if err := s.MintRelayToken(ctx, 1, relayTok("live", now)); err != nil {
+		t.Fatal(err)
+	}
+	noParent := relayTok("np", now)
+	noParent.ParentTokenID = ""
+	if err := s.MintRelayToken(ctx, 1, noParent); err == nil {
+		t.Fatal("empty parent accepted")
+	}
+	// Expired parent: mint after its expires_at.
+	if err := s.MintRelayToken(ctx, 1, relayTok("late", now.Add(2*time.Hour))); !errors.Is(err, postgres.ErrParentRevoked) {
+		t.Fatalf("expired parent: %v", err)
+	}
+	if err := s.RevokeToken(ctx, 1, "par", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MintRelayToken(ctx, 1, relayTok("after", now)); !errors.Is(err, postgres.ErrParentRevoked) {
+		t.Fatalf("revoked parent: %v", err)
+	}
+	if n := rawCount(t, dsn, `select count(*) from tokens where id in ('np','late','after')`); n != 0 {
+		t.Fatalf("%d rows inserted", n)
+	}
+}
+
+func TestTokenMintRelayExpiredParentRevokesNothing(t *testing.T) {
+	dsn := pgtest.DSN(t)
+	s := pgtest.Open(t, dsn)
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	mintParent(t, s, now)
+	if err := s.MintRelayToken(ctx, 1, relayTok("live", now)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MintRelayToken(ctx, 1, relayTok("late", now.Add(2*time.Hour))); !errors.Is(err, postgres.ErrParentRevoked) {
+		t.Fatalf("got %v", err)
+	}
+	if n := rawCount(t, dsn, `select count(*) from tokens where id='live' and revoked_at is null`); n != 1 {
+		t.Fatal("existing token was revoked")
+	}
+}
+
+func TestTokenMintRelayRevokeRace(t *testing.T) {
+	dsn := pgtest.DSN(t)
+	s := pgtest.Open(t, dsn)
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	for i := range 20 {
+		pid := fmt.Sprint("par", i)
+		p := tok(pid, "h-"+pid, now)
+		if err := s.CreateToken(ctx, p); err != nil {
+			t.Fatal(err)
+		}
+		m := relayTok(fmt.Sprint("m", i), now)
+		m.ParentTokenID = pid
+		var wg sync.WaitGroup
+		var mintErr, revErr error
+		wg.Add(2)
+		go func() { defer wg.Done(); mintErr = s.MintRelayToken(ctx, 1, m) }()
+		go func() { defer wg.Done(); revErr = s.RevokeToken(ctx, 1, pid, now) }()
+		wg.Wait()
+		if revErr != nil || (mintErr != nil && !errors.Is(mintErr, postgres.ErrParentRevoked)) {
+			t.Fatalf("round %d: mint %v revoke %v", i, mintErr, revErr)
+		}
+		if n := rawCount(t, dsn, `select count(*) from tokens c join tokens p on c.parent_token_id=p.id
+			where p.id=$1 and p.revoked_at is not null and c.revoked_at is null`, pid); n != 0 {
+			t.Fatalf("round %d: live child under revoked parent", i)
 		}
 	}
 }
