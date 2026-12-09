@@ -1,0 +1,547 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/AindriuB/rig-hq/internal/relay/install"
+	"github.com/AindriuB/rig-hq/internal/relay/onboard"
+	"github.com/AindriuB/rig-hq/internal/relay/relayconf"
+	"github.com/AindriuB/rig-hq/internal/relay/secret"
+)
+
+const testInviteCode = "rhqi_ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+func (e *ienv) invite(team string) string {
+	e.hq.mu.Lock()
+	e.hq.redeem[testInviteCode] = team
+	e.hq.mu.Unlock()
+	return e.server + "#" + testInviteCode
+}
+
+func (e *ienv) installJSON(stdin string, extra ...string) (int, onboard.Report, string, string) {
+	e.t.Helper()
+	args := append([]string{"install", "--json", "--repo", e.repo, "--rig", filepath.Join(e.bin, "rig")}, e.flags()...)
+	code, out, errOut := e.run(stdin, append(args, extra...)...)
+	var r onboard.Report
+	if err := json.Unmarshal([]byte(out), &r); err != nil {
+		e.t.Fatalf("stdout is not one report: %v\n%q\nstderr %s", err, out, errOut)
+	}
+	return code, r, out, errOut
+}
+
+func (e *ienv) statusJSON() (int, onboard.Report, string, string) {
+	e.t.Helper()
+	args := append([]string{"status", "--json", "--repo", e.repo, "--rig", filepath.Join(e.bin, "rig")}, e.flags()...)
+	code, out, errOut := e.run("", args...)
+	var r onboard.Report
+	if err := json.Unmarshal([]byte(out), &r); err != nil {
+		e.t.Fatalf("stdout is not one report: %v\n%q\nstderr %s", err, out, errOut)
+	}
+	return code, r, out, errOut
+}
+
+func (e *ienv) saved() relayconf.Saved {
+	e.t.Helper()
+	s, err := relayconf.ReadSaved(filepath.Join(e.cfgDir, "config.json"), "")
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return s
+}
+
+// cloneID is the one clone record install saved.
+func (e *ienv) cloneID() string {
+	e.t.Helper()
+	for id := range e.saved().Clones {
+		return id
+	}
+	e.t.Fatal("no clone record")
+	return ""
+}
+
+func (e *ienv) cred(account string) (credential, error) {
+	return readCredential(context.Background(), secret.File(e.store), account)
+}
+
+func (e *ienv) svcAccount() string { return svcAccount(e.server, e.cloneID()) }
+
+func TestOnboardInviteInstall(t *testing.T) { // AC1
+	e := newIenv(t)
+	code, r, _, errOut := e.installJSON(e.invite("t1")+"\n", "--invite", "-")
+	if code != 0 || r.State != "ready" {
+		t.Fatalf("exit %d state %q: %s", code, r.State, errOut)
+	}
+	dev, err := e.cred(e.server)
+	if err != nil || dev.Token != "dev-from-invite" || dev.ExpiresAt.IsZero() {
+		t.Errorf("developer credential %+v %v", dev, err)
+	}
+	s := e.saved()
+	if s.Server != e.server || s.Team != "t1" {
+		t.Errorf("saved server/team %q %q", s.Server, s.Team)
+	}
+	id := e.cloneID()
+	svc, err := e.cred("svc:" + id + "@" + e.server)
+	if err != nil || svc.Token != "svc-secret-1" || svc.ID != "tok-id-1" || svc.ExpiresAt.IsZero() {
+		t.Errorf("service credential %+v %v", svc, err)
+	}
+	if s.Clones[id].ServiceTokenID != "tok-id-1" {
+		t.Errorf("record %+v", s.Clones[id])
+	}
+	if p := e.hq.paths(); !strings.Contains(p, "POST /v1/invites/redeem") || !strings.Contains(p, "POST /v1/repo-registrations") || !strings.Contains(p, "POST /v1/relay-tokens") {
+		t.Errorf("requests %s", p)
+	}
+	if len(e.hq.ingest) == 0 || e.hq.ingest[0] != "svc-secret-1" {
+		t.Errorf("sync did not use the service token: %v", e.hq.ingest)
+	}
+	b, err := os.ReadFile(e.unit(".service"))
+	if err != nil || !strings.Contains(string(b), `"--credential" "svc:`+id+`@`+e.server+`"`) {
+		t.Errorf("unit %v:\n%s", err, b)
+	}
+}
+
+func TestOnboardInviteFromEnv(t *testing.T) { // AC1
+	e := newIenv(t)
+	t.Setenv("RIGHQ_RELAY_INVITE", e.invite("t1"))
+	if code, r, _, errOut := e.installJSON(""); code != 0 || r.State != "ready" {
+		t.Fatalf("exit %d state %q: %s", code, r.State, errOut)
+	}
+}
+
+func TestOnboardTeamPrecedence(t *testing.T) { // AC2
+	e := newIenv(t)
+	e.login()
+	e.hq.teams = []string{"t1", "t2"}
+	code, _, errOut := e.install()
+	if code != 2 || !strings.Contains(errOut, "t1") || !strings.Contains(errOut, "t2") || !strings.Contains(errOut, "--team") {
+		t.Fatalf("exit %d: %s", code, errOut)
+	}
+	e.noUnits()
+	// The invite's team beats the only team... here two teams, invite names t2.
+	if err := os.Remove(e.store); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, errOut := e.installJSON2(e.invite("t2"), "--invite", "-"); code != 0 {
+		t.Fatalf("invite: exit %d: %s", code, errOut)
+	}
+	if got := e.saved().Clones[e.cloneID()].Team; got != "t2" {
+		t.Fatalf("invite team: record has %q", got)
+	}
+	// The clone record beats the invite's team.
+	if code, _, errOut := e.install(); code != 0 {
+		t.Fatalf("record: exit %d: %s", code, errOut)
+	}
+	if got := e.saved().Clones[e.cloneID()].Team; got != "t2" {
+		t.Fatalf("record team: %q", got)
+	}
+	// --team beats the record.
+	if code, _, errOut := e.install("--team", "t1"); code != 0 {
+		t.Fatalf("flag: exit %d: %s", code, errOut)
+	}
+	if got := e.saved().Clones[e.cloneID()].Team; got != "t1" {
+		t.Fatalf("flag team: %q", got)
+	}
+}
+
+func (e *ienv) installJSON2(stdin string, extra ...string) (int, string, string) {
+	args := append([]string{"install", "--repo", e.repo, "--rig", filepath.Join(e.bin, "rig")}, e.flags()...)
+	return e.run(stdin+"\n", append(args, extra...)...)
+}
+
+func TestOnboardOnlyTeam(t *testing.T) { // AC2
+	e := newIenv(t)
+	e.login()
+	if code, _, errOut := e.install(); code != 0 {
+		t.Fatalf("exit %d: %s", code, errOut)
+	}
+	if got := e.saved().Clones[e.cloneID()].Team; got != "t1" {
+		t.Fatalf("team %q", got)
+	}
+}
+
+func TestOnboardRemote(t *testing.T) { // AC3
+	e := newIenv(t)
+	e.login()
+	gitBin, _ := exec.LookPath("git")
+	for _, a := range [][]string{{"remote", "rename", "origin", "up"}, {"remote", "add", "other", "git@github.com:Org/Other.git"}} {
+		if out, err := exec.Command(gitBin, append([]string{"-C", e.repo}, a...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", a, err, out)
+		}
+	}
+	code, _, errOut := e.install()
+	if code != 2 || !strings.Contains(errOut, "--remote") {
+		t.Fatalf("exit %d: %s", code, errOut)
+	}
+	if code, _, errOut := e.install("--remote", "up"); code != 0 {
+		t.Fatalf("exit %d: %s", code, errOut)
+	}
+	if got := e.saved().Clones[e.cloneID()].Remote; got != "up" {
+		t.Fatalf("saved remote %q", got)
+	}
+	if code, _, errOut := e.install(); code != 0 {
+		t.Fatalf("rerun without --remote: exit %d: %s", code, errOut)
+	}
+}
+
+func TestOnboardRegistersAndJoins(t *testing.T) { // AC4
+	e := newIenv(t)
+	e.login()
+	code, r, _, errOut := e.installJSON("", "--team", "other")
+	if code != 3 || r.State != "approval_required" {
+		t.Fatalf("exit %d state %q: %s", code, r.State, errOut)
+	}
+	if len(e.hq.calls("POST", "/v1/repo-registrations")) != 1 || len(e.hq.calls("POST", "/v1/join-requests")) != 1 {
+		t.Errorf("requests %s", e.hq.paths())
+	}
+}
+
+func TestOnboardMintRefused(t *testing.T) { // AC4
+	e := newIenv(t)
+	e.login()
+	e.hq.mintRefused = true
+	code, r, _, errOut := e.installJSON("")
+	if code == 0 || r.State == "ready" {
+		t.Fatalf("exit %d state %q: %s", code, r.State, errOut)
+	}
+	want := onboard.Derive(onboard.Facts{Cred: onboard.CredOK, MintRefused: true, Command: onboard.CmdInstall}).State
+	if r.State != want {
+		t.Errorf("state %q want %q", r.State, want)
+	}
+	e.noUnits()
+}
+
+func TestOnboardServiceTokenStoreFailure(t *testing.T) { // AC5
+	e := newIenv(t)
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	e.store = filepath.Join(dir, "creds.json")
+	e.login()
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(dir, 0o700)
+	if f, err := os.CreateTemp(dir, "x"); err == nil {
+		f.Close()
+		t.Skip("store directory stays writable")
+	}
+	code, _, errOut := e.install()
+	if code != 1 {
+		t.Fatalf("exit %d: %s", code, errOut)
+	}
+	del := e.hq.calls("DELETE", "/v1/relay-tokens/tok-id-1")
+	if len(del) != 1 || del[0].Token != "svc-secret-1" {
+		t.Errorf("revoke calls %+v", del)
+	}
+	e.noUnits()
+}
+
+func TestOnboardSyncFailure(t *testing.T) { // AC5
+	e := newIenv(t)
+	e.login()
+	e.write(filepath.Join(e.bin, "rig"), "#!/bin/sh\ncase \"$1\" in\nworkflow) echo '{\"workflow\":{\"name\":\"kit-loop\",\"version\":3}}';;\nevents) exit 1;;\nesac\nexit 0\n")
+	code, r, _, _ := e.installJSON("")
+	if code != 5 || r.State != "sync_failed" {
+		t.Fatalf("exit %d state %q", code, r.State)
+	}
+	if _, err := os.Stat(e.unit(".service")); err != nil {
+		t.Errorf("unit not written: %v", err)
+	}
+}
+
+func TestOnboardRerunRenews(t *testing.T) { // AC6
+	e := newIenv(t)
+	e.login()
+	if code, _, errOut := e.install(); code != 0 {
+		t.Fatalf("%d %s", code, errOut)
+	}
+	if err := os.WriteFile(e.calls, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, errOut := e.install(); code != 0 {
+		t.Fatalf("%d %s", code, errOut)
+	}
+	if got := e.systemctlCalls(); len(got) == 0 || got[0] != "systemctl --user stop rig-relay-"+e.id()+".service" {
+		t.Errorf("stop does not come first: %v", got)
+	}
+	svc, err := e.cred(e.svcAccount())
+	if err != nil || svc.ID != "tok-id-2" {
+		t.Errorf("service token not renewed: %+v %v", svc, err)
+	}
+	dev, err := e.cred(e.server)
+	if err != nil || dev.Token != "tok" {
+		t.Errorf("developer credential changed: %+v %v", dev, err)
+	}
+}
+
+func TestOnboardMovedClone(t *testing.T) { // AC6
+	e := newIenv(t)
+	e.login()
+	if code, _, errOut := e.install(); code != 0 {
+		t.Fatalf("%d %s", code, errOut)
+	}
+	old := filepath.Join(t.TempDir(), "old-clone")
+	if err := os.MkdirAll(old, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	canon, _ := install.CanonicalRepo(old)
+	id := e.cloneID()
+	err := relayconf.UpdateSaved(filepath.Join(e.cfgDir, "config.json"), "", func(s *relayconf.Saved) error {
+		r := s.Clones[id]
+		r.Path, r.ServiceID = canon, install.ID(canon)
+		s.Clones[id] = r
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldUnit := filepath.Join(e.home, ".config", "systemd", "user", "rig-relay-"+install.ID(canon)+".service")
+	if err := os.WriteFile(oldUnit, []byte("[Service]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, errOut := e.install(); code != 0 {
+		t.Fatalf("%d %s", code, errOut)
+	}
+	if _, err := os.Stat(oldUnit); err == nil {
+		t.Error("old unit not uninstalled")
+	}
+	if got := e.saved().Clones[id]; got.Path == canon {
+		t.Errorf("record still names the old path: %+v", got)
+	}
+}
+
+func TestOnboardSignInRequired(t *testing.T) { // AC7
+	expired, _ := json.Marshal(credential{Kind: "bearer", Token: "tok", ExpiresAt: time.Now().Add(-time.Hour)})
+	cases := []struct {
+		name  string
+		setup func(e *ienv)
+	}{
+		{"missing", func(e *ienv) {}},
+		{"expired", func(e *ienv) {
+			if err := secret.File(e.store).Set(context.Background(), e.server, string(expired)); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"rejected", func(e *ienv) { e.login(); delete(e.hq.devTokens, "tok") }},
+		{"no rig.read", func(e *ienv) { e.login(); e.hq.scopes = []string{"rig.repos:register"} }},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			e := newIenv(t)
+			c.setup(e)
+			code, r, _, _ := e.installJSON("")
+			if code != 4 || r.State != "sign_in_required" {
+				t.Fatalf("exit %d state %q", code, r.State)
+			}
+			e.noUnits()
+		})
+	}
+}
+
+func TestOnboardStatusNotInstalled(t *testing.T) { // AC8
+	e := newIenv(t)
+	e.login()
+	code, r, _, _ := e.statusJSON()
+	if code != 7 || r.State != "not_installed" {
+		t.Fatalf("exit %d state %q", code, r.State)
+	}
+	if r.Server != e.server || r.Repo == "" || r.Credential.State != "present" || r.Subject != "dev@example.com" || r.Team != "t1" {
+		t.Errorf("report not filled: %+v", r)
+	}
+	e.noUnits()
+	if _, err := os.Stat(filepath.Join(e.cfgDir, "config.json")); err == nil {
+		t.Error("status wrote the config")
+	}
+	if len(e.hq.calls("POST", "/")) != 0 || len(e.hq.calls("DELETE", "/")) != 0 {
+		t.Errorf("status changed HQ: %s", e.hq.paths())
+	}
+}
+
+func TestOnboardStatusReady(t *testing.T) { // AC8
+	e := newIenv(t)
+	e.login()
+	if code, _, _, errOut := e.installJSON(""); code != 0 {
+		t.Fatalf("install %d %s", code, errOut)
+	}
+	before, _ := os.ReadFile(filepath.Join(e.cfgDir, "config.json"))
+	ingests := len(e.hq.ingest)
+	code, r, _, _ := e.statusJSON()
+	if code != 0 || r.State != "ready" || !r.ServiceToken.Present || !r.Service.Installed || r.LastAck == nil {
+		t.Fatalf("exit %d report %+v", code, r)
+	}
+	after, _ := os.ReadFile(filepath.Join(e.cfgDir, "config.json"))
+	if string(before) != string(after) || len(e.hq.ingest) != ingests {
+		t.Error("status wrote or synced")
+	}
+}
+
+func TestOnboardUninstallRevokes(t *testing.T) { // AC9
+	e := newIenv(t)
+	e.login()
+	if code, _, errOut := e.install(); code != 0 {
+		t.Fatalf("%d %s", code, errOut)
+	}
+	id, acct := e.cloneID(), e.svcAccount()
+	if code, _, errOut := e.run("", "uninstall", "--repo", e.repo, "--server", e.server, "--config", filepath.Join(e.cfgDir, "config.json"), "--store", "file", "--store-file", e.store); code != 0 {
+		t.Fatalf("exit %d: %s", code, errOut)
+	}
+	del := e.hq.calls("DELETE", "/v1/relay-tokens/tok-id-1")
+	if len(del) != 1 || del[0].Token != "svc-secret-1" {
+		t.Errorf("revoke %+v", del)
+	}
+	if _, err := e.cred(acct); err == nil {
+		t.Error("service token entry remains")
+	}
+	if e.saved().Clones[id].ServiceTokenID != "" {
+		t.Error("token id remains in the record")
+	}
+	if dev, err := e.cred(e.server); err != nil || dev.Token != "tok" {
+		t.Errorf("developer credential: %+v %v", dev, err)
+	}
+	if _, err := os.Stat(e.unit(".service")); err == nil {
+		t.Error("unit remains")
+	}
+}
+
+func (e *ienv) uninstall() (int, string, string) {
+	return e.run("", "uninstall", "--repo", e.repo, "--server", e.server, "--config", filepath.Join(e.cfgDir, "config.json"), "--store", "file", "--store-file", e.store)
+}
+
+func TestOnboardUninstallFallsBack(t *testing.T) { // AC9
+	e := newIenv(t)
+	e.login()
+	if code, _, errOut := e.install(); code != 0 {
+		t.Fatalf("%d %s", code, errOut)
+	}
+	e.hq.denySvcAuth = true
+	if code, _, errOut := e.uninstall(); code != 0 {
+		t.Fatalf("exit %d: %s", code, errOut)
+	}
+	del := e.hq.calls("DELETE", "/v1/relay-tokens/tok-id-1")
+	if len(del) != 2 || del[1].Token != "tok" {
+		t.Errorf("revoke calls %+v", del)
+	}
+}
+
+func TestOnboardUninstallUnreachable(t *testing.T) { // AC9
+	e := newIenv(t)
+	e.login()
+	if code, _, errOut := e.install(); code != 0 {
+		t.Fatalf("%d %s", code, errOut)
+	}
+	id, acct := e.cloneID(), e.svcAccount()
+	e.hq.down = true
+	code, _, errOut := e.uninstall()
+	if code != 1 || !strings.Contains(errOut, "tok-id-1") || !strings.Contains(errOut, "rig-hq admin token revoke tok-id-1") {
+		t.Fatalf("exit %d: %s", code, errOut)
+	}
+	if _, err := e.cred(acct); err != nil {
+		t.Errorf("service token entry gone: %v", err)
+	}
+	if e.saved().Clones[id].ServiceTokenID != "tok-id-1" {
+		t.Error("token id dropped")
+	}
+	if _, err := os.Stat(e.unit(".service")); err == nil {
+		t.Error("unit remains")
+	}
+}
+
+func TestOnboardNoSecretsInOutput(t *testing.T) { // AC10
+	e := newIenv(t)
+	secrets := []string{testInviteCode, "dev-from-invite", "svc-secret-1", "tok"}
+	for _, s := range append([]string(nil), secrets...) {
+		sum := sha256.Sum256([]byte(s))
+		secrets = append(secrets, hex.EncodeToString(sum[:]))
+	}
+	var all []string
+	collect := func(parts ...string) { all = append(all, parts...) }
+	_, _, out, errOut := e.installJSON(e.invite("t1")+"\n", "--invite", "-")
+	collect(out, errOut)
+	_, out2, err2 := e.install()
+	collect(out2, err2)
+	_, _, out3, err3 := e.statusJSON()
+	collect(out3, err3)
+	_, out4, err4 := e.uninstall()
+	collect(out4, err4)
+	// A failed run and an unreachable uninstall.
+	e2 := newIenv(t)
+	e2.hq.mintErr = 500
+	e2.hq.redeem[testInviteCode] = "t1"
+	_, out5, err5 := e2.installJSON2(e2.server+"#"+testInviteCode, "--invite", "-")
+	collect(out5, err5)
+	e3 := newIenv(t)
+	e3.login()
+	e3.hq.mintRefused = true
+	_, _, out6, err6 := e3.installJSON("")
+	collect(out6, err6)
+	e.hq.down = true
+	_, out7, err7 := e.uninstall()
+	collect(out7, err7)
+	// Sign-in required.
+	e4 := newIenv(t)
+	_, _, out8, err8 := e4.installJSON("")
+	collect(out8, err8)
+	joined := strings.Join(all, "\n")
+	for _, s := range secrets {
+		if strings.Contains(joined, s) && s != "tok" {
+			t.Errorf("output contains %q", s)
+		}
+	}
+	// "tok" is a substring of ordinary words, so check its quoted forms only.
+	for _, f := range []string{`"tok"`, "Bearer tok", "token=tok"} {
+		if strings.Contains(joined, f) {
+			t.Errorf("output contains %q", f)
+		}
+	}
+}
+
+func TestOnboardRunCredential(t *testing.T) { // AC11
+	e := newIenv(t)
+	e.login()
+	if code, _, errOut := e.install(); code != 0 {
+		t.Fatalf("%d %s", code, errOut)
+	}
+	acct := e.svcAccount()
+	before := len(e.hq.ingest)
+	args := append([]string{"run", "--once", "--repo", e.repo, "--rig", filepath.Join(e.bin, "rig"), "--credential", acct, "--from-start"}, e.flags()...)
+	if code, _, errOut := e.run("", args...); code != 0 {
+		t.Fatalf("exit %d: %s", code, errOut)
+	}
+	if len(e.hq.ingest) <= before || e.hq.ingest[len(e.hq.ingest)-1] != "svc-secret-1" {
+		t.Errorf("ingest tokens %v", e.hq.ingest)
+	}
+	// Without --credential the developer credential is used.
+	args = append([]string{"run", "--once", "--repo", e.repo, "--rig", filepath.Join(e.bin, "rig"), "--from-start"}, e.flags()...)
+	if code, _, errOut := e.run("", args...); code != 0 {
+		t.Fatalf("exit %d: %s", code, errOut)
+	}
+	if got := e.hq.ingest[len(e.hq.ingest)-1]; got != "tok" {
+		t.Errorf("default run used %q", got)
+	}
+}
+
+func TestOnboardOIDCSkipsServiceToken(t *testing.T) { // spec "OIDC mode"
+	e := newIenv(t)
+	e.login()
+	e.hq.mode = "oidc"
+	code, r, _, errOut := e.installJSON("")
+	if code != 0 || r.State != "ready" {
+		t.Fatalf("exit %d state %q: %s", code, r.State, errOut)
+	}
+	if len(e.hq.calls("POST", "/v1/relay-tokens")) != 0 {
+		t.Error("minted a service token in OIDC mode")
+	}
+	b, _ := os.ReadFile(e.unit(".service"))
+	if strings.Contains(string(b), "--credential") {
+		t.Errorf("unit names a credential:\n%s", b)
+	}
+}

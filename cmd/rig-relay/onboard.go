@@ -45,7 +45,7 @@ func configPath(c common) (string, error) {
 	return canonicalPath(p)
 }
 
-func svcAccount(server, cloneID string) string { return server + "#svc:" + cloneID }
+func svcAccount(server, cloneID string) string { return "svc:" + cloneID + "@" + server }
 
 func hqClient(server string, tok func(context.Context) (string, error)) *onboard.Client {
 	return &onboard.Client{Server: server, HTTP: &http.Client{Timeout: 30 * time.Second}, Token: tok}

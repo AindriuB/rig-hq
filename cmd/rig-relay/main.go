@@ -277,7 +277,7 @@ func openStore(cfg relayconf.Config) (secret.Store, error) {
 }
 
 // credential is the JSON stored under an account: the normalised server URL for
-// the developer credential, "<server>#svc:<clone-id>" for a service token.
+// the developer credential, "svc:<clone-id>@<server>" for a service token.
 type credential struct {
 	Kind      string    `json:"kind"`
 	Token     string    `json:"token,omitempty"`
