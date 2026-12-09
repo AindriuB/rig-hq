@@ -145,3 +145,48 @@ func TestJoinRequestAfterReject(t *testing.T) {
 		t.Fatalf("re-request: %+v %v", j2, err)
 	}
 }
+
+// A pending request decided between RequestJoin's insert and read still
+// succeeds: member once approved, pending again once rejected.
+func TestJoinRequestRaceDecided(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		decide func(*postgres.Store) error
+		want   string
+	}{
+		{"approved", func(s *postgres.Store) error {
+			_, err := s.ApproveJoinRequest(ctx, 1, "a", "bob", "admin")
+			return err
+		}, "member"},
+		{"rejected", func(s *postgres.Store) error {
+			_, err := s.RejectJoinRequest(ctx, 1, "a", "bob", "admin")
+			return err
+		}, "pending"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s, dsn, _ := regSetupDSN(t)
+			if _, err := s.RequestJoin(ctx, 1, postgres.JoinInput{Team: "a", Subject: "bob"}); err != nil {
+				t.Fatal(err)
+			}
+			release := raceGate(t, dsn, "team_join_requests")
+			type res struct {
+				j   postgres.JoinRequest
+				err error
+			}
+			done := make(chan res, 1)
+			go func() {
+				j, err := s.RequestJoin(ctx, 1, postgres.JoinInput{Team: "a", Subject: "bob"})
+				done <- res{j, err}
+			}()
+			waitBlocked(t, dsn, "team_join_requests")
+			if err := c.decide(s); err != nil {
+				t.Fatal(err)
+			}
+			release()
+			got := <-done
+			if got.err != nil || got.j.Outcome != c.want {
+				t.Fatalf("%+v %v", got.j, got.err)
+			}
+		})
+	}
+}
