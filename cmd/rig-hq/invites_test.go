@@ -88,8 +88,8 @@ func TestInviteCreateURLAndInputs(t *testing.T) {
 	if c, _, e := inviteRun(t, dsn, nil, "team", "invite", "t", "--subject", "s"); c != 2 || !strings.Contains(e, "RIGHQ_PUBLIC_URL") || !strings.Contains(e, "--public-url") {
 		t.Fatalf("no url: %d %q", c, e)
 	}
-	if c, _, e := inviteRun(t, dsn, nil, "team", "invite", "t", "--subject", "s", "--public-url", "http://127.0.0.1:8080"); c != 0 {
-		t.Fatalf("loopback http: %d %q", c, e)
+	if c, o, e := inviteRun(t, dsn, nil, "team", "invite", "t", "--subject", "s", "--public-url", "http://127.0.0.1:8080"); c != 0 || !strings.HasPrefix(o, "http://127.0.0.1:8080#rhqi_") {
+		t.Fatalf("loopback http: %d %q %q", c, o, e)
 	}
 	for _, u := range []string{"http://127.0.0.2:8080", "http://LOCALHOST:8080", "http://[::1]:8080"} {
 		if c, _, e := inviteRun(t, dsn, nil, "team", "invite", "t", "--subject", "s", "--public-url", u); c != 0 {
@@ -104,6 +104,9 @@ func TestInviteCreateURLAndInputs(t *testing.T) {
 	}
 	if c, _, _ := inviteRun(t, dsn, map[string]string{"RIGHQ_PUBLIC_URL": "http://example.com"}, "team", "invite", "t", "--subject", "s"); c != 2 {
 		t.Fatalf("env http: %d", c)
+	}
+	if c, out, _ := inviteRun(t, dsn, map[string]string{"RIGHQ_PUBLIC_URL": "https://u:p@h"}, "team", "invite", "t", "--subject", "s"); c != 2 || out != "" {
+		t.Fatalf("env userinfo: %d %q", c, out)
 	}
 	if c, _, _ := inviteRun(t, dsn, nil, "team", "invite", "nope", "--subject", "s", "--public-url", "https://h"); c != 1 {
 		t.Fatalf("unknown team: %d", c)
