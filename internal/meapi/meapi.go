@@ -56,6 +56,11 @@ func nz(s []string) []string {
 }
 
 func (h *handler) me(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.FromContext(r.Context())
+	if p.Subject == "" { // an empty subject would list every subject's join requests
+		httpx.Problem(w, http.StatusForbidden, "INVALID_PRINCIPAL", "principal subject is not usable", nil)
+		return
+	}
 	q, ok := httpx.Query(w, r, "repo")
 	if !ok {
 		return
@@ -67,7 +72,6 @@ func (h *handler) me(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	p, _ := auth.FromContext(r.Context())
 	ctx := r.Context()
 	sc, err := access.Resolve(ctx, h.d.Store.TeamsOf, p)
 	if err != nil {
@@ -85,13 +89,10 @@ func (h *handler) me(w http.ResponseWriter, r *http.Request) {
 		httpx.StoreError(w, h.d.Log, err)
 		return
 	}
-	jr := make([]map[string]any, 0, len(pend))
+	jr := make([]map[string]any, 0, len(pend)) // the store returns them ordered by team
 	for _, j := range pend {
 		jr = append(jr, map[string]any{"id": j.ID, "team": j.Team, "requested_at": j.RequestedAt})
 	}
-	slices.SortStableFunc(jr, func(a, b map[string]any) int {
-		return compareStr(a["team"].(string), b["team"].(string))
-	})
 	out := map[string]any{
 		"subject": p.Subject, "realm": p.RealmID, "mode": p.Mode,
 		"scopes": nz(slices.Sorted(slices.Values(p.Scopes))), "teams": teams, "join_requests": jr,
@@ -111,23 +112,13 @@ func (h *handler) me(w http.ResponseWriter, r *http.Request) {
 	httpx.JSON(w, http.StatusOK, out)
 }
 
-func compareStr(a, b string) int {
-	switch {
-	case a < b:
-		return -1
-	case a > b:
-		return 1
-	}
-	return 0
-}
-
 type regBody struct {
 	Repo string `json:"repo"`
 	Team string `json:"team"`
 }
 
-func invalid(w http.ResponseWriter, detail string) {
-	httpx.Problem(w, http.StatusUnprocessableEntity, "INVALID_REGISTRATION", detail, nil)
+func invalid(w http.ResponseWriter, detail string, ext map[string]any) {
+	httpx.Problem(w, http.StatusUnprocessableEntity, "INVALID_REGISTRATION", detail, ext)
 }
 
 func (h *handler) register(w http.ResponseWriter, r *http.Request) {
@@ -135,18 +126,26 @@ func (h *handler) register(w http.ResponseWriter, r *http.Request) {
 	if err := httpx.DecodeBody(w, r, MaxBody, false, &b); err != nil {
 		switch {
 		case errors.Is(err, httpx.ErrBodyUnreadable):
-			invalid(w, "body unreadable or over 4 KiB")
+			invalid(w, "body unreadable or over 4 KiB", nil)
+		case errors.Is(err, httpx.ErrBodyShape):
+			var ext map[string]any
+			if k, ok := httpx.UnknownKey(err); ok {
+				ext = map[string]any{"field": k}
+			}
+			invalid(w, "body must be one JSON object with only repo and team", ext)
+		case errors.Is(err, httpx.ErrBodyTrailing):
+			invalid(w, "body must be one JSON object with only repo and team", nil)
 		default:
-			invalid(w, "body must be one JSON object with only repo and team")
+			httpx.StoreError(w, h.d.Log, err)
 		}
 		return
 	}
 	if err := repokey.Valid(b.Repo); err != nil {
-		invalid(w, "repo: "+err.Error())
+		invalid(w, "repo: "+err.Error(), nil)
 		return
 	}
 	if err := teamname.Valid(b.Team); err != nil {
-		invalid(w, "team: "+err.Error())
+		invalid(w, "team: "+err.Error(), nil)
 		return
 	}
 	p, _ := auth.FromContext(r.Context())
@@ -172,13 +171,20 @@ func (h *handler) register(w http.ResponseWriter, r *http.Request) {
 		body["id"] = reg.ID
 		body["approve_command"] = "rig-hq admin repo approve " + shQuote(b.Team) + " " + shQuote(b.Repo)
 		httpx.JSON(w, http.StatusAccepted, body)
-	default: // already mapped
+	case postgres.OutcomeAlreadyMapped:
 		body["state"] = postgres.OutcomeMapped
 		httpx.JSON(w, http.StatusOK, body)
+	default:
+		h.d.Log.Error("unknown register outcome", "outcome", reg.Outcome)
+		httpx.Problem(w, http.StatusInternalServerError, "INTERNAL", "internal error", nil)
 	}
 }
 
-// shQuote wraps s in single quotes for a POSIX shell, writing each ' as '\”.
+// shQuote wraps s in single quotes for a POSIX shell. It writes each single
+// quote in s as these four characters (a code block, because gofmt rewrites two
+// quotes in a row in prose):
+//
+//	'\''
 func shQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
