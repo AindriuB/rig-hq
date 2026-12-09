@@ -65,15 +65,22 @@ func timerText(s Spec) string {
 }
 
 func systemctl(ctx context.Context, args ...string) error {
+	_, err := systemctlOutput(ctx, args...)
+	return err
+}
+
+// systemctlOutput returns the combined output even when the command exits
+// non-zero, so callers can read is-active answers.
+func systemctlOutput(ctx context.Context, args ...string) (string, error) {
 	full := append([]string{"--user"}, args...)
 	cmd := exec.CommandContext(ctx, "systemctl", full...)
 	var out bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &out
 	if err := cmd.Run(); err != nil {
 		msg := strings.TrimSpace(out.String())
-		return fmt.Errorf("systemctl %s: %v: %s", strings.Join(full, " "), err, msg)
+		return msg, fmt.Errorf("systemctl %s: %w: %s", strings.Join(full, " "), err, msg)
 	}
-	return nil
+	return strings.TrimSpace(out.String()), nil
 }
 
 func exists(p string) bool {
@@ -85,7 +92,7 @@ func (systemd) Install(ctx context.Context, s Spec, env Env) error {
 	if err := CheckPath(s.Repo); err != nil {
 		return err
 	}
-	for _, v := range []string{s.RigRelay, s.Rig, s.Path, s.Server, s.Config, s.StoreFile, s.Interval, s.Environment} {
+	for _, v := range []string{s.RigRelay, s.Rig, s.Path, s.Server, s.Config, s.StoreFile, s.Interval, s.Environment, s.CredentialAccount} {
 		if err := CheckPath(v); err != nil {
 			return err
 		}
@@ -192,4 +199,51 @@ func (systemd) Uninstall(ctx context.Context, repo string, env Env) error {
 		fmt.Fprintf(env.Stdout, "removed %s\n", u.path)
 	}
 	return systemctl(ctx, "daemon-reload")
+}
+
+func (systemd) Stop(ctx context.Context, repo string, env Env) error {
+	dir, err := unitDir(env)
+	if err != nil {
+		return err
+	}
+	name := "rig-relay-" + ID(repo)
+	for _, u := range []string{".timer", ".service"} {
+		if !exists(filepath.Join(dir, name+u)) {
+			continue
+		}
+		if err := systemctl(ctx, "stop", name+u); err != nil && !unitNotLoaded(err) {
+			return err
+		}
+	}
+	return nil
+}
+
+// unitNotLoaded reports a stop failure that only means the unit was not loaded.
+func unitNotLoaded(err error) bool {
+	m := strings.ToLower(err.Error())
+	return strings.Contains(m, "not loaded") || strings.Contains(m, "not found")
+}
+
+func (systemd) Status(ctx context.Context, repo string, env Env) (Status, error) {
+	dir, err := unitDir(env)
+	if err != nil {
+		return Status{}, err
+	}
+	name := "rig-relay-" + ID(repo)
+	hasSvc, hasTimer := exists(filepath.Join(dir, name+".service")), exists(filepath.Join(dir, name+".timer"))
+	if !hasSvc && !hasTimer {
+		return Status{}, nil
+	}
+	unit := name + ".service"
+	if hasTimer {
+		unit = name + ".timer"
+	}
+	out, err := systemctlOutput(ctx, "is-active", unit)
+	if err != nil {
+		var ee *exec.ExitError
+		if !errors.As(err, &ee) {
+			return Status{}, err
+		}
+	}
+	return Status{Installed: true, Running: out == "active"}, nil
 }

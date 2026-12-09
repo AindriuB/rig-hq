@@ -33,6 +33,8 @@ type Spec struct {
 	// Environment is an explicit label, written as --environment; empty leaves
 	// the hostname default to run.
 	Environment string
+	// CredentialAccount is written as --credential when non-empty.
+	CredentialAccount string
 }
 
 // TimerMode reports whether the relay runs as a timer rather than a loop.
@@ -51,6 +53,20 @@ type Platform interface {
 	Install(ctx context.Context, s Spec, env Env) error
 	Uninstall(ctx context.Context, repo string, env Env) error
 }
+
+// Controller is a Platform that can also stop and inspect the service. The
+// registered launchd and systemd platforms implement it; assert p.(Controller).
+type Controller interface {
+	Platform
+	// Stop stops the clone's service, leaving its unit files. A service that is
+	// not loaded or not installed is nil.
+	Stop(ctx context.Context, repo string, env Env) error
+	// Status reports whether the clone's unit exists and is running.
+	Status(ctx context.Context, repo string, env Env) (Status, error)
+}
+
+// Status is what Platform.Status reports.
+type Status struct{ Installed, Running bool }
 
 var (
 	regMu    sync.Mutex
@@ -157,6 +173,9 @@ func Args(s Spec) []string {
 			a = append(a, kv[0], kv[1])
 		}
 	}
+	if s.CredentialAccount != "" {
+		a = append(a, "--credential", s.CredentialAccount)
+	}
 	return a
 }
 
@@ -182,3 +201,8 @@ func writeFile(path string, data []byte) error {
 	}
 	return os.Rename(tmp.Name(), path)
 }
+
+var (
+	_ Controller = launchd{}
+	_ Controller = systemd{}
+)
