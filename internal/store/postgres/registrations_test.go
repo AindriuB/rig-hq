@@ -75,7 +75,8 @@ func TestRepoRegistrationMemberMaps(t *testing.T) {
 }
 
 // A concurrent mapper that commits between the pre-check and the insert makes
-// the member call already_mapped with no audit row.
+// the member call already_mapped with no audit row. The commit waits until the
+// call is blocked on the mapper's row.
 func TestRepoRegistrationMemberRaceAlreadyMapped(t *testing.T) {
 	s, dsn, count := regSetupDSN(t)
 	c, err := pgx.Connect(ctx, dsn)
@@ -99,7 +100,7 @@ func TestRepoRegistrationMemberRaceAlreadyMapped(t *testing.T) {
 		r, err := s.RegisterRepo(ctx, 1, postgres.RegisterInput{Team: "a", RepoKey: "h/x", Subject: "ann"})
 		done <- res{r, err}
 	}()
-	time.Sleep(500 * time.Millisecond) // let the call reach the blocked insert
+	waitBlocked(t, dsn, "team_repos") // the call is waiting on our uncommitted row
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -253,5 +254,85 @@ func TestRepoRegistrationPendingAndReject(t *testing.T) {
 	}
 	if v, err := s.RepoVisibility(ctx, 1, "h/x", "ann", nil); err != nil || v.State != postgres.VisNotRegistered {
 		t.Fatalf("%+v %v", v, err)
+	}
+}
+
+// waitBlocked polls until a backend whose query mentions frag waits on a lock.
+func waitBlocked(t *testing.T, dsn, frag string) {
+	t.Helper()
+	c, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close(ctx)
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		var n int
+		if err := c.QueryRow(ctx, `select count(*) from pg_stat_activity
+			where datname=current_database() and wait_event_type='Lock'
+			and query like '%'||$1||'%' and pid<>pg_backend_pid()`, frag).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n > 0 {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("no backend blocked on %q", frag)
+}
+
+// raceGate installs a statement-level AFTER INSERT trigger on table that waits
+// for an advisory lock the test holds, and returns the lock's release. The
+// trigger also fires when "on conflict do nothing" inserts no row, which parks
+// the call between its insert and its read.
+func raceGate(t *testing.T, dsn, table string) (release func()) {
+	t.Helper()
+	c, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close(ctx) })
+	for _, q := range []string{
+		`create function race_gate() returns trigger language plpgsql as
+			$$ begin perform pg_advisory_xact_lock(105); return null; end $$`,
+		`create trigger race_gate after insert on ` + table + ` for each statement execute function race_gate()`,
+		`select pg_advisory_lock(105)`,
+	} {
+		if _, err := c.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return func() {
+		if _, err := c.Exec(ctx, `select pg_advisory_unlock(105)`); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// A pending row decided between a non-member's insert and read still yields a
+// pending registration with an ID.
+func TestRepoRegistrationNonMemberRaceDecided(t *testing.T) {
+	s, dsn, _ := regSetupDSN(t)
+	if _, err := s.RegisterRepo(ctx, 1, postgres.RegisterInput{Team: "a", RepoKey: "h/x", Subject: "bob"}); err != nil {
+		t.Fatal(err)
+	}
+	release := raceGate(t, dsn, "repo_registrations")
+	type res struct {
+		r   postgres.Registration
+		err error
+	}
+	done := make(chan res, 1)
+	go func() {
+		r, err := s.RegisterRepo(ctx, 1, postgres.RegisterInput{Team: "a", RepoKey: "h/x", Subject: "cat"})
+		done <- res{r, err}
+	}()
+	waitBlocked(t, dsn, "repo_registrations")
+	if _, err := s.ApproveRegistration(ctx, 1, "a", "h/x", "admin"); err != nil {
+		t.Fatal(err)
+	}
+	release()
+	got := <-done
+	if got.err != nil || got.r.Outcome != postgres.OutcomePending || got.r.ID == 0 {
+		t.Fatalf("%+v %v", got.r, got.err)
 	}
 }
