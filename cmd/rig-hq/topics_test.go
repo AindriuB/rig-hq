@@ -112,7 +112,7 @@ func TestTopicsEmptySegmentRedirects(t *testing.T) {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
-	// net/http answers 301 to GET but 307 to other methods (spec says 301).
+	// AC4: the mux redirects the cleaned path with 307 and writes no row.
 	if resp.StatusCode != 307 || resp.Header.Get("Location") != "/v1/me/topics/a/b" {
 		t.Fatalf("status %d location %q", resp.StatusCode, resp.Header.Get("Location"))
 	}
