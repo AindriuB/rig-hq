@@ -468,8 +468,9 @@ func adminOrg(ctx context.Context, args []string, getenv func(string) string, st
 		if inviteTTL, err = admin.ParseInviteTTL(expires); err != nil {
 			return fail(err)
 		}
-		if !strings.HasPrefix(publicURL, "https://") {
-			fmt.Fprintf(stderr, "rig-hq: warning: public URL %s is not https\n", publicURL)
+		if err := checkPublicURL(publicURL); err != nil {
+			fmt.Fprintf(stderr, "rig-hq: %v\n", err)
+			return 2
 		}
 	}
 	switch name {
@@ -620,4 +621,22 @@ func adminOrg(ctx context.Context, args []string, getenv func(string) string, st
 		return fail(err)
 	}
 	return 0
+}
+
+// checkPublicURL requires an absolute http(s) URL with no query or fragment,
+// and https unless the host is loopback (relayconf refuses other http).
+func checkPublicURL(s string) error {
+	u, err := url.Parse(s)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") ||
+		u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(s, "#") {
+		return errors.New("public URL must be an absolute http or https URL with no query or fragment")
+	}
+	if u.Scheme == "http" {
+		switch u.Hostname() {
+		case "localhost", "127.0.0.1", "::1":
+		default:
+			return errors.New("public URL: http is only allowed for a loopback host")
+		}
+	}
+	return nil
 }
