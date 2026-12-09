@@ -45,7 +45,7 @@ Use SSH remotes instead if you push from this host.
 ## Boundaries that must not be crossed
 
 - rig-hq never writes task state except by folding ingested events with rig-eventlog. No other code computes task state.
-- Task state is written only by folding ingested events. No route changes task state, the events table, the feed or the SSE stream.
+- No route other than `POST /v1/events` changes task state, the events table, the feed or the SSE stream.
 - The API accepts a human write only on a route with its own narrow scope (`rig.repos:register`, `rig.teams:join`, `rig.notices:write`). The route takes realm and identity from the token and records who did it and when. The routes are `POST /v1/join-requests`, `POST /v1/repo-registrations`, `POST /v1/notices` and `POST /v1/notices/{id}/ack` (both `rig.notices:write`; the ack also needs the notice visible), plus four subscription routes under `rig.notices:write`: `PUT|DELETE /v1/me/topics/{name}` and `PUT|DELETE /v1/teams/{team}/topics/{name}`. A team subscription is allowed to any member, records `subscribed_by` and changes no visibility, since topics are realm-public. Posting a notice to a team needs membership of it. `GET /v1/me`, `GET /v1/notices` and `GET /v1/topics` read back.
 - Admin stays CLI only, with no admin HTTP: teams, membership, tokens, mapping, and approving or rejecting repo registrations (`admin repo pending|approve|reject`) and team-join requests (`admin join pending|approve|reject`).
 - A pending repo registration or join request grants no visibility. Only `team_repos` and `team_members` grant it, written by a member's registration or an admin.

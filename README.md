@@ -71,7 +71,8 @@ Scopes are `rig.events:write`, `rig.read`, `rig.read:org`, `rig.cost:read`,
 - `rig.teams:join` guards asking to join a team; the request stays pending until
   an admin approves it.
 - `rig.notices:write` guards publishing an advisory notice to teams and acknowledging one.
-  None of the three widens reads.
+
+None of the three widens reads.
 
 `--ttl` takes
 `<n>d` or a Go duration; the default is 90 days and the maximum 366 days.
@@ -138,6 +139,7 @@ at once (201) when the caller is a member of the team. Otherwise it records a
 request (202) and returns the command an admin runs:
 `rig-hq admin repo approve TEAM KEY`. Approval takes effect at once, with no
 relay reinstall. Ingesting events never maps a repo.
+
 `POST /v1/join-requests` with `{"team": NAME}` records a pending request to join
 a team (202; 200 when already a member). It grants nothing: the request shows in
 `join_requests` on `GET /v1/me` until an admin decides it. Admins list pending
