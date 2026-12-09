@@ -148,6 +148,42 @@ func TestTokenMintRelayConcurrent(t *testing.T) {
 	}
 }
 
+// Distinct parents bypass the parent row lock, so only the advisory lock
+// keeps the live-index from raising 23505.
+func TestTokenMintRelayConcurrentDistinctParents(t *testing.T) {
+	dsn := pgtest.DSN(t)
+	s := pgtest.Open(t, dsn)
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	var wg sync.WaitGroup
+	errs := make(chan error, 20)
+	for i := range 20 {
+		p := fmt.Sprint("p", i)
+		if err := s.CreateToken(ctx, tok(p, "h-"+p, now)); err != nil {
+			t.Fatal(err)
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r := relayTok(fmt.Sprint("m", i), now)
+			r.ParentTokenID = p
+			errs <- s.MintRelayToken(ctx, 1, r)
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Errorf("mint: %v", err)
+		}
+	}
+	if n := rawCount(t, dsn, `select count(*) from tokens where revoked_at is null and repo_key is not null`); n != 1 {
+		t.Fatalf("%d live relay tokens", n)
+	}
+}
+
 func TestRelayTokenLookup(t *testing.T) {
 	s := pgtest.New(t)
 	now := time.Now().UTC().Truncate(time.Microsecond)
