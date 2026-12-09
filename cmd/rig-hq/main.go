@@ -69,6 +69,9 @@ commands:
   admin topic list
   admin team topic add TEAM TOPIC
   admin team topic remove TEAM TOPIC
+  admin team invite TEAM --subject S [--expires 72h] [--public-url URL]
+  admin invite list
+  admin invite revoke ID
                          manage teams, members and repo mapping (all accept --config FILE)
   admin reproject [--repo KEY]
                          refold every task log (accepts --config FILE)
@@ -271,7 +274,7 @@ func (l *listFlag) String() string     { return strings.Join(*l, ",") }
 func (l *listFlag) Set(v string) error { *l = append(*l, v); return nil }
 
 func adminCmd(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) int {
-	if len(args) >= 1 && (args[0] == "team" || args[0] == "member" || args[0] == "repo" || args[0] == "join" || args[0] == "topic") {
+	if len(args) >= 1 && (args[0] == "team" || args[0] == "member" || args[0] == "repo" || args[0] == "join" || args[0] == "topic" || args[0] == "invite") {
 		return adminOrg(ctx, args, getenv, stdout, stderr)
 	}
 	if len(args) >= 1 && args[0] == "reproject" {
@@ -404,6 +407,7 @@ var orgArgs = map[string]int{
 	"repo reject": 2, "repo pending": 0, "join pending": 0, "join approve": 2, "join reject": 2,
 	"topic create": 1, "topic delete": 1, "topic list": 0,
 	"team topic add": 2, "team topic remove": 2,
+	"team invite": 1, "invite list": 0, "invite revoke": 1,
 }
 
 func adminOrg(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) int {
@@ -424,7 +428,18 @@ func adminOrg(ctx context.Context, args []string, getenv func(string) string, st
 		fmt.Fprintf(stderr, "rig-hq: unknown admin %s command %q\n\n%s", args[0], strings.TrimPrefix(name, args[0]+" "), usage)
 		return 2
 	}
-	cfg, pos, code := loadConfig("admin "+name, rest, getenv, stderr, nil)
+	var subject, expires, publicURL string
+	if name == "team invite" && len(rest) > 0 && !strings.HasPrefix(rest[0], "-") {
+		// The team comes first: move it behind the flags for flag parsing.
+		rest = append(append([]string{}, rest[1:]...), rest[0])
+	}
+	cfg, pos, code := loadConfig("admin "+name, rest, getenv, stderr, func(fs *flag.FlagSet) {
+		if name == "team invite" {
+			fs.StringVar(&subject, "subject", "", "invitee subject")
+			fs.StringVar(&expires, "expires", "", "lifetime: <n>d or a Go duration (default 72h)")
+			fs.StringVar(&publicURL, "public-url", "", "server URL in the invite (default RIGHQ_PUBLIC_URL)")
+		}
+	})
 	if code != 0 {
 		return code
 	}
@@ -435,6 +450,28 @@ func adminOrg(ctx context.Context, args []string, getenv func(string) string, st
 	fail := func(err error) int {
 		fmt.Fprintf(stderr, "rig-hq: %s\n", redact(err.Error(), cfg.DatabaseURL))
 		return 1
+	}
+	var inviteTTL time.Duration
+	if name == "team invite" {
+		if publicURL == "" {
+			publicURL = cfg.PublicURL
+		}
+		if publicURL == "" {
+			fmt.Fprintln(stderr, "rig-hq: public URL is required: set --public-url or RIGHQ_PUBLIC_URL")
+			return 2
+		}
+		if subject == "" {
+			fmt.Fprintln(stderr, "rig-hq: --subject is required")
+			return 2
+		}
+		var err error
+		if inviteTTL, err = admin.ParseInviteTTL(expires); err != nil {
+			return fail(err)
+		}
+		if err := checkPublicURL(publicURL); err != nil {
+			fmt.Fprintf(stderr, "rig-hq: %v\n", err)
+			return 2
+		}
 	}
 	switch name {
 	case "topic create":
@@ -554,6 +591,27 @@ func adminOrg(ctx context.Context, args []string, getenv func(string) string, st
 		if err = admin.UnsubscribeTeam(ctx, st, pos[0], pos[1]); err == nil {
 			fmt.Fprintf(stdout, "unsubscribed %s from %s\n", pos[0], pos[1])
 		}
+	case "team invite":
+		var c admin.CreatedInvite
+		createdBy := getenv("USER")
+		if c, err = admin.CreateInvite(ctx, st, time.Now().UTC(), pos[0], subject, createdBy, inviteTTL); err == nil {
+			invite := strings.TrimRight(publicURL, "/") + "#" + c.Code
+			fmt.Fprintf(stdout, "%s\n\nPaste on stdin:   rig relay install --invite -\nOr from the env:  RIGHQ_RELAY_INVITE=%s rig relay install\n\nid: %s\nexpires: %s\n",
+				invite, invite, c.ID, c.ExpiresAt.UTC().Format(time.RFC3339))
+		}
+	case "invite list":
+		var rs []admin.InviteRow
+		now := time.Now().UTC()
+		if rs, err = admin.ListInvites(ctx, st, now); err == nil {
+			for _, r := range rs {
+				fmt.Fprintf(stdout, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", r.ID, r.Team, r.Subject, r.CreatedBy,
+					r.CreatedAt.UTC().Format(time.RFC3339), r.ExpiresAt.UTC().Format(time.RFC3339), r.Status, r.UsedTokenID)
+			}
+		}
+	case "invite revoke":
+		if err = admin.RevokeInvite(ctx, st, time.Now().UTC(), pos[0]); err == nil {
+			fmt.Fprintf(stdout, "revoked %s\n", pos[0])
+		}
 	case "repo unmap":
 		if err = admin.UnmapRepo(ctx, st, pos[0], pos[1]); err == nil {
 			fmt.Fprintf(stdout, "unmapped %s from %s\n", pos[1], pos[0])
@@ -563,4 +621,30 @@ func adminOrg(ctx context.Context, args []string, getenv func(string) string, st
 		return fail(err)
 	}
 	return 0
+}
+
+// checkPublicURL requires an absolute http(s) URL with no query or fragment,
+// and https unless the host is loopback (relayconf refuses other http).
+func checkPublicURL(s string) error {
+	u, err := url.Parse(s)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") ||
+		u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(s, "#") {
+		return errors.New("public URL must be an absolute http or https URL with no query or fragment")
+	}
+	if u.User != nil {
+		return errors.New("public URL must not contain userinfo")
+	}
+	if u.Scheme == "http" && !loopbackHost(u.Hostname()) {
+		return errors.New("public URL: http is only allowed for a loopback host")
+	}
+	return nil
+}
+
+// loopbackHost matches relayconf: localhost, 127.0.0.0/8 and ::1.
+func loopbackHost(h string) bool {
+	if strings.EqualFold(h, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && (ip.Equal(net.IPv6loopback) || (ip.To4() != nil && ip.To4()[0] == 127))
 }

@@ -458,6 +458,14 @@ type fakeStore struct {
 	appendErr error
 	putErr    error
 	calls     []string
+	canWrite  bool
+	canErr    error
+	canCalls  int
+}
+
+func (f *fakeStore) CanWriteRepo(context.Context, int64, string, string) (bool, error) {
+	f.canCalls++
+	return f.canWrite, f.canErr
 }
 
 func (f *fakeStore) PutWorkflowDefinition(context.Context, int64, string, int, []byte, time.Time) error {
@@ -1077,5 +1085,53 @@ func TestIngestWorkflowDefinitionStoreError(t *testing.T) {
 	assertProblem(t, post(t, srv, defBody(`{"initial":"a"}`), nil), 503, "STORE_UNAVAILABLE")
 	if got := strings.Join(f.calls, ","); got != "ingest,touch,put" {
 		t.Fatalf("calls %s", got)
+	}
+}
+
+func bound(key string) auth.Principal {
+	p := writer
+	p.RepoKey = key
+	return p
+}
+
+var twoLogs = batch(item("T1", ev(1, "T1", "created", created)), item("", ev(1, "N1", "note", `{}`)))
+
+func TestIngestRepoBoundOtherRepo(t *testing.T) {
+	f := &fakeStore{canWrite: true}
+	r := post(t, newServer(t, ingest.Deps{Store: f}, bound("example.com/org/other")), twoLogs, nil)
+	assertProblem(t, r, 403, "REPO_NOT_ALLOWED")
+	if len(f.calls) != 0 {
+		t.Fatalf("calls %v", f.calls)
+	}
+}
+
+func TestIngestRepoBoundSameRepoRefused(t *testing.T) {
+	f := &fakeStore{}
+	r := post(t, newServer(t, ingest.Deps{Store: f}, bound(repo)), twoLogs, nil)
+	assertProblem(t, r, 403, "REPO_NOT_ALLOWED")
+	if len(f.calls) != 0 || f.canCalls != 1 {
+		t.Fatalf("calls %v can %d", f.calls, f.canCalls)
+	}
+}
+
+func TestIngestRepoBoundSameRepoAllowed(t *testing.T) {
+	f := &fakeStore{canWrite: true}
+	r := post(t, newServer(t, ingest.Deps{Store: f}, bound(repo)), twoLogs, nil)
+	if r.Status != 200 || f.canCalls != 1 {
+		t.Fatalf("%d %s can %d", r.Status, r.Body, f.canCalls)
+	}
+}
+
+func TestIngestRepoBoundStoreError(t *testing.T) {
+	f := &fakeStore{canErr: &pgconn.PgError{Code: "08006", Message: "down"}}
+	r := post(t, newServer(t, ingest.Deps{Store: f}, bound(repo)), twoLogs, nil)
+	assertProblem(t, r, 503, "STORE_UNAVAILABLE")
+}
+
+func TestIngestRepoBoundUnbound(t *testing.T) {
+	f := &fakeStore{}
+	r := post(t, newServer(t, ingest.Deps{Store: f}, writer), twoLogs, nil)
+	if r.Status != 200 || f.canCalls != 0 {
+		t.Fatalf("%d can %d", r.Status, f.canCalls)
 	}
 }
