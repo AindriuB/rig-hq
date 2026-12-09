@@ -63,6 +63,11 @@ commands:
   admin join pending
   admin join approve TEAM SUBJECT
   admin join reject TEAM SUBJECT
+  admin topic create NAME
+  admin topic delete NAME
+  admin topic list
+  admin team topic add TEAM TOPIC
+  admin team topic remove TEAM TOPIC
                          manage teams, members and repo mapping (all accept --config FILE)
   admin reproject [--repo KEY]
                          refold every task log (accepts --config FILE)
@@ -264,7 +269,7 @@ func (l *listFlag) String() string     { return strings.Join(*l, ",") }
 func (l *listFlag) Set(v string) error { *l = append(*l, v); return nil }
 
 func adminCmd(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) int {
-	if len(args) >= 1 && (args[0] == "team" || args[0] == "member" || args[0] == "repo" || args[0] == "join") {
+	if len(args) >= 1 && (args[0] == "team" || args[0] == "member" || args[0] == "repo" || args[0] == "join" || args[0] == "topic") {
 		return adminOrg(ctx, args, getenv, stdout, stderr)
 	}
 	if len(args) >= 1 && args[0] == "reproject" {
@@ -395,6 +400,8 @@ var orgArgs = map[string]int{
 	"team create": 1, "team delete": 1, "team list": 0, "team show": 1,
 	"member add": 2, "member remove": 2, "repo map": 2, "repo unmap": 2, "repo approve": 2,
 	"repo reject": 2, "repo pending": 0, "join pending": 0, "join approve": 2, "join reject": 2,
+	"topic create": 1, "topic delete": 1, "topic list": 0,
+	"team topic add": 2, "team topic remove": 2,
 }
 
 func adminOrg(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) int {
@@ -402,13 +409,20 @@ func adminOrg(ctx context.Context, args []string, getenv func(string) string, st
 		fmt.Fprint(stderr, usage)
 		return 2
 	}
-	name := args[0] + " " + args[1]
+	name, rest := args[0]+" "+args[1], args[2:]
+	if args[0] == "team" && args[1] == "topic" {
+		if len(args) < 3 {
+			fmt.Fprint(stderr, usage)
+			return 2
+		}
+		name, rest = name+" "+args[2], args[3:]
+	}
 	want, ok := orgArgs[name]
 	if !ok {
-		fmt.Fprintf(stderr, "rig-hq: unknown admin %s command %q\n\n%s", args[0], args[1], usage)
+		fmt.Fprintf(stderr, "rig-hq: unknown admin %s command %q\n\n%s", args[0], strings.TrimPrefix(name, args[0]+" "), usage)
 		return 2
 	}
-	cfg, pos, code := loadConfig("admin "+name, args[2:], getenv, stderr, nil)
+	cfg, pos, code := loadConfig("admin "+name, rest, getenv, stderr, nil)
 	if code != 0 {
 		return code
 	}
@@ -421,6 +435,10 @@ func adminOrg(ctx context.Context, args []string, getenv func(string) string, st
 		return 1
 	}
 	switch name {
+	case "topic create":
+		if err := admin.ValidTopicName(pos[0]); err != nil {
+			return fail(err)
+		}
 	case "repo approve", "repo reject":
 		if err := admin.ValidApproval(pos[0], pos[1]); err != nil {
 			return fail(err)
@@ -461,6 +479,12 @@ func adminOrg(ctx context.Context, args []string, getenv func(string) string, st
 			}
 			for _, r := range t.Repos {
 				fmt.Fprintf(stdout, "repo\t%s\n", r)
+			}
+			var tps []string
+			if tps, err = admin.TeamTopics(ctx, st, pos[0]); err == nil {
+				for _, n := range tps {
+					fmt.Fprintf(stdout, "topic\t%s\n", n)
+				}
 			}
 		}
 	case "member add":
@@ -504,6 +528,29 @@ func adminOrg(ctx context.Context, args []string, getenv func(string) string, st
 	case "join reject":
 		if err = admin.RejectJoin(ctx, st, pos[0], pos[1]); err == nil {
 			fmt.Fprintf(stdout, "rejected %s for %s\n", pos[1], pos[0])
+		}
+	case "topic create":
+		if err = admin.CreateTopic(ctx, st, pos[0]); err == nil {
+			fmt.Fprintf(stdout, "created topic %s\n", pos[0])
+		}
+	case "topic delete":
+		if err = admin.DeleteTopic(ctx, st, pos[0]); err == nil {
+			fmt.Fprintf(stdout, "deleted topic %s\n", pos[0])
+		}
+	case "topic list":
+		var ns []string
+		if ns, err = admin.ListTopics(ctx, st); err == nil {
+			for _, n := range ns {
+				fmt.Fprintln(stdout, n)
+			}
+		}
+	case "team topic add":
+		if err = admin.SubscribeTeam(ctx, st, pos[0], pos[1]); err == nil {
+			fmt.Fprintf(stdout, "subscribed %s to %s\n", pos[0], pos[1])
+		}
+	case "team topic remove":
+		if err = admin.UnsubscribeTeam(ctx, st, pos[0], pos[1]); err == nil {
+			fmt.Fprintf(stdout, "unsubscribed %s from %s\n", pos[0], pos[1])
 		}
 	case "repo unmap":
 		if err = admin.UnmapRepo(ctx, st, pos[0], pos[1]); err == nil {
