@@ -10,6 +10,7 @@ import (
 	"github.com/AindriuB/rig-hq/internal/repokey"
 	"github.com/AindriuB/rig-hq/internal/store/postgres"
 	"github.com/AindriuB/rig-hq/internal/teamname"
+	"github.com/AindriuB/rig-hq/internal/topicname"
 )
 
 // OrgStore is the part of the Postgres store that org management needs.
@@ -25,6 +26,9 @@ type OrgStore interface {
 
 // ValidTeamName checks name against ^[a-z0-9][a-z0-9-]{0,62}$.
 func ValidTeamName(name string) error { return teamname.Valid(name) }
+
+// ValidTopicName checks name against the topic name rules.
+func ValidTopicName(name string) error { return topicname.Valid(name) }
 
 // ValidSubject checks a subject is 1-256 bytes with no control characters.
 func ValidSubject(s string) error {
