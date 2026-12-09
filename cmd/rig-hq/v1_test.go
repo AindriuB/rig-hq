@@ -19,6 +19,7 @@ import (
 	"github.com/AindriuB/rig-hq/internal/metricsapi"
 	"github.com/AindriuB/rig-hq/internal/noticeapi"
 	"github.com/AindriuB/rig-hq/internal/orgapi"
+	"github.com/AindriuB/rig-hq/internal/relayapi"
 	"github.com/AindriuB/rig-hq/internal/store/postgres/pgtest"
 	"github.com/AindriuB/rig-hq/internal/tasksapi"
 	"github.com/AindriuB/rig-hq/internal/topicapi"
@@ -248,6 +249,7 @@ func routePatterns() []string {
 		patterns(joinapi.Routes(joinapi.Deps{})),
 		patterns(noticeapi.Routes(noticeapi.Deps{})),
 		patterns(topicapi.Routes(topicapi.Deps{})),
+		patterns(relayapi.Routes(relayapi.Deps{})),
 	} {
 		out = append(out, rs...)
 	}
@@ -335,6 +337,12 @@ func TestOpenAPIDecisions(t *testing.T) {
 	}
 	if _, ok := schemas["Me"].(map[string]any)["properties"].(map[string]any)["join_requests"]; !ok {
 		t.Errorf("/v1/me lacks join_requests")
+	}
+	if sec, ok := paths["/v1/invites/redeem"].(map[string]any)["post"].(map[string]any)["security"].([]any); !ok || len(sec) != 0 {
+		t.Errorf("redeem security %v", sec)
+	}
+	if s, _ := resp("/v1/relay-tokens", "post", "403")["description"].(string); !strings.Contains(s, "REPO_NOT_REGISTERED") {
+		t.Errorf("mint 403: %q", s)
 	}
 	st := schemas["Me"].(map[string]any)["properties"].(map[string]any)["repo"].(map[string]any)["properties"].(map[string]any)["state"].(map[string]any)["enum"].([]any)
 	var gotStates []string
