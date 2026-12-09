@@ -33,7 +33,7 @@ type hqFake struct {
 
 	mintRefused bool
 	mintErr     int
-	revokeCode  int // 0 = 204
+	revokeCode  int  // 0 = 204
 	denySvcAuth bool // DELETE with a service token answers 401
 	down        bool
 	minted      int
