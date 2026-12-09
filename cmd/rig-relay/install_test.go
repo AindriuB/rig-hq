@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -26,11 +27,13 @@ type ienv struct {
 	calls    string
 	server   string
 	failFile string
+	hq       *hqFake
 }
 
 func newIenv(t *testing.T) *ienv {
 	t.Helper()
-	e := &ienv{t: t, home: t.TempDir(), bin: t.TempDir(), repo: filepath.Join(t.TempDir(), "my repo%1$x"), cfgDir: t.TempDir(), linger: t.TempDir(), server: "http://127.0.0.1:1"}
+	e := &ienv{t: t, home: t.TempDir(), bin: t.TempDir(), repo: filepath.Join(t.TempDir(), "my repo%1$x"), cfgDir: t.TempDir(), linger: t.TempDir(), hq: newHQ(t)}
+	e.server = e.hq.url()
 	if err := os.Chmod(e.cfgDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -38,9 +41,22 @@ func newIenv(t *testing.T) *ienv {
 	e.failFile = filepath.Join(e.bin, "fail")
 	e.write(filepath.Join(e.bin, "systemctl"), "#!/bin/sh\necho \"systemctl $*\" >> '"+e.calls+"'\nif [ -f '"+e.failFile+"' ]; then echo boom-stderr >&2; exit 1; fi\n")
 	e.write(filepath.Join(e.bin, "loginctl"), "#!/bin/sh\necho ran > '"+filepath.Join(e.bin, "loginctl-ran")+"'\n")
-	e.write(filepath.Join(e.bin, "rig"), "#!/bin/sh\nexit 0\n")
+	// install now syncs: rig answers workflow show and commits a cursor.
+	e.write(filepath.Join(e.bin, "rig"), "#!/bin/sh\ncase \"$1\" in\nworkflow) echo '{\"workflow\":{\"name\":\"kit-loop\",\"version\":3}}';;\nevents) while [ $# -gt 0 ]; do [ \"$1\" = --cursor-file ] && echo c0 > \"$2\"; shift; done;;\nesac\nexit 0\n")
 	if err := os.MkdirAll(e.repo, 0o755); err != nil {
 		t.Fatal(err)
+	}
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git not installed")
+	}
+	if err := os.Symlink(gitBin, filepath.Join(e.bin, "git")); err != nil { // PATH holds only the fakes and git
+		t.Fatal(err)
+	}
+	for _, a := range [][]string{{"init", "-q"}, {"remote", "add", "origin", "git@github.com:Org/Repo.git"}} {
+		if out, err := exec.Command(gitBin, append([]string{"-C", e.repo}, a...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", a, err, out)
+		}
 	}
 	e.store = filepath.Join(e.cfgDir, "creds.json")
 	t.Setenv("HOME", e.home)

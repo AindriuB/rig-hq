@@ -12,17 +12,14 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/AindriuB/rig-hq/internal/relay"
 	"github.com/AindriuB/rig-hq/internal/relay/client"
-	"github.com/AindriuB/rig-hq/internal/relay/install"
 	"github.com/AindriuB/rig-hq/internal/relay/oidcdev"
 	"github.com/AindriuB/rig-hq/internal/relay/relayconf"
 	"github.com/AindriuB/rig-hq/internal/relay/secret"
@@ -36,19 +33,28 @@ const usage = `usage: rig-relay <command>
 
 commands:
   run [--repo DIR] [--server URL] [--rig PATH] [--interval D] [--once] [--from-start]
-      [--config FILE] [--store keychain|file] [--store-file PATH]
+      [--credential ACCOUNT] [--remote NAME] [--config FILE] [--store keychain|file] [--store-file PATH]
                          forward this clone's rig events to rig-hq
   login [--server URL] (--token | --device --issuer URL --client-id ID [--scope S]...)
       [--config FILE] [--store keychain|file] [--store-file PATH]
                          store a credential; --token reads one line from stdin
   logout [--server URL] [--config FILE] [--store keychain|file] [--store-file PATH]
                          delete the stored credential
-  install --repo DIR [--interval D | --timer D] [--rig PATH] [--server URL]
+  install [--repo DIR] [--invite INVITE|-] [--remote NAME] [--team T] [--from-start] [--json]
+      [--interval D | --timer D] [--rig PATH] [--server URL]
       [--config FILE] [--store keychain|file] [--store-file PATH]
-                         keep the relay running for DIR as a service (systemd user unit on Linux, LaunchAgent on macOS)
-                         D is a duration such as 30s or 5m; --timer D (at least 1m) runs one
-                         scan every D instead of a loop and cannot be combined with --interval
-  uninstall --repo DIR   remove that service; credentials and cursors stay
+                         sign in, register DIR with a team, sync it and keep the relay running as a
+                         service (systemd user unit on Linux, LaunchAgent on macOS); --invite - reads
+                         the invite from stdin, as does RIGHQ_RELAY_INVITE=-. D is a duration such as
+                         30s or 5m; --timer D (at least 1m) runs one scan every D instead of a loop
+                         and cannot be combined with --interval
+  status [--repo DIR] [--rig PATH] [--json] [--server URL]
+      [--config FILE] [--store keychain|file] [--store-file PATH]
+                         show where onboarding stands; exit 0 ready, 3 approval required,
+                         4 sign-in required, 5 sync failed, 6 not visible, 7 not installed
+  uninstall --repo DIR [--server URL] [--config FILE] [--store keychain|file] [--store-file PATH]
+                         remove that service and revoke its service token; the checkpoint and
+                         the developer credential stay
   version                print the version
 `
 
@@ -79,7 +85,9 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdin i
 	case "logout":
 		return logoutCmd(ctx, args[1:], getenv, stdout, stderr)
 	case "install":
-		return installCmd(ctx, args[1:], getenv, stdout, stderr)
+		return installCmd(ctx, args[1:], getenv, stdin, stdout, stderr)
+	case "status":
+		return statusCmd(ctx, args[1:], getenv, stdout, stderr)
 	case "uninstall":
 		return uninstallCmd(ctx, args[1:], getenv, stdout, stderr)
 	default:
@@ -268,21 +276,68 @@ func openStore(cfg relayconf.Config) (secret.Store, error) {
 	return secret.Keychain()
 }
 
-// credential is the JSON stored under account = normalised server URL.
+// credential is the JSON stored under an account: the normalised server URL for
+// the developer credential, "<server>#svc:<clone-id>" for a service token.
 type credential struct {
-	Kind     string    `json:"kind"`
-	Token    string    `json:"token,omitempty"`
-	Issuer   string    `json:"issuer,omitempty"`
-	ClientID string    `json:"clientId,omitempty"`
-	Scopes   []string  `json:"scopes,omitempty"`
-	Access   string    `json:"access,omitempty"`
-	Refresh  string    `json:"refresh,omitempty"`
-	Expiry   time.Time `json:"expiry,omitzero"`
+	Kind      string    `json:"kind"`
+	Token     string    `json:"token,omitempty"`
+	ID        string    `json:"id,omitempty"`
+	ExpiresAt time.Time `json:"expires_at,omitzero"`
+	Issuer    string    `json:"issuer,omitempty"`
+	ClientID  string    `json:"clientId,omitempty"`
+	Scopes    []string  `json:"scopes,omitempty"`
+	Access    string    `json:"access,omitempty"`
+	Refresh   string    `json:"refresh,omitempty"`
+	Expiry    time.Time `json:"expiry,omitzero"`
 }
 
 type staticToken string
 
 func (s staticToken) Token(context.Context) (string, error) { return string(s), nil }
+
+var (
+	errUnreadableCredential = errors.New("stored credential is unreadable")
+	errUnknownKind          = errors.New("stored credential has unknown kind")
+)
+
+// readCredential loads and decodes the credential under account.
+// secret.ErrNotFound is returned as is.
+func readCredential(ctx context.Context, st secret.Store, account string) (credential, error) {
+	raw, err := st.Get(ctx, account)
+	if err != nil {
+		return credential{}, err
+	}
+	var cred credential
+	if json.Unmarshal([]byte(raw), &cred) != nil {
+		return credential{}, errUnreadableCredential
+	}
+	return cred, nil
+}
+
+// tokenSource turns a stored credential into a token source; flush saves a
+// refreshed OIDC token back under account and is nil for a bearer token.
+func tokenSource(st secret.Store, account string, cred credential, log *slog.Logger) (client.TokenSource, func(context.Context) error, error) {
+	switch cred.Kind {
+	case "bearer":
+		return staticToken(cred.Token), nil, nil
+	case "oidc":
+		src := oidcdev.NewSource(
+			oidcdev.Config{Issuer: cred.Issuer, ClientID: cred.ClientID, Scopes: cred.Scopes},
+			oidcdev.Tokens{Access: cred.Access, Refresh: cred.Refresh, Expiry: cred.Expiry},
+			func(ctx context.Context, t oidcdev.Tokens) error {
+				n := cred
+				n.Access, n.Refresh, n.Expiry = t.Access, t.Refresh, t.Expiry
+				b, err := json.Marshal(n)
+				if err != nil {
+					return err
+				}
+				return st.Set(ctx, account, string(b))
+			})
+		src.Log = log
+		return src, src.Flush, nil
+	}
+	return nil, nil, errUnknownKind
+}
 
 func runCmd(ctx context.Context, args []string, getenv func(string) string, stderr io.Writer) int {
 	fs := newFlags("run", stderr)
@@ -292,6 +347,8 @@ func runCmd(ctx context.Context, args []string, getenv func(string) string, stde
 	rigBin := fs.String("rig", "", "path to the rig binary")
 	interval := fs.String("interval", "", "time between scans")
 	environment := fs.String("environment", "", "label for this machine (default: short hostname)")
+	credAccount := fs.String("credential", "", "credential account to read (default: the server URL)")
+	remote := fs.String("remote", "", "git remote for the repo key (default: the clone's saved remote, then origin)")
 	once := fs.Bool("once", false, "exit after one committed cycle")
 	fromStart := fs.Bool("from-start", false, "forget the cursor and send the whole feed")
 	if err := fs.Parse(args); err != nil {
@@ -321,46 +378,58 @@ func runCmd(ctx context.Context, args []string, getenv func(string) string, stde
 		return 1
 	}
 
+	account := *credAccount
+	if account == "" {
+		account = cfg.Server
+	}
 	st, err := openStore(cfg)
 	if err != nil {
 		return fail("%v", err)
 	}
-	raw, err := st.Get(ctx, cfg.Server)
-	if errors.Is(err, secret.ErrNotFound) {
-		return fail("not logged in to %s; run rig-relay login", cfg.Server)
-	}
-	if err != nil {
+	cred, err := readCredential(ctx, st, account)
+	switch {
+	case errors.Is(err, secret.ErrNotFound):
+		return fail("not logged in to %s; run rig-relay login", account)
+	case errors.Is(err, errUnreadableCredential):
+		return fail("stored credential for %s is unreadable; run rig-relay login", account)
+	case err != nil:
 		return fail("read credential: %v", err)
 	}
-	var cred credential
-	if json.Unmarshal([]byte(raw), &cred) != nil {
-		return fail("stored credential for %s is unreadable; run rig-relay login", cfg.Server)
+	tokens, flush, err := tokenSource(st, account, cred, log)
+	if err != nil {
+		return fail("stored credential for %s has unknown kind; run rig-relay login", account)
 	}
-	var tokens client.TokenSource
-	var flush func(context.Context) error
-	switch cred.Kind {
-	case "bearer":
-		tokens = staticToken(cred.Token)
-	case "oidc":
-		src := oidcdev.NewSource(
-			oidcdev.Config{Issuer: cred.Issuer, ClientID: cred.ClientID, Scopes: cred.Scopes},
-			oidcdev.Tokens{Access: cred.Access, Refresh: cred.Refresh, Expiry: cred.Expiry},
-			func(ctx context.Context, t oidcdev.Tokens) error {
-				n := cred
-				n.Access, n.Refresh, n.Expiry = t.Access, t.Refresh, t.Expiry
-				b, err := json.Marshal(n)
-				if err != nil {
-					return err
-				}
-				return st.Set(ctx, cfg.Server, string(b))
-			})
-		src.Log = log
-		tokens, flush = src, src.Flush
-	default:
-		return fail("stored credential for %s has unknown kind; run rig-relay login", cfg.Server)
-	}
+	cfgPath, _ := configPath(c)
+	return runRelay(ctx, relayRun{
+		cfg: cfg, cfgPath: cfgPath, repo: absRepo, remote: *remote, tokens: tokens, flush: flush,
+		once: *once, fromStart: *fromStart, log: log, stderr: stderr,
+	})
+}
 
-	runner := source.Runner{Bin: cfg.Rig, Repo: absRepo, Stderr: stderr}
+// relayRun is one pass of the relay loop for a clone: what run does after it
+// has a credential, and what install's foreground sync reuses.
+type relayRun struct {
+	cfg       relayconf.Config
+	cfgPath   string
+	repo      string
+	remote    string // "" means the clone record's remote, then origin
+	tokens    client.TokenSource
+	flush     func(context.Context) error
+	once      bool
+	fromStart bool
+	failFast  bool // give up at the first retry instead of backing off
+	log       *slog.Logger
+	stderr    io.Writer
+}
+
+// runRelay holds the clone's lock and runs the loop; it returns run's exit code.
+func runRelay(ctx context.Context, p relayRun) int {
+	cfg, log := p.cfg, p.log
+	fail := func(format string, a ...any) int {
+		fmt.Fprintf(p.stderr, "rig-relay: "+format+"\n", a...)
+		return 1
+	}
+	runner := source.Runner{Bin: cfg.Rig, Repo: p.repo, Stderr: p.stderr}
 	common, err := runner.CommonDir(ctx)
 	if err != nil {
 		return fail("%v", err)
@@ -388,6 +457,12 @@ func runCmd(ctx context.Context, args []string, getenv func(string) string, stde
 	if err != nil {
 		return fail("%v", err)
 	}
+	runner.Remote = p.remote
+	if runner.Remote == "" && p.cfgPath != "" {
+		if s, err := relayconf.ReadSaved(p.cfgPath, ""); err == nil {
+			runner.Remote = s.Clones[cloneID].Remote
+		}
+	}
 	repoKey, err := runner.RepoKey(ctx)
 	if err != nil {
 		return fail("%v", err)
@@ -402,28 +477,39 @@ func runCmd(ctx context.Context, args []string, getenv func(string) string, stde
 		log.Info("workflow", "workflow", wfName, "version", wfVersion, "definition", "none", "reason", wfReason)
 	}
 
+	retried := false
 	loop := &relay.Loop{
 		State:   dir,
 		Scanner: runner,
 		Poster: &client.Client{
 			BaseURL:   cfg.Server,
 			HTTP:      &http.Client{Timeout: 2 * time.Minute},
-			Tokens:    tokens,
+			Tokens:    p.tokens,
 			UserAgent: "rig-relay/" + version,
 		},
 		Source:    client.Source{Repo: repoKey, Clone: cloneID, WorkflowName: wfName, WorkflowVersion: wfVersion, Definition: wfDef, Environment: cfg.Environment},
 		MaxEvents: cfg.MaxEvents,
 		MaxBytes:  cfg.MaxBytes,
 		Interval:  cfg.Interval,
-		Once:      *once,
-		FromStart: *fromStart,
+		Once:      p.once,
+		FromStart: p.fromStart,
 		Log:       log,
 	}
-	code = loop.Run(ctx)
-	if flush != nil {
+	if p.failFast {
+		// A retry means the sync did not finish; the loop would report a clean stop.
+		loop.Wait = func(context.Context, time.Duration) error {
+			retried = true
+			return errors.New("sync not retried")
+		}
+	}
+	code := loop.Run(ctx)
+	if retried && code == 0 {
+		code = 1
+	}
+	if p.flush != nil {
 		fctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if err := flush(fctx); err != nil {
+		if err := p.flush(fctx); err != nil {
 			log.Error("could not save refreshed tokens; next start may need rig-relay login", "err", err)
 		}
 	}
@@ -532,164 +618,6 @@ func logoutCmd(ctx context.Context, args []string, getenv func(string) string, s
 		return 1
 	}
 	fmt.Fprintf(stdout, "logged out of %s\n", cfg.Server)
-	return 0
-}
-
-// installGOOS and lingerDir are variables so tests can stand in for another
-// platform and keep the real /var/lib/systemd/linger out of the result.
-var (
-	installGOOS = runtime.GOOS
-	lingerDir   = "/var/lib/systemd/linger"
-)
-
-func installCmd(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) int {
-	fs := newFlags("install", stderr)
-	var c common
-	c.register(fs)
-	repo := fs.String("repo", "", "the clone to relay")
-	rigBin := fs.String("rig", "", "path to the rig binary")
-	interval := fs.String("interval", "", "time between scans (loop mode)")
-	environment := fs.String("environment", "", "label for this machine (default: short hostname)")
-	timer := fs.String("timer", "", "run once every D with a timer instead of a loop")
-	if err := fs.Parse(args); err != nil {
-		return 2
-	}
-	usageErr := func(format string, a ...any) int {
-		fmt.Fprintf(stderr, "rig-relay: install: "+format+"\n", a...)
-		return 2
-	}
-	fail := func(format string, a ...any) int {
-		fmt.Fprintf(stderr, "rig-relay: "+format+"\n", a...)
-		return 1
-	}
-	switch {
-	case fs.NArg() > 0:
-		return usageErr("unexpected argument %q", fs.Arg(0))
-	case *repo == "":
-		return usageErr("--repo is required")
-	case *timer != "" && *interval != "":
-		return usageErr("give --timer or --interval, not both")
-	}
-	var timerD time.Duration
-	if *timer != "" {
-		d, err := time.ParseDuration(*timer)
-		if err != nil {
-			return usageErr("--timer: %v", err)
-		}
-		if d < time.Minute {
-			return usageErr("--timer must be at least 1m")
-		}
-		timerD = d
-	}
-	plat, err := install.For(installGOOS)
-	if err != nil {
-		return fail("%v", err)
-	}
-	absRepo, err := install.CanonicalRepo(*repo)
-	if err != nil {
-		return fail("install: --repo: %v", err)
-	}
-	cfg, code := loadConf(c, relayconf.Overrides{Rig: *rigBin, Interval: *interval, Environment: *environment}, getenv, stderr)
-	if code != 0 {
-		return code
-	}
-	if cfg.EnvironmentSource == "none" {
-		fmt.Fprintln(stdout, "environment: none")
-	} else {
-		from := map[string]string{"flag": "flag", "env": "RIGHQ_RELAY_ENVIRONMENT", "config": "config", "hostname": "hostname"}[cfg.EnvironmentSource]
-		fmt.Fprintf(stdout, "environment: %s (from %s)\n", cfg.Environment, from)
-	}
-	st, err := openStore(cfg)
-	if err != nil {
-		if cfg.Store != "file" {
-			return fail("install: open credential store: %v; use --store file", err)
-		}
-		return fail("install: open credential store: %v", err)
-	}
-	if _, err := st.Get(ctx, cfg.Server); errors.Is(err, secret.ErrNotFound) {
-		return fail("install: not logged in to %s; run rig-relay login first", cfg.Server)
-	} else if err != nil {
-		if cfg.Store != "file" {
-			return fail("install: read credential for %s: %v; use --store file", cfg.Server, err)
-		}
-		return fail("install: read credential for %s: %v", cfg.Server, err)
-	}
-	// The unit carries the resolved configuration as explicit flags, so it never
-	// depends on this shell's environment or XDG directories.
-	var rigPath string
-	if *rigBin != "" {
-		rigPath, err = filepath.Abs(*rigBin)
-		if err != nil {
-			return fail("install: --rig: %v", err)
-		}
-	} else if rigPath, err = exec.LookPath(cfg.Rig); err != nil {
-		return fail("rig not found in PATH; pass --rig")
-	} else if rigPath, err = filepath.Abs(rigPath); err != nil {
-		return fail("install: %v", err)
-	}
-	self, err := os.Executable()
-	if err == nil {
-		self, err = filepath.EvalSymlinks(self)
-	}
-	if err != nil {
-		return fail("install: locate rig-relay: %v", err)
-	}
-	cfgPath := c.config
-	if cfgPath == "" {
-		if d, derr := relayconf.DefaultPath(); derr == nil {
-			cfgPath = d
-		}
-	}
-	if cfgPath, err = canonicalPath(cfgPath); err != nil {
-		return fail("install: --config: %v", err)
-	}
-	spec := install.Spec{
-		Repo: absRepo, RigRelay: self, Rig: rigPath, Path: getenv("PATH"),
-		Timer: timerD, Server: cfg.Server, Config: cfgPath, Store: cfg.Store,
-	}
-	spec.Environment = pinnedEnvironment(cfg)
-	if timerD == 0 {
-		spec.Interval = cfg.Interval.String()
-	}
-	if cfg.Store == "file" {
-		spec.StoreFile = cfg.StoreFile
-	}
-	env := install.Env{Getenv: getenv, Stdout: stdout, Stderr: stderr, LingerDir: lingerDir}
-	if err := plat.Install(ctx, spec, env); err != nil {
-		return fail("install: %v", err)
-	}
-	return 0
-}
-
-func uninstallCmd(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) int {
-	fs := newFlags("uninstall", stderr)
-	repo := fs.String("repo", "", "the clone to stop relaying")
-	if err := fs.Parse(args); err != nil {
-		return 2
-	}
-	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "rig-relay: uninstall: unexpected argument %q\n", fs.Arg(0))
-		return 2
-	}
-	if *repo == "" {
-		fmt.Fprintln(stderr, "rig-relay: uninstall: --repo is required")
-		return 2
-	}
-	plat, err := install.For(installGOOS)
-	if err != nil {
-		fmt.Fprintf(stderr, "rig-relay: %v\n", err)
-		return 1
-	}
-	absRepo, err := install.AbsRepo(*repo)
-	if err != nil {
-		fmt.Fprintf(stderr, "rig-relay: uninstall: --repo: %v\n", err)
-		return 1
-	}
-	env := install.Env{Getenv: getenv, Stdout: stdout, Stderr: stderr, LingerDir: lingerDir}
-	if err := plat.Uninstall(ctx, absRepo, env); err != nil {
-		fmt.Fprintf(stderr, "rig-relay: uninstall: %v\n", err)
-		return 1
-	}
 	return 0
 }
 
