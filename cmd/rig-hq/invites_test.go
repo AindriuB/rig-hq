@@ -113,6 +113,11 @@ func TestInviteCreateURLAndInputs(t *testing.T) {
 			t.Fatalf("expires %s: %d", x, c)
 		}
 	}
+	for _, s := range []string{"a\x01b", strings.Repeat("x", 300)} {
+		if c, _, _ := inviteRun(t, dsn, nil, "team", "invite", "t", "--subject", s, "--public-url", "https://h"); c != 1 && c != 2 {
+			t.Fatalf("subject %.8q: %d", s, c)
+		}
+	}
 	if got := len(inviteRows(t, dsn)); got != n {
 		t.Fatalf("rows %d, want %d", got, n)
 	}

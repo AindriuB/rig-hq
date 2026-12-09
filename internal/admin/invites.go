@@ -56,6 +56,9 @@ func CreateInvite(ctx context.Context, s InviteStore, now time.Time, team, subje
 	if team == "" || subject == "" {
 		return CreatedInvite{}, errors.New("team and subject are required")
 	}
+	if err := ValidSubject(subject); err != nil {
+		return CreatedInvite{}, err
+	}
 	if createdBy == "" {
 		createdBy = "admin"
 	}
