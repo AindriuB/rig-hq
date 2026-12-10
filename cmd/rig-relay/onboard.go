@@ -10,12 +10,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 
@@ -180,6 +182,64 @@ func servicePath(ctx context.Context, repo, common string, rec relayconf.Clone, 
 		}
 	}
 	return repo, other
+}
+
+// revokeOwn deletes a service token with itself. A token may always delete
+// itself, so its 404 means the token is gone: a success.
+func revokeOwn(ctx context.Context, server, tok, id string) error {
+	err := hqClient(server, staticFn(tok)).RevokeServiceToken(ctx, id)
+	if status, _ := apiStatus(err); status == http.StatusNotFound {
+		return nil
+	}
+	return err
+}
+
+// removeOldServices stops and removes the services this clone had before the
+// service path was recorded: keyed by a linked worktree or by repo itself, and
+// named by no saved record. A path now in another clone is left alone, as is
+// everything when saved is nil (the records could not be read).
+func removeOldServices(ctx context.Context, plat install.Platform, repo, common, svc string, saved *relayconf.Saved, env install.Env) error {
+	ctrl, ok := plat.(install.Controller)
+	if !ok || saved == nil {
+		return nil
+	}
+	seen := map[string]bool{svc: true}
+	var paths []string
+	add := func(p string) {
+		if a, err := install.AbsRepo(p); err == nil && !seen[a] {
+			seen[a] = true
+			paths = append(paths, a)
+		}
+	}
+	if out, err := exec.CommandContext(ctx, "git", "-C", repo, "worktree", "list", "--porcelain").Output(); err == nil {
+		for _, l := range strings.Split(string(out), "\n") {
+			if p, ok := strings.CutPrefix(l, "worktree "); ok {
+				add(p)
+			}
+		}
+	}
+	add(repo)
+	var errs []error
+	for _, p := range paths {
+		named := false
+		for _, r := range saved.Clones {
+			named = named || r.Path == p || r.ServiceID == install.ID(p)
+		}
+		if named {
+			continue
+		}
+		if c, err := (source.Runner{Repo: p}).CommonDir(ctx); err == nil && !sameFile(c, common) {
+			continue
+		}
+		s, err := ctrl.Status(ctx, p, env)
+		if err == nil && s.Installed {
+			err = plat.Uninstall(ctx, p, env)
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("remove the old service at %s: %w", p, err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func sameFile(a, b string) bool {
@@ -620,6 +680,9 @@ func installCmd(ctx context.Context, args []string, getenv func(string) string, 
 			return fail("install: remove the service at %s: %v", rec.Path, err)
 		}
 	}
+	if err := removeOldServices(ctx, plat, absRepo, common, svc, &saved, env); err != nil {
+		return fail("install: %v", err)
+	}
 
 	// Step 5: service token (builtin mode).
 	oidc := me.Mode == "oidc"
@@ -638,14 +701,15 @@ func installCmd(ctx context.Context, args []string, getenv func(string) string, 
 		b, _ := json.Marshal(credential{Kind: "bearer", Token: tok.Token, ID: tok.ID, ExpiresAt: tok.ExpiresAt})
 		if err := st.Set(ctx, account, string(b)); err != nil {
 			msg := redact(err.Error(), tok.Token)
-			if rerr := hqClient(cfg.Server, staticFn(tok.Token)).RevokeServiceToken(ctx, tok.ID); rerr != nil {
+			if rerr := revokeOwn(ctx, cfg.Server, tok.Token, tok.ID); rerr != nil {
 				return fail("install: store service token: %s; the new token %s could not be revoked (%s); run rig-hq admin token revoke %s", msg, tok.ID, redact(rerr.Error(), tok.Token), tok.ID)
 			}
 			return fail("install: store service token: %s; the new token was revoked, rerun install", msg)
 		}
 		err = relayconf.UpdateSaved(cfgPath, "", func(s *relayconf.Saved) error {
 			r := s.Clones[cloneID]
-			r.ServiceTokenID = tok.ID
+			// The path and service id go with the token id, so uninstall can find it by path.
+			r.ServiceTokenID, r.Path, r.ServiceID = tok.ID, svc, install.ID(svc)
 			s.Clones[cloneID] = r
 			return nil
 		})
@@ -653,8 +717,8 @@ func installCmd(ctx context.Context, args []string, getenv func(string) string, 
 			return fail("install: record service token %s: %v", tok.ID, err)
 		}
 		if old.ID != "" && old.ID != tok.ID {
-			// 204 and 401 (the server already revoked it at the mint) need no word.
-			err := hqClient(cfg.Server, staticFn(old.Token)).RevokeServiceToken(ctx, old.ID)
+			// 204, 404 and 401 (the server already revoked it at the mint) need no word.
+			err := revokeOwn(ctx, cfg.Server, old.Token, old.ID)
 			if status, _ := apiStatus(err); err != nil && status != http.StatusUnauthorized {
 				fmt.Fprintf(stderr, "rig-relay: install: the previous service token %s was not revoked: %s\nrevoke it with: rig-hq admin token revoke %s\n", old.ID, redact(err.Error(), old.Token, tok.Token), old.ID)
 			}
@@ -923,21 +987,32 @@ func uninstallCmd(ctx context.Context, args []string, getenv func(string) string
 		return 1
 	}
 	env := install.Env{Getenv: getenv, Stdout: stdout, Stderr: stderr, LingerDir: lingerDir}
-	common, cerr := source.Runner{Repo: absRepo}.CommonDir(ctx)
-	var cloneID string
-	skipUnit := false
+	given := absRepo
+	id := identify(ctx, absRepo)
+	common := id.common
 	cfgPath, perr := configPath(c)
 	var saved relayconf.Saved
 	var serr error
-	if cerr == nil {
-		cloneID = peekState(common, "").cloneID()
-		if perr == nil && cfgPath != "" && cloneID != "" {
-			saved, serr = relayconf.ReadSaved(cfgPath, "")
-		}
+	if perr == nil && cfgPath != "" {
+		saved, serr = relayconf.ReadSaved(cfgPath, "")
+	}
+	// recordsErr is why the records could not be read, if they could not.
+	var recordsErr error
+	switch {
+	case perr != nil:
+		recordsErr = fmt.Errorf("--config: %v", perr)
+	case cfgPath == "":
+		recordsErr = errors.New("no config file location; give --config")
+	case serr != nil:
+		recordsErr = serr
+	}
+	exit := 0
+	skipUnit := false
+	if common != "" {
 		// Act on the service at the recorded path; an unreadable record counts as none.
 		var rec relayconf.Clone
-		if serr == nil {
-			rec = saved.Clones[cloneID]
+		if recordsErr == nil && id.cloneID != "" {
+			rec = saved.Clones[id.cloneID]
 		}
 		var other bool
 		absRepo, other = servicePath(ctx, absRepo, common, rec, false)
@@ -946,91 +1021,267 @@ func uninstallCmd(ctx context.Context, args []string, getenv func(string) string
 			skipUnit = true
 		}
 	}
-	// Step 1: stop and remove the service.
+	// Step 1: stop and remove the service, and any left under an old path.
 	if skipUnit {
 	} else if err := plat.Uninstall(ctx, absRepo, env); err != nil {
 		fmt.Fprintf(stderr, "rig-relay: uninstall: %v\n", err)
 		return 1
 	}
+	if common != "" {
+		var recs *relayconf.Saved
+		if recordsErr == nil {
+			recs = &saved
+		}
+		if err := removeOldServices(ctx, plat, given, common, absRepo, recs, env); err != nil {
+			fmt.Fprintf(stderr, "rig-relay: uninstall: %v\n", err)
+			exit = 1
+		}
+	}
 
-	// Step 2 and 3: revoke the clone's service token, if one is recorded.
-	if cerr != nil {
-		return 0 // the clone is gone: no record to find
+	// The Rule: exit stays 0 only when every token is revoked or positively
+	// shown absent. Each path below that cannot tell sets exit to 1.
+	type target struct{ id, rec string } // clone-id, R
+	byPath := func() []target {
+		var ts []target
+		for cid, r := range saved.Clones {
+			if r.Path == given || (common != "" && r.Path == absRepo) {
+				ts = append(ts, target{id: cid, rec: r.ServiceTokenID})
+			}
+		}
+		sort.Slice(ts, func(i, j int) bool { return ts[i].id < ts[j].id })
+		return ts
 	}
-	if perr != nil || cfgPath == "" || cloneID == "" {
-		return 0
-	}
-	if serr != nil {
-		fmt.Fprintf(stderr, "rig-relay: uninstall: %v\n", serr)
-		return 1
-	}
-	recID := saved.Clones[cloneID].ServiceTokenID
-	// K is the source of truth; R is used only when K is missing.
-	cfg, lcode := loadConf(c, relayconf.Overrides{}, getenv, io.Discard)
+	// The settings: without them nothing can be learnt about K.
+	var cause error
+	var cfg relayconf.Config
 	var st secret.Store
-	var k credential
-	if lcode == 0 {
-		if st, err = openStore(cfg); err == nil {
-			k, err = readCredential(ctx, st, svcAccount(cfg.Server, cloneID))
+	resolved := false
+	resolve := func() {
+		if resolved {
+			return
 		}
-		if err != nil {
-			k = credential{}
+		resolved = true
+		switch {
+		case perr != nil:
+			cause = fmt.Errorf("--config: %v", perr)
+		case cfgPath == "":
+			cause = errors.New("no config file location; give --config")
+		default:
+			var lerr bytes.Buffer
+			var lcode int
+			if cfg, lcode = loadConf(c, relayconf.Overrides{}, getenv, &lerr); lcode != 0 {
+				cause = errors.New(strings.TrimSpace(strings.TrimPrefix(lerr.String(), "rig-relay: ")))
+			} else if st, err = openStore(cfg); err != nil {
+				cause = fmt.Errorf("open credential store: %v", err)
+			}
 		}
 	}
-	id := k.ID
-	if id == "" {
-		id = recID
-	}
-	if id == "" {
-		return 0
-	}
-	keep := func(why string) int {
-		fmt.Fprintf(stderr, "rig-relay: uninstall: the service token %s was not revoked: %s\n", id, why)
-		fmt.Fprintf(stderr, "revoke it with: rig-hq admin token revoke %s\nor rerun rig-relay uninstall when HQ is reachable\n", id)
+
+	var targets []target
+	switch {
+	case id.cause != nil: // not known: no DELETE
+		fmt.Fprintf(stderr, "rig-relay: uninstall: could not tell whether this clone has a service token: %v; a token may still be live\n", id.cause)
+		if recordsErr != nil {
+			fmt.Fprintf(stderr, "rig-relay: uninstall: the records could not be read: %v\n", recordsErr)
+		} else {
+			for _, tg := range byPath() {
+				if tg.rec != "" {
+					fmt.Fprintf(stderr, "the service token %s may be live; revoke it with: rig-hq admin token revoke %s\n", tg.rec, tg.rec)
+				}
+			}
+		}
 		return 1
+	case id.cloneID != "":
+		t := target{id: id.cloneID}
+		if recordsErr != nil {
+			if serr != nil {
+				fmt.Fprintf(stderr, "rig-relay: uninstall: %v\n", serr)
+			}
+			exit = 1 // R counts as empty
+		} else {
+			t.rec = saved.Clones[id.cloneID].ServiceTokenID
+		}
+		targets = append(targets, t)
+	default: // a deleted clone, or one with no clone-id: records are found by path
+		if recordsErr != nil {
+			fmt.Fprintf(stderr, "rig-relay: uninstall: could not tell whether this clone has a service token: %v; a token may still be live\n", recordsErr)
+			return 1
+		}
+		if targets = byPath(); len(targets) == 0 {
+			resolve()
+			listUnfound(ctx, stderr, given, saved, cause, cfg, st)
+			return exit
+		}
 	}
-	if lcode != 0 || st == nil {
-		return keep("the server or credential store is not available")
-	}
-	account := svcAccount(cfg.Server, cloneID)
+	resolve()
+
 	var secrets []string
-	revokeWith := func(tok string) error {
-		secrets = append(secrets, tok)
-		return hqClient(cfg.Server, staticFn(tok)).RevokeServiceToken(ctx, id)
+	keep := func(id, why string) {
+		fmt.Fprintf(stderr, "rig-relay: uninstall: the service token %s was not revoked: %s\n", id, redact(why, secrets...))
+		fmt.Fprintf(stderr, "revoke it with: rig-hq admin token revoke %s\nor rerun rig-relay uninstall when HQ is reachable\n", id)
 	}
-	revokeDev := func() error {
-		dev, err := readCredential(ctx, st, cfg.Server)
+	// dev revokes id with the developer token; only a 204 counts.
+	dev := func(id string) error {
+		d, err := readCredential(ctx, st, cfg.Server)
 		if err != nil {
 			return err
 		}
-		return revokeWith(dev.Token)
+		secrets = append(secrets, d.Token)
+		return hqClient(cfg.Server, staticFn(d.Token)).RevokeServiceToken(ctx, id)
 	}
-	if k.ID != "" {
-		err = revokeWith(k.Token)
+	// own revokes id with its own token: a 404 is a success, a 401 falls back to dev.
+	own := func(tok, id string) error {
+		secrets = append(secrets, tok)
+		err := revokeOwn(ctx, cfg.Server, tok, id)
 		if s, _ := apiStatus(err); s == http.StatusUnauthorized {
-			err = revokeDev()
+			return dev(id)
 		}
-	} else {
-		err = revokeDev()
+		return err
 	}
-	if err != nil {
-		return keep(redact(err.Error(), secrets...))
+	clearRec := func(tg target) bool {
+		if tg.rec == "" || serr != nil {
+			return true
+		}
+		err := relayconf.UpdateSaved(cfgPath, "", func(s *relayconf.Saved) error {
+			r := s.Clones[tg.id]
+			r.ServiceTokenID = ""
+			s.Clones[tg.id] = r
+			return nil
+		})
+		if err != nil {
+			fmt.Fprintf(stderr, "rig-relay: uninstall: %v\n", err)
+		}
+		return err == nil
 	}
-	if k.ID != "" {
-		if err := st.Delete(ctx, account); err != nil {
-			return keep("delete the keychain entry: " + redact(err.Error(), secrets...))
+	for _, tg := range targets {
+		if cause != nil {
+			if tg.rec != "" {
+				keep(tg.rec, cause.Error())
+			}
+			fmt.Fprintf(stderr, "rig-relay: uninstall: the service token could not be checked: %v; a token may still be live\n", cause)
+			exit = 1
+			continue
+		}
+		account := svcAccount(cfg.Server, tg.id)
+		k, kerr := readCredential(ctx, st, account)
+		if kerr == nil && k.ID == "" {
+			kerr = errors.New("the entry has no token id")
+		}
+		switch {
+		case errors.Is(kerr, secret.ErrNotFound): // K missing: R is all there is
+			if tg.rec == "" {
+				continue
+			}
+			if err := dev(tg.rec); err != nil {
+				keep(tg.rec, err.Error())
+				exit = 1
+			} else if !clearRec(tg) {
+				exit = 1
+			} else {
+				fmt.Fprintln(stdout, "service token revoked")
+			}
+		case kerr != nil: // K unreadable: it may be live; R can still be revoked
+			exit = 1
+			if tg.rec != "" {
+				if err := dev(tg.rec); err != nil {
+					keep(tg.rec, err.Error())
+				} else if clearRec(tg) {
+					fmt.Fprintln(stdout, "service token revoked")
+				}
+			}
+			fmt.Fprintf(stderr, "rig-relay: uninstall: the service token in the keychain (%s) could not be read: %s; it may still be live\n", account, redact(kerr.Error(), secrets...))
+		default:
+			if err := own(k.Token, k.ID); err != nil {
+				keep(k.ID, err.Error())
+				exit = 1
+			} else if err := st.Delete(ctx, account); err != nil {
+				keep(k.ID, "delete the keychain entry: "+err.Error())
+				exit = 1
+			} else if !clearRec(tg) {
+				exit = 1
+			} else {
+				fmt.Fprintln(stdout, "service token revoked")
+			}
 		}
 	}
-	err = relayconf.UpdateSaved(cfgPath, "", func(s *relayconf.Saved) error {
-		r := s.Clones[cloneID]
-		r.ServiceTokenID = ""
-		s.Clones[cloneID] = r
-		return nil
-	})
-	if err != nil {
-		fmt.Fprintf(stderr, "rig-relay: uninstall: %v\n", err)
-		return 1
+	return exit
+}
+
+// listUnfound is the "no install found" warning: it names every saved record
+// that may still hold a live token, and revokes nothing.
+func listUnfound(ctx context.Context, stderr io.Writer, given string, saved relayconf.Saved, cause error, cfg relayconf.Config, st secret.Store) {
+	fmt.Fprintf(stderr, "rig-relay: uninstall: no install found at %s\n", given)
+	ids := make([]string, 0, len(saved.Clones))
+	for cid := range saved.Clones {
+		ids = append(ids, cid)
 	}
-	fmt.Fprintln(stdout, "service token revoked")
-	return 0
+	sort.Strings(ids)
+	for _, cid := range ids {
+		r := saved.Clones[cid]
+		tokID := r.ServiceTokenID
+		if tokID == "" && cause == nil { // out of reach: K may be live, its id unknown
+			k, err := readCredential(ctx, st, svcAccount(cfg.Server, cid))
+			if errors.Is(err, secret.ErrNotFound) {
+				continue
+			}
+			if err == nil {
+				tokID = k.ID
+			}
+		}
+		switch {
+		case r.Path != "" && tokID != "":
+			fmt.Fprintf(stderr, "a service token %s may still be live (clone %s); revoke it with: rig-relay uninstall --repo %s\n", tokID, cid, shellQuote(r.Path))
+		case r.Path != "":
+			fmt.Fprintf(stderr, "a service token of clone %s may still be live; revoke it with: rig-relay uninstall --repo %s\n", cid, shellQuote(r.Path))
+		case tokID != "":
+			fmt.Fprintf(stderr, "a service token %s may still be live (clone %s, no path); revoke it with: rig-hq admin token revoke %s\n", tokID, cid, tokID)
+		default:
+			fmt.Fprintf(stderr, "a service token of clone %s may still be live (no path, no id)\n", cid)
+		}
+	}
+}
+
+// shellQuote quotes s for a POSIX shell only when it needs it.
+func shellQuote(s string) string {
+	if s != "" && strings.Trim(s, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/._-+=:,@") == "" {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// identity is what uninstall knows of --repo. common is set when git found the
+// clone; with neither common nor cause the clone is deleted; cause means not known.
+type identity struct {
+	common, cloneID string
+	cause           error
+}
+
+func identify(ctx context.Context, repo string) identity {
+	if _, err := os.Stat(repo); errors.Is(err, fs.ErrNotExist) {
+		return identity{}
+	} else if err != nil {
+		return identity{cause: err}
+	}
+	cmd := exec.CommandContext(ctx, "git", "-C", repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	var gerr bytes.Buffer
+	cmd.Stderr = &gerr
+	out, err := cmd.Output()
+	if err != nil {
+		if strings.Contains(gerr.String(), "not a git repository") {
+			return identity{}
+		}
+		return identity{cause: fmt.Errorf("git: %v: %s", err, strings.TrimSpace(gerr.String()))}
+	}
+	common := strings.TrimSpace(string(out))
+	b, err := os.ReadFile(filepath.Join(peekState(common, "").root, "clone-id"))
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return identity{common: common}
+	case err != nil:
+		return identity{common: common, cause: err}
+	case strings.TrimSpace(string(b)) == "":
+		return identity{common: common, cause: errors.New("the clone-id file is empty")}
+	}
+	return identity{common: common, cloneID: strings.TrimSpace(string(b))}
 }

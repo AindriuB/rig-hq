@@ -331,7 +331,7 @@ func TestUninstall(t *testing.T) { // AC8
 	if err := os.WriteFile(e.calls, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	code, _, errOut := e.run("", "uninstall", "--repo", e.repo)
+	code, _, errOut := e.run("", append([]string{"uninstall", "--repo", e.repo}, e.flags()...)...)
 	if code != 0 {
 		t.Fatalf("exit %d: %s", code, errOut)
 	}
@@ -350,7 +350,7 @@ func TestUninstall(t *testing.T) { // AC8
 			t.Errorf("%s was removed: %v", p, err)
 		}
 	}
-	code, out, _ := e.run("", "uninstall", "--repo", e.repo)
+	code, out, _ := e.run("", append([]string{"uninstall", "--repo", e.repo}, e.flags()...)...)
 	if code != 0 || !strings.Contains(out, "not installed") {
 		t.Fatalf("second uninstall: %d %q", code, out)
 	}
