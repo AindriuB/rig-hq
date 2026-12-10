@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"os"
@@ -707,7 +708,8 @@ func installCmd(ctx context.Context, args []string, getenv func(string) string, 
 		}
 		err = relayconf.UpdateSaved(cfgPath, "", func(s *relayconf.Saved) error {
 			r := s.Clones[cloneID]
-			r.ServiceTokenID = tok.ID
+			// The path and service id go with the token id, so uninstall can find it by path.
+			r.ServiceTokenID, r.Path, r.ServiceID = tok.ID, svc, install.ID(svc)
 			s.Clones[cloneID] = r
 			return nil
 		})
@@ -986,22 +988,31 @@ func uninstallCmd(ctx context.Context, args []string, getenv func(string) string
 	}
 	env := install.Env{Getenv: getenv, Stdout: stdout, Stderr: stderr, LingerDir: lingerDir}
 	given := absRepo
-	common, cerr := source.Runner{Repo: absRepo}.CommonDir(ctx)
-	var cloneID string
-	skipUnit := false
+	id := identify(ctx, absRepo)
+	common := id.common
 	cfgPath, perr := configPath(c)
 	var saved relayconf.Saved
 	var serr error
 	if perr == nil && cfgPath != "" {
 		saved, serr = relayconf.ReadSaved(cfgPath, "")
 	}
+	// recordsErr is why the records could not be read, if they could not.
+	var recordsErr error
+	switch {
+	case perr != nil:
+		recordsErr = fmt.Errorf("--config: %v", perr)
+	case cfgPath == "":
+		recordsErr = errors.New("no config file location; give --config")
+	case serr != nil:
+		recordsErr = serr
+	}
 	exit := 0
-	if cerr == nil {
-		cloneID = peekState(common, "").cloneID()
+	skipUnit := false
+	if common != "" {
 		// Act on the service at the recorded path; an unreadable record counts as none.
 		var rec relayconf.Clone
-		if serr == nil {
-			rec = saved.Clones[cloneID]
+		if recordsErr == nil && id.cloneID != "" {
+			rec = saved.Clones[id.cloneID]
 		}
 		var other bool
 		absRepo, other = servicePath(ctx, absRepo, common, rec, false)
@@ -1016,9 +1027,9 @@ func uninstallCmd(ctx context.Context, args []string, getenv func(string) string
 		fmt.Fprintf(stderr, "rig-relay: uninstall: %v\n", err)
 		return 1
 	}
-	if cerr == nil {
+	if common != "" {
 		var recs *relayconf.Saved
-		if perr == nil && cfgPath != "" && serr == nil {
+		if recordsErr == nil {
 			recs = &saved
 		}
 		if err := removeOldServices(ctx, plat, given, common, absRepo, recs, env); err != nil {
@@ -1027,43 +1038,50 @@ func uninstallCmd(ctx context.Context, args []string, getenv func(string) string
 		}
 	}
 
-	// Which clones' service tokens to revoke.
+	// The Rule: exit stays 0 only when every token is revoked or positively
+	// shown absent. Each path below that cannot tell sets exit to 1.
 	type target struct{ id, rec string } // clone-id, R
-	var targets []target
-	if cerr == nil {
-		if cloneID == "" {
-			return exit // a clone with no clone-id never had a token
+	byPath := func() []target {
+		var ts []target
+		for cid, r := range saved.Clones {
+			if r.Path == given || (common != "" && r.Path == absRepo) {
+				ts = append(ts, target{id: cid, rec: r.ServiceTokenID})
+			}
 		}
-		t := target{id: cloneID}
-		if perr == nil && cfgPath != "" {
+		sort.Slice(ts, func(i, j int) bool { return ts[i].id < ts[j].id })
+		return ts
+	}
+	var targets []target
+	switch {
+	case id.cause != nil: // not known: no DELETE
+		fmt.Fprintf(stderr, "rig-relay: uninstall: could not tell whether this clone has a service token: %v; a token may still be live\n", id.cause)
+		if recordsErr != nil {
+			fmt.Fprintf(stderr, "rig-relay: uninstall: the records could not be read: %v\n", recordsErr)
+		} else {
+			for _, tg := range byPath() {
+				if tg.rec != "" {
+					fmt.Fprintf(stderr, "the service token %s may be live; revoke it with: rig-hq admin token revoke %s\n", tg.rec, tg.rec)
+				}
+			}
+		}
+		return 1
+	case id.cloneID != "":
+		t := target{id: id.cloneID}
+		if recordsErr != nil {
 			if serr != nil {
 				fmt.Fprintf(stderr, "rig-relay: uninstall: %v\n", serr)
-				exit = 1 // R counts as empty
-			} else {
-				t.rec = saved.Clones[cloneID].ServiceTokenID
 			}
+			exit = 1 // R counts as empty
+		} else {
+			t.rec = saved.Clones[id.cloneID].ServiceTokenID
 		}
 		targets = append(targets, t)
-	} else {
-		// The clone is gone: its records are found by path.
-		if perr != nil {
-			fmt.Fprintf(stderr, "rig-relay: uninstall: --config: %v\n", perr)
+	default: // a deleted clone, or one with no clone-id: records are found by path
+		if recordsErr != nil {
+			fmt.Fprintf(stderr, "rig-relay: uninstall: could not tell whether this clone has a service token: %v; a token may still be live\n", recordsErr)
 			return 1
 		}
-		if cfgPath == "" {
-			return exit
-		}
-		if serr != nil {
-			fmt.Fprintf(stderr, "rig-relay: uninstall: %v\n", serr)
-			return 1
-		}
-		for id, r := range saved.Clones {
-			if r.Path == given {
-				targets = append(targets, target{id: id, rec: r.ServiceTokenID})
-			}
-		}
-		sort.Slice(targets, func(i, j int) bool { return targets[i].id < targets[j].id })
-		if len(targets) == 0 {
+		if targets = byPath(); len(targets) == 0 {
 			return exit
 		}
 	}
@@ -1178,4 +1196,41 @@ func uninstallCmd(ctx context.Context, args []string, getenv func(string) string
 		}
 	}
 	return exit
+}
+
+// identity is what uninstall knows of --repo. common is set when git found the
+// clone; with neither common nor cause the clone is deleted; cause means not known.
+type identity struct {
+	common, cloneID string
+	cause           error
+}
+
+func identify(ctx context.Context, repo string) identity {
+	if _, err := os.Stat(repo); errors.Is(err, fs.ErrNotExist) {
+		return identity{}
+	} else if err != nil {
+		return identity{cause: err}
+	}
+	cmd := exec.CommandContext(ctx, "git", "-C", repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	var gerr bytes.Buffer
+	cmd.Stderr = &gerr
+	out, err := cmd.Output()
+	if err != nil {
+		if strings.Contains(gerr.String(), "not a git repository") {
+			return identity{}
+		}
+		return identity{cause: fmt.Errorf("git: %v: %s", err, strings.TrimSpace(gerr.String()))}
+	}
+	common := strings.TrimSpace(string(out))
+	b, err := os.ReadFile(filepath.Join(peekState(common, "").root, "clone-id"))
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return identity{common: common}
+	case err != nil:
+		return identity{common: common, cause: err}
+	case strings.TrimSpace(string(b)) == "":
+		return identity{common: common, cause: errors.New("the clone-id file is empty")}
+	}
+	return identity{common: common, cloneID: strings.TrimSpace(string(b))}
 }
