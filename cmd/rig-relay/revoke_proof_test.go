@@ -1459,3 +1459,66 @@ func TestRevokeProofNoInstall(t *testing.T) { // AC18
 		}
 	})
 }
+
+// editRecord rewrites the saved record of clone id.
+func (e *ienv) editRecord(id string, fn func(r *relayconf.Clone)) {
+	e.t.Helper()
+	if err := relayconf.UpdateSaved(filepath.Join(e.cfgDir, "config.json"), "", func(s *relayconf.Saved) error {
+		r := s.Clones[id]
+		fn(&r)
+		s.Clones[id] = r
+		return nil
+	}); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+// f-r6j8: uninstall branches the Decisions specify that no other test reached.
+func TestRevokeProofUncovered(t *testing.T) {
+	t.Run("record with no path is listed by its id", func(t *testing.T) {
+		e, n := noInstallEnv(t, "a")
+		e.editRecord(n.id, func(r *relayconf.Clone) { r.Path = "" })
+		p := &proof{e: e}
+		p.run(t, "uninstall", 0, func() (int, string, string) { return e.at(n.gone, "uninstall") })
+		p.check(t)
+		contain(t, p.last().errText, "no install found at "+n.gone, "rig-hq admin token revoke tok-id-1")
+		if len(e.deletes()) != 0 {
+			t.Error("a DELETE was sent")
+		}
+	})
+	t.Run("R empty, K unreadable is listed", func(t *testing.T) {
+		e, n := noInstallEnv(t, "a")
+		e.editRecord(n.id, func(r *relayconf.Clone) { r.ServiceTokenID = "" })
+		e.setK(svcAccount(e.server, n.id), "{not json")
+		p := &proof{e: e}
+		p.run(t, "uninstall", 0, func() (int, string, string) { return e.at(n.gone, "uninstall") })
+		p.check(t)
+		contain(t, p.last().errText, "clone "+n.id+" may still be live", "rig-relay uninstall --repo "+shellQuote(n.path))
+	})
+	t.Run("keychain delete fails after a 204", func(t *testing.T) {
+		e := newIenv(t)
+		e.installed()
+		lock := e.store + ".lock"
+		_ = os.Remove(lock)
+		if err := os.Mkdir(lock, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		p := &proof{e: e}
+		p.run(t, "uninstall", 1, e.uninstall)
+		p.check(t)
+		if strings.Contains(p.last().out, "service token revoked") {
+			t.Errorf("claims a revocation: %q", p.last().out)
+		}
+		contain(t, p.last().errText, "tok-id-1", "revoke it with")
+	})
+	t.Run("a path under a regular file is not known", func(t *testing.T) {
+		e, n := noInstallEnv(t, "a")
+		if err := os.WriteFile(n.gone, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		p := &proof{e: e}
+		p.run(t, "uninstall", 1, func() (int, string, string) { return e.at(filepath.Join(n.gone, "sub"), "uninstall") })
+		p.check(t)
+		contain(t, p.last().errText, "could not tell whether this clone has a service token", "may still be live")
+	})
+}
