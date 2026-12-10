@@ -312,10 +312,10 @@ developer's only team; with several teams and none of these it exits 2 and
 lists them. The repo key comes from `--remote`, else the clone's saved remote,
 else `origin`; with no `origin` and other remotes it exits 2 naming `--remote`.
 Saved choices live in the relay config file, never in the repository. A team the
-developer has not joined, or a repo not yet registered, needs admin approval:
-`install` then ends in `approval_required` with the admin commands to run. If
-the developer's own registration request is pending for an unmapped repo, events
-still sync. A repo mapped to another team refuses the service token (403
+developer has not joined, or a repo mapped to another team, needs admin
+approval: `install` then ends in `approval_required` with the admin commands to
+run. While the developer waits to join a team, events from a repo mapped to no
+team still sync. A repo mapped to another team refuses the service token (403
 `REPO_NOT_REGISTERED`): `install` stops before syncing or installing the
 service, and must be run again after approval.
 
