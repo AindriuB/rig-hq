@@ -1051,6 +1051,32 @@ func uninstallCmd(ctx context.Context, args []string, getenv func(string) string
 		sort.Slice(ts, func(i, j int) bool { return ts[i].id < ts[j].id })
 		return ts
 	}
+	// The settings: without them nothing can be learnt about K.
+	var cause error
+	var cfg relayconf.Config
+	var st secret.Store
+	resolved := false
+	resolve := func() {
+		if resolved {
+			return
+		}
+		resolved = true
+		switch {
+		case perr != nil:
+			cause = fmt.Errorf("--config: %v", perr)
+		case cfgPath == "":
+			cause = errors.New("no config file location; give --config")
+		default:
+			var lerr bytes.Buffer
+			var lcode int
+			if cfg, lcode = loadConf(c, relayconf.Overrides{}, getenv, &lerr); lcode != 0 {
+				cause = errors.New(strings.TrimSpace(strings.TrimPrefix(lerr.String(), "rig-relay: ")))
+			} else if st, err = openStore(cfg); err != nil {
+				cause = fmt.Errorf("open credential store: %v", err)
+			}
+		}
+	}
+
 	var targets []target
 	switch {
 	case id.cause != nil: // not known: no DELETE
@@ -1082,28 +1108,12 @@ func uninstallCmd(ctx context.Context, args []string, getenv func(string) string
 			return 1
 		}
 		if targets = byPath(); len(targets) == 0 {
+			resolve()
+			listUnfound(ctx, stderr, given, saved, cause, cfg, st)
 			return exit
 		}
 	}
-
-	// The settings: without them nothing can be learnt about K.
-	var cause error
-	var cfg relayconf.Config
-	var st secret.Store
-	switch {
-	case perr != nil:
-		cause = fmt.Errorf("--config: %v", perr)
-	case cfgPath == "":
-		cause = errors.New("no config file location; give --config")
-	default:
-		var lerr bytes.Buffer
-		var lcode int
-		if cfg, lcode = loadConf(c, relayconf.Overrides{}, getenv, &lerr); lcode != 0 {
-			cause = errors.New(strings.TrimSpace(strings.TrimPrefix(lerr.String(), "rig-relay: ")))
-		} else if st, err = openStore(cfg); err != nil {
-			cause = fmt.Errorf("open credential store: %v", err)
-		}
-	}
+	resolve()
 
 	var secrets []string
 	keep := func(id, why string) {
@@ -1147,9 +1157,8 @@ func uninstallCmd(ctx context.Context, args []string, getenv func(string) string
 		if cause != nil {
 			if tg.rec != "" {
 				keep(tg.rec, cause.Error())
-			} else {
-				fmt.Fprintf(stderr, "rig-relay: uninstall: the service token could not be checked: %v\n", cause)
 			}
+			fmt.Fprintf(stderr, "rig-relay: uninstall: the service token could not be checked: %v; a token may still be live\n", cause)
 			exit = 1
 			continue
 		}
@@ -1196,6 +1205,48 @@ func uninstallCmd(ctx context.Context, args []string, getenv func(string) string
 		}
 	}
 	return exit
+}
+
+// listUnfound is the "no install found" warning: it names every saved record
+// that may still hold a live token, and revokes nothing.
+func listUnfound(ctx context.Context, stderr io.Writer, given string, saved relayconf.Saved, cause error, cfg relayconf.Config, st secret.Store) {
+	fmt.Fprintf(stderr, "rig-relay: uninstall: no install found at %s\n", given)
+	ids := make([]string, 0, len(saved.Clones))
+	for cid := range saved.Clones {
+		ids = append(ids, cid)
+	}
+	sort.Strings(ids)
+	for _, cid := range ids {
+		r := saved.Clones[cid]
+		tokID := r.ServiceTokenID
+		if tokID == "" && cause == nil { // out of reach: K may be live, its id unknown
+			k, err := readCredential(ctx, st, svcAccount(cfg.Server, cid))
+			if errors.Is(err, secret.ErrNotFound) {
+				continue
+			}
+			if err == nil {
+				tokID = k.ID
+			}
+		}
+		switch {
+		case r.Path != "" && tokID != "":
+			fmt.Fprintf(stderr, "a service token %s may still be live (clone %s); revoke it with: rig-relay uninstall --repo %s\n", tokID, cid, shellQuote(r.Path))
+		case r.Path != "":
+			fmt.Fprintf(stderr, "a service token of clone %s may still be live; revoke it with: rig-relay uninstall --repo %s\n", cid, shellQuote(r.Path))
+		case tokID != "":
+			fmt.Fprintf(stderr, "a service token %s may still be live (clone %s, no path); revoke it with: rig-hq admin token revoke %s\n", tokID, cid, tokID)
+		default:
+			fmt.Fprintf(stderr, "a service token of clone %s may still be live (no path, no id)\n", cid)
+		}
+	}
+}
+
+// shellQuote quotes s for a POSIX shell only when it needs it.
+func shellQuote(s string) string {
+	if s != "" && strings.Trim(s, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/._-+=:,@") == "" {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // identity is what uninstall knows of --repo. common is set when git found the
