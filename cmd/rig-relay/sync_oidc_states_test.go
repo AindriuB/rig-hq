@@ -182,6 +182,9 @@ func TestOIDCSignInStatusWithUnit(t *testing.T) { // AC2
 	if code != 5 || r.State != "sync_failed" || r.Credential.State != "present" {
 		t.Fatalf("exit %d state %q cred %q: %s", code, r.State, r.Credential.State, errOut)
 	}
+	if !strings.Contains(r.Error, "issuer unreachable") {
+		t.Errorf("error does not name the issuer: %q", r.Error)
+	}
 }
 
 // The first refresh succeeds and gives a token that is stale at once; the rig
@@ -220,6 +223,9 @@ func TestOIDCSignInAtStep8(t *testing.T) { // AC2
 			}
 			if _, err := os.Stat(e.unit(".service")); err != nil {
 				t.Errorf("unit not written: %v", err)
+			}
+			if c.state == "sync_failed" && !strings.Contains(r.Error, "issuer unreachable") {
+				t.Errorf("error does not name the issuer: %q", r.Error)
 			}
 			if strings.Contains(out+errOut, "a2") && strings.Contains(out+errOut, "Bearer") {
 				t.Errorf("output holds a token")
@@ -308,8 +314,8 @@ func TestOIDCSignInAtEachHQCall(t *testing.T) { // AC2
 	}
 }
 
-// An issuer that cannot be reached is named in the error, whether or not a
-// unit is installed.
+// An issuer that cannot be reached is named in the error: install, status with
+// no unit, and (below and in TestOIDCSignInAtStep8) status with one and step 8.
 func TestOIDCSignInErrorNamesIssuer(t *testing.T) { // AC2
 	closed := httptest.NewServer(http.NotFoundHandler())
 	dead := closed.URL
@@ -319,7 +325,11 @@ func TestOIDCSignInErrorNamesIssuer(t *testing.T) { // AC2
 	e.storeOIDC(dead, "r")
 	code, r, out, _ := e.installJSON("")
 	if code != 5 || !strings.Contains(r.Error, "issuer unreachable") {
-		t.Fatalf("exit %d error %q: %s", code, r.Error, out)
+		t.Fatalf("install: exit %d error %q: %s", code, r.Error, out)
+	}
+	code, r, out, _ = e.statusJSON()
+	if code != 7 || !strings.Contains(r.Error, "issuer unreachable") {
+		t.Fatalf("status, no unit: exit %d error %q: %s", code, r.Error, out)
 	}
 }
 

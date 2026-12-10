@@ -20,6 +20,7 @@ import (
 type fake struct {
 	srv         *httptest.Server
 	noDevice    bool
+	badDevice   bool // device_authorization_endpoint is a number
 	devForm     map[string][]string
 	pollReplies []string // error codes in order; "" = success
 	polls       atomic.Int32
@@ -39,7 +40,9 @@ func newFake(t *testing.T) *fake {
 			"issuer": f.srv.URL, "authorization_endpoint": f.srv.URL + "/auth",
 			"token_endpoint": f.srv.URL + "/token", "jwks_uri": f.srv.URL + "/jwks",
 		}
-		if !f.noDevice {
+		if f.badDevice {
+			d["device_authorization_endpoint"] = 5
+		} else if !f.noDevice {
 			d["device_authorization_endpoint"] = f.srv.URL + "/device"
 		}
 		json.NewEncoder(w).Encode(d)
@@ -521,7 +524,7 @@ func TestRefreshOutcomeEdges(t *testing.T) {
 	for name, c := range map[string]struct {
 		token  *answer // nil: the fake answers
 		fn     func(map[string][]string) (int, map[string]any)
-		claims bool  // the discovery document types device_authorization_endpoint as a number
+		bad    bool  // the discovery document types device_authorization_endpoint as a number
 		cancel bool  // cancel the ctx as the token request goes out
 		want   error // nil: none of the three
 	}{
@@ -529,12 +532,13 @@ func TestRefreshOutcomeEdges(t *testing.T) {
 		"200 with a non-json body":               {token: &answer{200, "ok"}},
 		"200 json without a token":               {fn: func(map[string][]string) (int, map[string]any) { return 200, map[string]any{"expires_in": 60} }},
 		"plain 500":                              {fn: func(map[string][]string) (int, map[string]any) { return 500, nil }, want: ErrIssuerUnreachable},
-		"discovery claims unusable":              {claims: true, want: ErrIssuerUnreachable},
+		"discovery document does not decode":     {bad: true, want: ErrIssuerUnreachable},
 		"ctx cancelled during the token request": {cancel: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newFake(t)
 			f.refreshFn = c.fn
+			f.badDevice = c.bad
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			cfg := f.cfg()
