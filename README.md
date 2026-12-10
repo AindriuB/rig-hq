@@ -299,7 +299,7 @@ The developer then runs, in a clone, either of the two forms the command
 prints:
 
     rig relay install --invite -                  # paste the invite on stdin
-    RIGHQ_RELAY_INVITE=rhqi_… rig relay install   # the invite from the environment
+    RIGHQ_RELAY_INVITE='<url>#rhqi_…' rig relay install   # the invite from the environment
 
 (`<url>#rhqi_…` is the whole invite; its address is the server for that run.)
 One `install` redeems the invite, signs the developer in, registers the repo
@@ -311,10 +311,13 @@ the clone's saved team, the invite's team, the saved default team and the
 developer's only team; with several teams and none of these it exits 2 and
 lists them. The repo key comes from `--remote`, else the clone's saved remote,
 else `origin`; with no `origin` and other remotes it exits 2 naming `--remote`.
-Saved choices live in the relay config file, never in the repository. A repo
-mapped to another team, or a team the developer has not joined, needs admin
-approval: `install` then ends in `approval_required` with the admin commands to
-run, and events still sync.
+Saved choices live in the relay config file, never in the repository. A team the
+developer has not joined, or a repo not yet registered, needs admin approval:
+`install` then ends in `approval_required` with the admin commands to run. If
+the developer's own registration request is pending for an unmapped repo, events
+still sync. A repo mapped to another team refuses the service token (403
+`REPO_NOT_REGISTERED`): `install` stops before syncing or installing the
+service, and must be run again after approval.
 
 `rig relay status [--repo DIR] [--json]` shows the same picture without syncing
 or writing anything: server, subject, developer credential, service token,
@@ -325,11 +328,11 @@ contains an invite or a token.
 
 Running `install` again is the repair path: it stops the service, renews the
 service token (revoking the replaced one), repeats a registration or join
-request that is still pending, syncs and restarts. `rig relay uninstall` stops
+request that is still pending, syncs and restarts. `rig relay uninstall --repo DIR` stops
 and removes the service and revokes the clone's service token; it keeps the
 synced history, team access, the checkpoint and the developer credential. If
 the server cannot be reached, it keeps the token entry, prints the token id and
-`rig-hq admin token revoke ID`, and exits 1; running `uninstall` again retries.
+`rig-hq admin token revoke ID`, and exits 1; running `uninstall --repo DIR` again retries.
 
 Every `install` and `status` ends in one state, with this exit code:
 
@@ -340,7 +343,7 @@ Every `install` and `status` ends in one state, with this exit code:
 | `approval_required` | your registration or join request is pending; `next_action` lists the admin commands | 3 |
 | `sign_in_required` | no developer credential, or it is expired, rejected or lacks `rig.read` | 4 |
 | `sync_failed` | the sync failed, or (`status`) the service is not running | 5 |
-| `not_visible` | registered, but the developer cannot see the repo yet | 6 |
+| `not_visible` | the developer cannot see the repo's events yet: not registered, the mint was refused, or events are not yet synced; follow `next_action` | 6 |
 | `not_installed` | `status` only: no service and no service token | 7 |
 
 A usage error exits 2 (`--json` state `usage`) and any other failure exits 1
