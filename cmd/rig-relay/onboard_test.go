@@ -1415,3 +1415,45 @@ func TestOnboardStatusScanErrorIgnored(t *testing.T) { // AC8
 		})
 	}
 }
+
+// A non-member of both teams, with a request pending for another team, still
+// registers for the chosen team.
+func TestOnboardRepairNonMemberOtherTeam(t *testing.T) { // AC16 (1)
+	e := repairEnv(t, []string{"t1"}, "pending", "a", "a")
+	e.installJSON("", "--team", "b")
+	if got := registrationTeams(e); len(got) != 1 || !strings.Contains(got[0], `"b"`) {
+		t.Errorf("requests %s %v", e.hq.paths(), got)
+	}
+}
+
+// The second /v1/me read feeds the mint: a refused mint after a first
+// registration by a non-member is approval_required, not not_visible.
+func TestOnboardFirstRegistrationRefusedMint(t *testing.T) { // AC3
+	e := repairEnv(t, []string{"t1"}, "not_registered", "")
+	e.hq.mintRefused = true
+	code, r, _, errOut := e.installJSON("", "--team", "other")
+	if code != 3 || r.State != "approval_required" {
+		t.Errorf("exit %d state %q: %s", code, r.State, errOut)
+	}
+}
+
+func TestOnboardNoJoinOnVisibleRepo(t *testing.T) { // AC16
+	e := repairEnv(t, []string{"t1"}, "visible", "")
+	e.installJSON("", "--team", "other")
+	if n := len(e.hq.calls("POST", "/v1/join-requests")); n != 0 {
+		t.Errorf("%d join requests, want none: %s", n, e.hq.paths())
+	}
+}
+
+// A failing scan on a registered_empty repo is an error, not ready_empty.
+func TestOnboardStatusScanErrorRegisteredEmpty(t *testing.T) { // AC8
+	e := newIenv(t)
+	e.login()
+	e.install()
+	e.hq.repoState = "registered_empty"
+	e.write(filepath.Join(e.bin, "rig"), "#!/bin/sh\n[ \"$1\" = events ] && exit 1\nexit 0\n")
+	code, r, _, _ := e.statusJSON()
+	if code != 1 || r.State != "error" {
+		t.Errorf("exit %d state %q error %q, want 1 error", code, r.State, r.Error)
+	}
+}
