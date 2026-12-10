@@ -368,6 +368,27 @@ func TestRevokeProofNotARepository(t *testing.T) { // AC5, f-xf89: P exists, its
 	}
 }
 
+func TestRevokeProofGitfileDangling(t *testing.T) { // f-mekm: git 2.56 wording, any git version
+	e := newIenv(t)
+	e.installed()
+	id, unit := e.cloneID(), e.unit(".service")
+	if err := os.RemoveAll(filepath.Join(e.repo, ".git")); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(e.bin, "git")
+	_ = os.Remove(p)
+	e.write(p, "#!/bin/sh\necho 'fatal: gitfile does not point to a valid repository: "+e.repo+"/.git' >&2\nexit 128\n")
+	pr := &proof{e: e}
+	pr.run(t, "uninstall", 0, func() (int, string, string) { return e.at(e.repo, "uninstall") })
+	pr.check(t)
+	if _, err := os.Stat(unit); err == nil {
+		t.Error("unit remains")
+	}
+	if !e.hq.revoked["tok-id-1"] || e.hasK(svcAccount(e.server, id)) || e.recordID(id) != "" {
+		t.Error("the token was not revoked and cleared")
+	}
+}
+
 func scenDeletedCloneDown(t *testing.T) *proof {
 	e := newIenv(t)
 	e.installed()
