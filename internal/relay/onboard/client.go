@@ -269,12 +269,10 @@ func (c *Client) MintServiceToken(ctx context.Context, repo, cloneID string) (Se
 	return ServiceToken{ID: r.ID, Token: r.Token, ExpiresAt: r.ExpiresAt}, nil
 }
 
-// RevokeServiceToken revokes a service token; an already gone token is fine.
+// RevokeServiceToken revokes a service token. A 404 is an *APIError: the server
+// answers it both for a gone token and for one the caller may not delete, so the
+// caller decides by the credential it used.
 func (c *Client) RevokeServiceToken(ctx context.Context, id string) error {
 	_, err := c.do(ctx, http.MethodDelete, "/v1/relay-tokens/"+url.PathEscape(id), nil, true, nil)
-	var ae *APIError
-	if errors.As(err, &ae) && ae.Status == http.StatusNotFound {
-		return nil
-	}
 	return err
 }
