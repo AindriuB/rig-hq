@@ -23,6 +23,7 @@ import (
 
 	"github.com/AindriuB/rig-hq/internal/relay/client"
 	"github.com/AindriuB/rig-hq/internal/relay/install"
+	"github.com/AindriuB/rig-hq/internal/relay/oidcdev"
 	"github.com/AindriuB/rig-hq/internal/relay/onboard"
 	"github.com/AindriuB/rig-hq/internal/relay/relayconf"
 	"github.com/AindriuB/rig-hq/internal/relay/secret"
@@ -88,6 +89,22 @@ func apiStatus(err error) (int, string) {
 		return ae.Status, ae.Code
 	}
 	return 0, ""
+}
+
+// refreshOutcome records a failed OIDC token refresh in f and reports whether
+// err was one: no refresh token, a rejected one, or an unreachable issuer.
+func refreshOutcome(f *onboard.Facts, err error) bool {
+	switch {
+	case errors.Is(err, oidcdev.ErrNoRefreshToken):
+		f.Cred = onboard.CredExpired
+	case errors.Is(err, oidcdev.ErrRefreshRejected):
+		f.Cred = onboard.CredRejected
+	case errors.Is(err, oidcdev.ErrIssuerUnreachable):
+		f.Unreachable = err
+	default:
+		return false
+	}
+	return true
 }
 
 // report prints the outcome of install or status and returns its exit code.
@@ -575,6 +592,8 @@ func installCmd(ctx context.Context, args []string, getenv func(string) string, 
 	// apiErr maps an HQ failure on the developer credential to a state, or exit 1.
 	apiErr := func(what string, err error) (int, bool) {
 		switch status, _ := apiStatus(err); {
+		case refreshOutcome(&f, err):
+			return finish(""), true
 		case errors.Is(err, onboard.ErrUnreachable):
 			f.Unreachable = err
 			return finish(""), true
@@ -770,6 +789,9 @@ func installCmd(ctx context.Context, args []string, getenv func(string) string, 
 
 	// Step 8: check.
 	if me, err = hq.Me(ctx, repoKey); err != nil {
+		if refreshOutcome(&f, err) {
+			return finish("")
+		}
 		if errors.Is(err, onboard.ErrUnreachable) {
 			f.Unreachable = err
 			return finish("")
@@ -783,10 +805,12 @@ func installCmd(ctx context.Context, args []string, getenv func(string) string, 
 	f.Me = &me
 	if me.Repo != nil && me.Repo.State == "registered_empty" {
 		n, err := localEvents(ctx, source.Runner{Bin: cfg.Rig, Repo: absRepo, Remote: remote}, filepath.Join(dir.Path(), "cursor"), true)
-		if err != nil {
+		switch {
+		case err == nil:
+			f.LocalEvents = n
+		case !f.SyncFailed: // a failed sync outranks a failed scan
 			return fail("install: count local events: %v", err)
 		}
-		f.LocalEvents = n
 	}
 	return finish("")
 }
@@ -917,6 +941,7 @@ func statusCmd(ctx context.Context, args []string, getenv func(string) string, s
 	}
 	if err != nil {
 		switch status, _ := apiStatus(err); {
+		case refreshOutcome(&f, err):
 		case errors.Is(err, onboard.ErrUnreachable):
 			f.Unreachable = err
 		case status == http.StatusUnauthorized:

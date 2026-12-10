@@ -24,6 +24,16 @@ import (
 // ErrUnreachable marks a transport failure: no answer from HQ.
 var ErrUnreachable = errors.New("HQ unreachable")
 
+// credentialError is a failed token fetch. Its text is scrubbed; Unwrap keeps
+// the cause for errors.Is and errors.As.
+type credentialError struct {
+	msg string
+	err error
+}
+
+func (e *credentialError) Error() string { return e.msg }
+func (e *credentialError) Unwrap() error { return e.err }
+
 // APIError is any non-2xx answer from HQ.
 type APIError struct {
 	Status        int
@@ -151,7 +161,7 @@ func (c *Client) do(ctx context.Context, method, path string, body any, auth boo
 		}
 		tok, err := c.Token(ctx)
 		if err != nil {
-			return 0, errors.New("credential: " + scrub(err.Error(), secrets...))
+			return 0, &credentialError{msg: "credential: " + scrub(err.Error(), secrets...), err: err}
 		}
 		secrets = append(secrets, tok)
 		req.Header.Set("Authorization", "Bearer "+tok)

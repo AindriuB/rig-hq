@@ -448,3 +448,63 @@ func TestRefreshWaiterRetriesFailedPersist(t *testing.T) {
 		t.Fatalf("refreshes=%d", n)
 	}
 }
+
+func TestRefreshErrorsAreTyped(t *testing.T) {
+	closed := httptest.NewServer(http.NotFoundHandler())
+	deadURL := closed.URL
+	closed.Close()
+	reply := func(code int, body map[string]any) func(map[string][]string) (int, map[string]any) {
+		return func(map[string][]string) (int, map[string]any) { return code, body }
+	}
+	for name, c := range map[string]struct {
+		cfg     func(*fake) Config
+		refresh string
+		fn      func(map[string][]string) (int, map[string]any)
+		want    error // nil: none of the three
+	}{
+		"no refresh token": {refresh: "", want: ErrNoRefreshToken},
+		"invalid_grant":    {refresh: "R", fn: reply(400, map[string]any{"error": "invalid_grant"}), want: ErrRefreshRejected},
+		"5xx with json":    {refresh: "R", fn: reply(503, map[string]any{"error": "server_error"}), want: ErrIssuerUnreachable},
+		"5xx empty":        {refresh: "R", fn: reply(502, nil), want: ErrIssuerUnreachable},
+		"discovery fails":  {cfg: func(*fake) Config { return Config{Issuer: deadURL, ClientID: "relay"} }, refresh: "R", want: ErrIssuerUnreachable},
+		"invalid_client":   {refresh: "R", fn: reply(401, map[string]any{"error": "invalid_client"})},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFake(t)
+			f.refreshFn = c.fn
+			cfg := f.cfg()
+			if c.cfg != nil {
+				cfg = c.cfg(f)
+			}
+			err := NewSource(cfg, Tokens{Access: "A0", Refresh: c.refresh}, nil).Refresh(context.Background())
+			if err == nil {
+				t.Fatal("no error")
+			}
+			for _, k := range []error{ErrNoRefreshToken, ErrRefreshRejected, ErrIssuerUnreachable} {
+				if got := errors.Is(err, k); got != (k == c.want) {
+					t.Errorf("errors.Is(%v) = %v for %q", k, got, err)
+				}
+			}
+		})
+	}
+}
+
+func TestRefreshTransportFailureIsUnreachable(t *testing.T) {
+	f := newFake(t)
+	f.refreshFn = okRefresh
+	cfg := f.cfg()
+	cfg.HTTP = &http.Client{Transport: roundTripFn(func(r *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(r.URL.Path, "/token") {
+			return nil, errors.New("connection reset")
+		}
+		return http.DefaultTransport.RoundTrip(r)
+	})}
+	err := NewSource(cfg, Tokens{Access: "A0", Refresh: "R"}, nil).Refresh(context.Background())
+	if !errors.Is(err, ErrIssuerUnreachable) {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+type roundTripFn func(*http.Request) (*http.Response, error)
+
+func (f roundTripFn) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
