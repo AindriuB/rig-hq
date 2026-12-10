@@ -116,7 +116,8 @@ func TestClientRequests(t *testing.T) {
 		ts = server(t, code, ``, &s)
 		err = client(ts.URL).RevokeServiceToken(ctx, "i1")
 		ts.Close()
-		if err != nil || s.method != "DELETE" || s.path != "/v1/relay-tokens/i1" || s.auth == "" {
+		var ae *APIError
+		if (code == 204) != (err == nil) || (code == 404 && (!errors.As(err, &ae) || ae.Status != 404)) || s.method != "DELETE" || s.path != "/v1/relay-tokens/i1" || s.auth == "" {
 			t.Fatalf("revoke %d: %v %+v", code, err, s)
 		}
 	}
