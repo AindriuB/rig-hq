@@ -390,10 +390,9 @@ func TestRevokeProofDeletedCloneRetry(t *testing.T) { // AC6
 		t.Fatal(err)
 	}
 	e.hqDown(true)
-	code, _, errText := e.at(e.repo, "uninstall")
-	if code != 1 {
-		t.Fatalf("exit %d: %s", code, errText)
-	}
+	p := &proof{e: e}
+	r := p.run(t, "uninstall, HQ down", 1, func() (int, string, string) { return e.at(e.repo, "uninstall") })
+	errText := r.errText
 	contain(t, errText, "tok-id-1", adminRevoke)
 	if _, err := os.Stat(unit); err == nil {
 		t.Error("unit remains")
@@ -402,9 +401,8 @@ func TestRevokeProofDeletedCloneRetry(t *testing.T) { // AC6
 		t.Fatal("K or R was dropped")
 	}
 	e.hqDown(false)
-	if code, _, errText := e.at(e.repo, "uninstall"); code != 0 {
-		t.Fatalf("rerun: exit %d: %s", code, errText)
-	}
+	p.run(t, "rerun, HQ back", 0, func() (int, string, string) { return e.at(e.repo, "uninstall") })
+	p.check(t)
 	if !e.hq.revoked["tok-id-1"] || e.hasK(svcAccount(e.server, id)) || e.recordID(id) != "" {
 		t.Error("the rerun did not revoke and clear")
 	}
@@ -478,10 +476,10 @@ func TestRevokeProofDeletedCloneRecords(t *testing.T) { // AC7
 		e.installed()
 		gone := filepath.Join(t.TempDir(), "gone")
 		before := e.hq.paths()
-		code, _, errText := e.at(gone, "uninstall")
-		if code != 0 {
-			t.Fatalf("exit %d: %s", code, errText)
-		}
+		p := &proof{e: e}
+		r := p.run(t, "uninstall", 0, func() (int, string, string) { return e.at(gone, "uninstall") })
+		p.check(t)
+		errText := r.errText
 		abs, _ := install.AbsRepo(gone)
 		contain(t, errText, "no install found at "+abs)
 		if e.hq.paths() != before {
@@ -725,8 +723,10 @@ func TestRevokeProofNoSecrets(t *testing.T) { // AC13
 		scenRecordOnly(t, 404), scenFallback(t, true, 0, 404), scenDeletedRecordsRun(t), scenDeletedCloneDown(t),
 		scenOldServiceUninstall(t), scenOldServiceInstall(t),
 	}
-	p, _ := scenDeletedClone(t, false)
-	ps = append(ps, p)
+	for _, kMissing := range []bool{false, true} {
+		p, _ := scenDeletedClone(t, kMissing)
+		ps = append(ps, p)
+	}
 	for _, p := range ps {
 		p.check(t)
 	}
@@ -830,6 +830,38 @@ func TestUpgradeOldService(t *testing.T) { // AC10
 					}
 				} else if u := e.units(); len(u) != 0 {
 					t.Errorf("units after uninstall: %v", u)
+				}
+			})
+		}
+	}
+
+	// The real pre-117 state: a unit keyed by L or S, no clone record, no
+	// clone-id, no unit at M.
+	for _, cmd := range []string{"install", "uninstall"} {
+		for _, name := range []string{"M", "L", "other worktree", "subdirectory"} {
+			t.Run("pre-117 "+cmd+" from "+name, func(t *testing.T) {
+				e := newIenv(t)
+				wt := e.worktree()
+				wt2 := filepath.Join(t.TempDir(), "wt2")
+				e.gitRemote("worktree", "add", "-q", "-b", "wt2", wt2)
+				s := filepath.Join(e.repo, "pkg", "deep")
+				if err := os.MkdirAll(s, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				e.login()
+				from, oldPath := map[string]string{"M": e.repo, "L": wt, "other worktree": wt2}[name], wt
+				if name == "subdirectory" {
+					from, oldPath = s, s
+				}
+				old := e.plant(oldPath)
+				p := &proof{e: e}
+				p.run(t, cmd, 0, func() (int, string, string) { return e.at(from, cmd) })
+				p.check(t)
+				if _, err := os.Stat(old); err == nil {
+					t.Error("the old unit remains")
+				}
+				if cmd == "uninstall" && len(e.units()) != 0 {
+					t.Errorf("units after uninstall: %v", e.units())
 				}
 			})
 		}
@@ -1007,6 +1039,24 @@ func TestRevokeProofCouldNotCheck(t *testing.T) { // AC15
 		p.check(t)
 		if !e.hq.revoked["tok-id-1"] {
 			t.Error("the rerun did not revoke")
+		}
+	})
+	t.Run("a deleted P is deleted even when git cannot run", func(t *testing.T) {
+		e := newIenv(t)
+		e.installed()
+		id0, unit := e.cloneID(), e.unit(".service")
+		if err := os.RemoveAll(e.repo); err != nil {
+			t.Fatal(err)
+		}
+		e.brokenGit()
+		p := &proof{e: e}
+		p.run(t, "uninstall", 0, func() (int, string, string) { return e.at(e.repo, "uninstall") })
+		p.check(t)
+		if _, err := os.Stat(unit); err == nil {
+			t.Error("unit remains")
+		}
+		if !e.hq.revoked["tok-id-1"] || e.hasK(svcAccount(e.server, id0)) || e.recordID(id0) != "" {
+			t.Error("the token was not revoked and cleared")
 		}
 	})
 	t.Run("git fails at a linked worktree", func(t *testing.T) {
