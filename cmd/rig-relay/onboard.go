@@ -715,8 +715,8 @@ func installCmd(ctx context.Context, args []string, getenv func(string) string, 
 			return fail("install: record service token %s: %v", tok.ID, err)
 		}
 		if old.ID != "" && old.ID != tok.ID {
-			// 204 and 401 (the server already revoked it at the mint) need no word.
-			err := hqClient(cfg.Server, staticFn(old.Token)).RevokeServiceToken(ctx, old.ID)
+			// 204, 404 and 401 (the server already revoked it at the mint) need no word.
+			err := revokeOwn(ctx, cfg.Server, old.Token, old.ID)
 			if status, _ := apiStatus(err); err != nil && status != http.StatusUnauthorized {
 				fmt.Fprintf(stderr, "rig-relay: install: the previous service token %s was not revoked: %s\nrevoke it with: rig-hq admin token revoke %s\n", old.ID, redact(err.Error(), old.Token, tok.Token), old.ID)
 			}
