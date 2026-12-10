@@ -37,6 +37,8 @@ error). Environment variables override the file.
 | `auth.oidc.audiences` | `RIGHQ_OIDC_AUDIENCES` | none; comma-separated in the environment |
 | `auth.oidc.client_ids` | `RIGHQ_OIDC_CLIENT_IDS` | none; comma-separated in the environment |
 | `log.level` | `RIGHQ_LOG_LEVEL` | `info` |
+| `public_url` | `RIGHQ_PUBLIC_URL` | none; the address clients use. `admin team invite` needs it, or `--public-url`, to print an invite. An absolute `http` or `https` URL with no query or fragment; `http` only for a loopback host |
+| `ui_url` | `RIGHQ_UI_URL` | none; the Rig UI base address. When set, `GET /v1/me?repo=KEY` adds `ui_url` (`<ui_url>/?repo=KEY`); when unset the member is omitted |
 | `shutdown_timeout` | `RIGHQ_SHUTDOWN_TIMEOUT` | `15s` |
 | `final_states` | `RIGHQ_FINAL_STATES` | `{"default": ["merged", "done"]}`; per-workflow lists go under `workflows`, e.g. `{"default": ["merged", "done"], "workflows": {"kit-loop": ["merged"]}}`; the environment is a comma list that replaces `default` only |
 
@@ -80,6 +82,37 @@ None of the three write scopes (`rig.repos:register`, `rig.teams:join` and `rig.
 subject, name, scopes, created, expires and a status of `active`, `expired` or
 `revoked`.
 
+**Invites and relay tokens** (builtin mode only; OIDC mode answers 409
+`MODE_UNSUPPORTED`). An admin issues an **invite** for one subject and one
+team:
+
+    rig-hq admin team invite TEAM --subject S [--expires 72h] [--public-url URL]
+    rig-hq admin invite list
+    rig-hq admin invite revoke ID
+
+`team invite` prints the invite once, as `<public-url>#rhqi_…`, with both ways
+to use it, and the invite's id and expiry. It is single use and lasts 72 hours
+unless `--expires` says otherwise (`<n>d` or a Go duration, at most 366 days).
+The server stores only its hash; `invite list` shows no codes. Redeeming it
+(`POST /v1/invites/redeem`, which needs no bearer: the code is the credential)
+adds the subject to the team and issues a **developer token**.
+
+- A developer token belongs to the invited subject and carries `rig.read`,
+  `rig.repos:register` and `rig.teams:join`. It lasts 90 days and is not
+  renewed: when it expires, the admin issues a new invite. Revoke it with
+  `rig-hq admin token revoke ID`.
+- A **service token** is minted for one clone with `POST /v1/relay-tokens`
+  (needs `rig.repos:register`) and is held by that clone's background service.
+  It carries only `rig.events:write`, is bound to one repo key, and lasts 366
+  days. It can write events for that repo and revoke itself
+  (`DELETE /v1/relay-tokens/{id}`); every other route answers 403
+  `REPO_TOKEN_RESTRICTED`, and a batch for another repo 403 `REPO_NOT_ALLOWED`.
+  Each `install` mints a replacement and revokes the old one.
+- A service token's **parent** is the developer token that minted it. Revoking
+  the parent revokes its service tokens; revoking a service token leaves the
+  parent valid. A parent that merely expires does not end its children.
+- Failed redeems share a per-node rate limit; a request over it gets 429.
+
 **oidc** mode verifies JWTs from the configured issuer (discovery runs at
 startup, and `serve` exits 1 naming the issuer if it cannot). Tokens must
 carry one of the configured audiences. Scopes are read from `scope` or `scp`,
@@ -104,6 +137,9 @@ are `application/problem+json` with a stable `code`.
 | `GET /v1/me` | `rig.read` |
 | `POST /v1/repo-registrations` | `rig.repos:register` |
 | `POST /v1/join-requests` | `rig.teams:join` |
+| `POST /v1/invites/redeem` | none (the invite code) |
+| `POST /v1/relay-tokens` | `rig.repos:register` |
+| `DELETE /v1/relay-tokens/{id}` | the token itself, or a token of the same subject with `rig.repos:register`, or an admin |
 | `POST /v1/notices` | `rig.notices:write` |
 | `GET /v1/notices` | `rig.read` |
 | `POST /v1/notices/{id}/ack` | `rig.notices:write` |
@@ -135,8 +171,8 @@ An ingest batch may touch at most 256 distinct task logs; more is a 413
 **Onboarding.** `GET /v1/me?repo=KEY` reports a repo as `visible`,
 `registered_empty` (mapped, no events yet), `pending` or `not_registered`.
 `POST /v1/repo-registrations` with `{"repo": KEY, "team": NAME}` maps the repo
-at once (201) when the caller is a member of the team. Otherwise it records a
-request (202) and returns the command an admin runs:
+at once (201) when the caller is a member of the team and the repo is mapped to
+no other team. Otherwise it records a request (202) and returns the command an admin runs:
 `rig-hq admin repo approve TEAM KEY`. Approval takes effect at once, with no
 relay reinstall. Ingesting events never maps a repo.
 
@@ -246,21 +282,83 @@ There are no cost endpoints in 0.2.0. What exists is the groundwork:
 
 `rig-relay` runs beside each developer's clone and forwards its rig events to
 `rig-hq` (`docs/design.md`, "Ingestion"). Run `rig-relay` without arguments for
-the full usage. Store a credential once with `rig-relay login`, then either run
-`rig-relay run --repo DIR` in a terminal or install it as a service.
+the full usage. With the `rig` plugin dispatch, `rig relay …` runs
+`rig-relay …`. To onboard a clone, use `install` (below); to run in a terminal
+instead, store a credential once with `rig-relay login`, then
+`rig-relay run --repo DIR`.
 
 An error from `rig-relay` starts with `rig-relay: ` and, for a subcommand, the
 command name, for example `rig-relay: install: --repo is required`. A usage
 error exits 2 and any other failure exits 1.
 
-**Install.** `rig-relay install --repo DIR [--interval D | --timer D]
-[--rig PATH] [--server URL] [--config FILE] [--store keychain|file]
-[--store-file PATH]` keeps the relay running for one clone. It needs a stored
-credential for the server (`rig-relay login` first) and a `rig` binary on `PATH`
-or given with `--rig`. The service is named from the first 12 hex characters of
+**Onboarding.** An admin invites a developer to a team (builtin mode):
+
+    rig-hq admin team invite TEAM --subject S
+
+The developer then runs, in a clone, either of the two forms the command
+prints:
+
+    rig relay install --invite -                  # paste the invite on stdin
+    RIGHQ_RELAY_INVITE='<url>#rhqi_…' rig relay install   # the invite from the environment
+
+(`<url>#rhqi_…` is the whole invite; its address is the server for that run.)
+One `install` redeems the invite, signs the developer in, registers the repo
+with the team (and asks to join the team when the developer is not a member),
+mints this clone's service token, syncs the history, installs the service and
+checks that the developer can see the repo. Without an invite it uses the
+stored developer credential. The team is the first that applies of `--team`,
+the clone's saved team, the invite's team, the saved default team and the
+developer's only team; with several teams and none of these it exits 2 and
+lists them. The repo key comes from `--remote`, else the clone's saved remote,
+else `origin`; with no `origin` and other remotes it exits 2 naming `--remote`.
+Saved choices live in the relay config file, never in the repository. A team the
+developer has not joined, or a repo mapped to another team, needs admin
+approval: `install` then ends in `approval_required` with the admin commands to
+run. While the developer waits to join a team, events from a repo mapped to no
+team still sync. A repo mapped to another team refuses the service token (403
+`REPO_NOT_REGISTERED`): `install` stops before syncing or installing the
+service, and must be run again after approval.
+
+`rig relay status [--repo DIR] [--json]` shows the same picture without syncing
+or writing anything: server, subject, developer credential, service token,
+team and registration, service, last acknowledged sync and the one next action
+when something blocks. `install --json` and `status --json` print exactly one
+JSON document on stdout, whatever the exit code, and never prompt. No output
+contains an invite or a token.
+
+Running `install` again is the repair path: it stops the service, renews the
+service token (revoking the replaced one), repeats a registration or join
+request that is still pending, syncs and restarts. `rig relay uninstall --repo DIR` stops
+and removes the service and revokes the clone's service token; it keeps the
+synced history, team access, the checkpoint and the developer credential. If
+the server cannot be reached, it keeps the token entry, prints the token id and
+`rig-hq admin token revoke ID`, and exits 1; running `uninstall --repo DIR` again retries.
+
+Every `install` and `status` ends in one state, with this exit code:
+
+| State | Meaning | Exit |
+|---|---|---|
+| `ready` | the repo is visible and the checkpoint is acknowledged | 0 |
+| `ready_empty` | the repo is registered and the clone has no events yet | 0 |
+| `approval_required` | your registration or join request is pending; `next_action` lists the admin commands | 3 |
+| `sign_in_required` | no developer credential, or it is expired, rejected or lacks `rig.read` | 4 |
+| `sync_failed` | the sync failed, or (`status`) the service is not running | 5 |
+| `not_visible` | the developer cannot see the repo's events yet: not registered, the mint was refused, or events are not yet synced; follow `next_action` | 6 |
+| `not_installed` | `status` only: no service and no service token | 7 |
+
+A usage error exits 2 (`--json` state `usage`) and any other failure exits 1
+(state `error`).
+
+**Install.** `rig-relay install [--repo DIR] [--invite INVITE|-] [--remote NAME]
+[--team T] [--from-start] [--json] [--interval D | --timer D] [--rig PATH]
+[--server URL] [--config FILE] [--store keychain|file] [--store-file PATH]`
+keeps the relay running for one clone. It needs a developer credential for the
+server (from an invite, or `rig-relay login` first) and a `rig` binary on
+`PATH` or given with `--rig`. The service is named from the first 12 hex characters of
 the SHA-256 of the clone's resolved path, so each clone has its own, and the
 service is written with the resolved settings as explicit flags
-(`--repo`, `--rig`, `--server`, `--config`, `--store`, `--store-file`, and
+(`--repo`, `--rig`, `--server`, `--config`, `--store`, `--store-file`,
+`--credential` naming the clone's service token, and
 `--interval` in loop mode), so it does not depend on your shell environment.
 `--timer D` (at least `1m`) runs one scan every D instead of a long-running
 loop and cannot be combined with `--interval`.
@@ -316,8 +414,9 @@ and the relay logs a warning with `definition=none`.
 Installing again for the same clone replaces the service with the new settings
 and restarts it, and switching between loop and timer mode removes the other
 mode's files. `rig-relay uninstall --repo DIR` stops and removes the service
-(`not installed` if there is none). Credentials and cursors stay, so a later
-install resumes where the relay stopped.
+(`not installed` if there is none) and revokes its service token, as described
+under Onboarding. The developer credential and cursors stay, so a later install
+resumes where the relay stopped.
 
 ## Upgrading to 0.2.0
 
@@ -364,6 +463,26 @@ send no definition.
 `workflow_definitions`. It locks neither `events` nor `tasks`. No
 `admin reproject` is needed. A definition appears on `/v1/workflows` only after
 each relay has restarted on the new version.
+
+## Upgrading to 0.8.0
+
+0.8.0 adds migration 0015 (invites; `repo_key` and `parent_token_id` on
+`tokens`); `serve` and `migrate` apply it. Set `RIGHQ_PUBLIC_URL` to use
+`admin team invite`, and `RIGHQ_UI_URL` to get `ui_url` on `/v1/me`.
+
+**Registration changed.** `POST /v1/repo-registrations` used to map a repo at
+once for any member of the team. It now does so only when the repo is mapped to
+no other team; a member registering a repo already mapped to another team gets
+a pending request (202) that an admin approves. Existing mappings are
+unchanged.
+
+**Rolling back past 0.8.0:** an older `rig-hq` ignores `repo_key` and would
+treat every service token as an unrestricted write token. Before rolling back,
+revoke every token that has a `repo_key`, that is, every clone's service token
+(they are named `relay:<repo>:<clone-id>` in `rig-hq admin token list`; revoke
+each with `rig-hq admin token revoke ID`, or revoke the developer token that
+minted them). Each clone then needs
+`rig relay install` again after the server is upgraded.
 
 ## Install / releases
 
