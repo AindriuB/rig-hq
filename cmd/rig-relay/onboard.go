@@ -1269,7 +1269,7 @@ func identify(ctx context.Context, repo string) identity {
 	out, err := cmd.Output()
 	if err != nil {
 		// git 2.56 words a linked worktree whose main clone is gone differently.
-			if msg := gerr.String(); strings.Contains(msg, "not a git repository") || strings.Contains(msg, "gitfile does not point to a valid repository") {
+		if msg := gerr.String(); strings.Contains(msg, "not a git repository") || strings.Contains(msg, "gitfile does not point to a valid repository") {
 			return identity{}
 		}
 		return identity{cause: fmt.Errorf("git: %v: %s", err, strings.TrimSpace(gerr.String()))}
