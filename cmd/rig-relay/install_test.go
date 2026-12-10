@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -13,9 +14,22 @@ import (
 	"github.com/AindriuB/rig-hq/internal/relay/install"
 )
 
+// ienvRig answers workflow show and, once per cursor, prints one event and commits the cursor.
+const ienvRig = `#!/bin/sh
+case "$1" in
+workflow) echo '{"workflow":{"name":"kit-loop","version":3}}';;
+events) while [ $# -gt 0 ]; do [ "$1" = --cursor-file ] && CF="$2"; shift; done
+  [ -f "$CF" ] && exit 0
+  echo c0 > "$CF"
+  echo '{"format":1,"event":{"id":"e1","kind":"note"},"task":{"id":"t-1"}}';;
+esac
+exit 0
+`
+
 // ienv is one install test: a temp HOME, fake systemctl and loginctl on PATH,
 // a fake rig, a credential file and a clone. Nothing touches the real user manager.
 type ienv struct {
+	baseline int // systemctl calls made before the step under test
 	t        *testing.T
 	home     string
 	bin      string
@@ -26,21 +40,36 @@ type ienv struct {
 	calls    string
 	server   string
 	failFile string
+	hq       *hqFake
 }
 
 func newIenv(t *testing.T) *ienv {
 	t.Helper()
-	e := &ienv{t: t, home: t.TempDir(), bin: t.TempDir(), repo: filepath.Join(t.TempDir(), "my repo%1$x"), cfgDir: t.TempDir(), linger: t.TempDir(), server: "http://127.0.0.1:1"}
+	e := &ienv{t: t, home: t.TempDir(), bin: t.TempDir(), repo: filepath.Join(t.TempDir(), "my repo%1$x"), cfgDir: t.TempDir(), linger: t.TempDir(), hq: newHQ(t)}
+	e.server = e.hq.url()
 	if err := os.Chmod(e.cfgDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	e.calls = filepath.Join(e.bin, "calls")
 	e.failFile = filepath.Join(e.bin, "fail")
-	e.write(filepath.Join(e.bin, "systemctl"), "#!/bin/sh\necho \"systemctl $*\" >> '"+e.calls+"'\nif [ -f '"+e.failFile+"' ]; then echo boom-stderr >&2; exit 1; fi\n")
+	e.write(filepath.Join(e.bin, "systemctl"), "#!/bin/sh\necho \"systemctl $*\" >> '"+e.calls+"'\n[ \"$2\" = is-active ] && echo active\nif [ -f '"+e.failFile+"' ]; then echo boom-stderr >&2; exit 1; fi\n")
 	e.write(filepath.Join(e.bin, "loginctl"), "#!/bin/sh\necho ran > '"+filepath.Join(e.bin, "loginctl-ran")+"'\n")
-	e.write(filepath.Join(e.bin, "rig"), "#!/bin/sh\nexit 0\n")
+	// install now syncs: rig answers workflow show and commits a cursor.
+	e.write(filepath.Join(e.bin, "rig"), ienvRig)
 	if err := os.MkdirAll(e.repo, 0o755); err != nil {
 		t.Fatal(err)
+	}
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git not installed")
+	}
+	if err := os.Symlink(gitBin, filepath.Join(e.bin, "git")); err != nil { // PATH holds only the fakes and git
+		t.Fatal(err)
+	}
+	for _, a := range [][]string{{"init", "-q"}, {"remote", "add", "origin", "git@github.com:Org/Repo.git"}} {
+		if out, err := exec.Command(gitBin, append([]string{"-C", e.repo}, a...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", a, err, out)
+		}
 	}
 	e.store = filepath.Join(e.cfgDir, "creds.json")
 	t.Setenv("HOME", e.home)
@@ -143,7 +172,7 @@ func TestInstallLoop(t *testing.T) { // AC1, AC2 (quoting in the file), AC6
 			t.Errorf("service lacks %q:\n%s", w, txt)
 		}
 	}
-	eq(t, e.systemctlCalls(), []string{"systemctl --user daemon-reload", "systemctl --user enable rig-relay-" + e.id() + ".service", "systemctl --user restart rig-relay-" + e.id() + ".service"})
+	eq(t, e.systemctlCalls(), []string{"systemctl --user daemon-reload", "systemctl --user enable rig-relay-" + e.id() + ".service", "systemctl --user restart rig-relay-" + e.id() + ".service", "systemctl --user is-active rig-relay-" + e.id() + ".service"})
 	if !strings.Contains(errOut, "loginctl enable-linger tester") {
 		t.Errorf("no linger advice: %q", errOut)
 	}
@@ -191,7 +220,7 @@ func TestInstallTimer(t *testing.T) { // AC3
 	if err != nil || !strings.Contains(string(tb), "OnUnitActiveSec=900s") {
 		t.Errorf("timer: %v\n%s", err, tb)
 	}
-	eq(t, e.systemctlCalls(), []string{"systemctl --user daemon-reload", "systemctl --user enable rig-relay-" + e.id() + ".timer", "systemctl --user restart rig-relay-" + e.id() + ".timer"})
+	eq(t, e.systemctlCalls(), []string{"systemctl --user daemon-reload", "systemctl --user enable rig-relay-" + e.id() + ".timer", "systemctl --user restart rig-relay-" + e.id() + ".timer", "systemctl --user is-active rig-relay-" + e.id() + ".timer"})
 }
 
 func TestInstallTimerBad(t *testing.T) { // AC3
@@ -207,9 +236,9 @@ func TestInstallTimerBad(t *testing.T) { // AC3
 
 func TestInstallNoCredential(t *testing.T) { // AC4
 	e := newIenv(t)
-	code, _, errOut := e.install()
-	if code != 1 || !strings.Contains(errOut, e.server) || !strings.Contains(errOut, "rig-relay login") {
-		t.Fatalf("exit %d: %s", code, errOut)
+	code, out, errOut := e.install()
+	if code != 4 || !strings.Contains(out, "sign_in_required") {
+		t.Fatalf("exit %d: %s %s", code, out, errOut)
 	}
 	e.noUnits()
 }
@@ -242,7 +271,7 @@ func TestInstallRig(t *testing.T) { // AC5
 	if err := os.MkdirAll(filepath.Join(e.cfgDir, "bin"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	e.write(filepath.Join(e.cfgDir, "bin", "rig"), "#!/bin/sh\n")
+	e.write(filepath.Join(e.cfgDir, "bin", "rig"), ienvRig)
 	wd, _ := os.Getwd()
 	if err := os.Chdir(e.cfgDir); err != nil {
 		t.Fatal(err)
@@ -379,7 +408,7 @@ func TestInstallTwiceRestarts(t *testing.T) { // AC7, A2
 	if code, _, errOut := e.install("--interval", "9s"); code != 0 {
 		t.Fatalf("%d %s", code, errOut)
 	}
-	eq(t, e.systemctlCalls(), []string{"systemctl --user daemon-reload", "systemctl --user enable rig-relay-" + e.id() + ".service", "systemctl --user restart rig-relay-" + e.id() + ".service"})
+	eq(t, e.systemctlCalls(), []string{"systemctl --user stop rig-relay-" + e.id() + ".service", "systemctl --user daemon-reload", "systemctl --user enable rig-relay-" + e.id() + ".service", "systemctl --user restart rig-relay-" + e.id() + ".service", "systemctl --user is-active rig-relay-" + e.id() + ".service"})
 	b, _ := os.ReadFile(e.unit(".service"))
 	if !strings.Contains(string(b), `"--interval" "9s"`) {
 		t.Errorf("new interval not written:\n%s", b)
@@ -397,14 +426,14 @@ func TestInstallModeSwitchCalls(t *testing.T) { // AC7, A2
 	if code, _, errOut := e.install("--timer", "15m"); code != 0 {
 		t.Fatalf("%d %s", code, errOut)
 	}
-	eq(t, e.systemctlCalls(), []string{"systemctl --user disable --now rig-relay-" + id + ".service", "systemctl --user daemon-reload",
-		"systemctl --user enable rig-relay-" + id + ".timer", "systemctl --user restart rig-relay-" + id + ".timer"})
+	eq(t, e.systemctlCalls(), []string{"systemctl --user stop rig-relay-" + id + ".service", "systemctl --user disable --now rig-relay-" + id + ".service", "systemctl --user daemon-reload",
+		"systemctl --user enable rig-relay-" + id + ".timer", "systemctl --user restart rig-relay-" + id + ".timer", "systemctl --user is-active rig-relay-" + id + ".timer"})
 	os.WriteFile(e.calls, nil, 0o644)
 	if code, _, errOut := e.install("--interval", "5s"); code != 0 {
 		t.Fatalf("%d %s", code, errOut)
 	}
-	eq(t, e.systemctlCalls(), []string{"systemctl --user disable --now rig-relay-" + id + ".timer", "systemctl --user stop rig-relay-" + id + ".service", "systemctl --user daemon-reload",
-		"systemctl --user enable rig-relay-" + id + ".service", "systemctl --user restart rig-relay-" + id + ".service"})
+	eq(t, e.systemctlCalls(), []string{"systemctl --user stop rig-relay-" + id + ".timer", "systemctl --user stop rig-relay-" + id + ".service", "systemctl --user disable --now rig-relay-" + id + ".timer", "systemctl --user stop rig-relay-" + id + ".service", "systemctl --user daemon-reload",
+		"systemctl --user enable rig-relay-" + id + ".service", "systemctl --user restart rig-relay-" + id + ".service", "systemctl --user is-active rig-relay-" + id + ".service"})
 }
 
 func TestInstallEnvServerWrittenToUnit(t *testing.T) { // A1
