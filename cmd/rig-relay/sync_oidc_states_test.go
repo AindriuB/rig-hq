@@ -227,3 +227,116 @@ func TestOIDCSignInAtStep8(t *testing.T) { // AC2
 		})
 	}
 }
+
+// A pending join request for --team and the repo registered but empty. Whether
+// the sync failed, not whether the scan matters, decides whether a failed scan
+// ends the install: Derive owns the state when the sync failed.
+func TestInstallScanFailureWithPendingJoin(t *testing.T) { // AC1
+	for _, c := range []struct {
+		name  string
+		rig   string
+		code  int
+		state string
+	}{
+		{"sync ok, scan fails", scanFailRig, 1, "error"},
+		{"sync and scan fail", syncFailRig, 3, "approval_required"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := newIenv(t)
+			e.login()
+			e.hq.repoState = "registered_empty"
+			e.hq.joins = []string{"t2"}
+			e.write(filepath.Join(e.bin, "rig"), c.rig)
+			code, r, _, errOut := e.installJSON("", "--team", "t2")
+			if code != c.code || r.State != c.state {
+				t.Fatalf("exit %d state %q, want %d %s: %s", code, r.State, c.code, c.state, errOut)
+			}
+		})
+	}
+}
+
+// failOIDC stores an OIDC credential whose every refresh succeeds and goes
+// stale at once, until after() holds: then each refresh gets answer.
+func (e *ienv) failOIDC(answer http.HandlerFunc, after func() bool) {
+	e.t.Helper()
+	e.hq.devTokens["a2"] = true
+	is := oidcIssuer(e.t, func(w http.ResponseWriter, r *http.Request) {
+		if after() {
+			answer(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"access_token":"a2","expires_in":1}`))
+	})
+	e.storeOIDC(is.URL, "r")
+}
+
+// A refresh that fails on each HQ call of install, not only the first and the
+// check at step 8, ends it by the refresh's own state.
+func TestOIDCSignInAtEachHQCall(t *testing.T) { // AC2
+	answers := []struct {
+		name   string
+		answer http.HandlerFunc
+		code   int
+		state  string
+		cred   string
+	}{
+		{"invalid_grant", tokenErr(400, `{"error":"invalid_grant"}`), 4, "sign_in_required", "rejected"},
+		{"5xx", tokenErr(503, `{}`), 5, "sync_failed", "present"},
+	}
+	for _, step := range []struct {
+		name string
+		team string
+		seen string // the HQ request after which the refresh fails
+	}{
+		{"register", "t1", "/v1/me"},
+		{"join", "t2", "/v1/repo-registrations"},
+		{"re-read of me", "t1", "/v1/repo-registrations"},
+	} {
+		for _, c := range answers {
+			t.Run(step.name+" "+c.name, func(t *testing.T) {
+				e := newIenv(t)
+				e.hq.mode = "oidc"
+				e.failOIDC(c.answer, func() bool { return strings.Contains(e.hq.paths(), step.seen) })
+				code, r, out, errOut := e.installJSON("", "--team", step.team)
+				if code != c.code || r.State != c.state || r.Credential.State != c.cred {
+					t.Fatalf("exit %d state %q cred %q, want %d %s %s: %s %s", code, r.State, r.Credential.State, c.code, c.state, c.cred, out, errOut)
+				}
+				e.noUnits()
+			})
+		}
+	}
+}
+
+// An issuer that cannot be reached is named in the error, whether or not a
+// unit is installed.
+func TestOIDCSignInErrorNamesIssuer(t *testing.T) { // AC2
+	closed := httptest.NewServer(http.NotFoundHandler())
+	dead := closed.URL
+	closed.Close()
+	e := newIenv(t)
+	e.hq.mode = "oidc"
+	e.storeOIDC(dead, "r")
+	code, r, out, _ := e.installJSON("")
+	if code != 5 || !strings.Contains(r.Error, "issuer unreachable") {
+		t.Fatalf("exit %d error %q: %s", code, r.Error, out)
+	}
+}
+
+// At step 8 an issuer answer that is neither invalid_grant nor unreachable
+// is exit 1 "error", as at the start.
+func TestOIDCSignInAtStep8InvalidClient(t *testing.T) { // AC2
+	e := newIenv(t)
+	e.hq.mode = "oidc"
+	e.hq.repoState = "visible"
+	begun := filepath.Join(e.bin, "sync-begun")
+	e.write(filepath.Join(e.bin, "rig"), strings.Replace(ienvRig, "events) ", "events) : > '"+begun+"'; ", 1))
+	e.failOIDC(tokenErr(401, `{"error":"invalid_client"}`), func() bool { _, err := os.Stat(begun); return err == nil })
+	code, r, _, errOut := e.installJSON("")
+	if code != 1 || r.State != "error" {
+		t.Fatalf("exit %d state %q, want 1 error: %s", code, r.State, errOut)
+	}
+	if _, err := os.Stat(e.unit(".service")); err != nil {
+		t.Errorf("unit not written: %v", err)
+	}
+}

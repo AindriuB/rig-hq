@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
 	"log/slog"
 	"net/http"
@@ -479,6 +480,7 @@ func TestRefreshErrorsAreTyped(t *testing.T) {
 			err := NewSource(cfg, Tokens{Access: "A0", Refresh: c.refresh}, nil).Refresh(context.Background())
 			if err == nil {
 				t.Fatal("no error")
+
 			}
 			for _, k := range []error{ErrNoRefreshToken, ErrRefreshRejected, ErrIssuerUnreachable} {
 				if got := errors.Is(err, k); got != (k == c.want) {
@@ -508,3 +510,57 @@ func TestRefreshTransportFailureIsUnreachable(t *testing.T) {
 type roundTripFn func(*http.Request) (*http.Response, error)
 
 func (f roundTripFn) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// A refresh that fails any way but the three typed ones is "anything else":
+// none of ErrNoRefreshToken, ErrRefreshRejected or ErrIssuerUnreachable.
+func TestRefreshOutcomeEdges(t *testing.T) {
+	type answer struct {
+		status int
+		body   string
+	}
+	for name, c := range map[string]struct {
+		token  *answer // nil: the fake answers
+		fn     func(map[string][]string) (int, map[string]any)
+		claims bool  // the discovery document types device_authorization_endpoint as a number
+		cancel bool  // cancel the ctx as the token request goes out
+		want   error // nil: none of the three
+	}{
+		"4xx with a non-json body":               {token: &answer{404, "<html>no</html>"}},
+		"200 with a non-json body":               {token: &answer{200, "ok"}},
+		"200 json without a token":               {fn: func(map[string][]string) (int, map[string]any) { return 200, map[string]any{"expires_in": 60} }},
+		"plain 500":                              {fn: func(map[string][]string) (int, map[string]any) { return 500, nil }, want: ErrIssuerUnreachable},
+		"discovery claims unusable":              {claims: true, want: ErrIssuerUnreachable},
+		"ctx cancelled during the token request": {cancel: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFake(t)
+			f.refreshFn = c.fn
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			cfg := f.cfg()
+			cfg.HTTP = &http.Client{Transport: roundTripFn(func(r *http.Request) (*http.Response, error) {
+				reply := func(a answer) (*http.Response, error) {
+					return &http.Response{StatusCode: a.status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(a.body)), Request: r}, nil
+				}
+				switch {
+				case c.cancel && strings.HasSuffix(r.URL.Path, "/token"):
+					cancel()
+					return nil, errors.New("connection reset")
+				case c.token != nil && strings.HasSuffix(r.URL.Path, "/token"):
+					return reply(*c.token)
+				}
+				return http.DefaultTransport.RoundTrip(r)
+			})}
+			err := NewSource(cfg, Tokens{Access: "A0", Refresh: "R"}, nil).Refresh(ctx)
+			if err == nil {
+				t.Fatal("no error")
+
+			}
+			for _, k := range []error{ErrNoRefreshToken, ErrRefreshRejected, ErrIssuerUnreachable} {
+				if got := errors.Is(err, k); got != (k == c.want) {
+					t.Errorf("errors.Is(%v) = %v for %q", k, got, err)
+				}
+			}
+		})
+	}
+}
