@@ -21,6 +21,17 @@ import (
 // ErrNoDeviceFlow means the issuer does not advertise a device endpoint.
 var ErrNoDeviceFlow = errors.New("oidcdev: issuer offers no device authorization endpoint")
 
+// Refresh failures a caller can tell apart with errors.Is.
+var (
+	// ErrNoRefreshToken means the stored tokens hold no refresh token.
+	ErrNoRefreshToken = errors.New("oidcdev: no refresh token; run `rig-relay login` again")
+	// ErrRefreshRejected means the issuer answered invalid_grant.
+	ErrRefreshRejected = errors.New("oidcdev: refresh token rejected (invalid_grant); run `rig-relay login` again")
+	// ErrIssuerUnreachable means discovery failed, or the token request got no
+	// answer or a 5xx.
+	ErrIssuerUnreachable = errors.New("oidcdev: issuer unreachable")
+)
+
 // Config names the issuer and client. Scopes default to defaultScopes.
 type Config struct {
 	Issuer, ClientID string
@@ -61,13 +72,13 @@ func (c Config) client() *http.Client {
 func discover(ctx context.Context, cfg Config) (oauth2.Endpoint, error) {
 	p, err := oidc.NewProvider(cfg.ctx(ctx), cfg.Issuer)
 	if err != nil {
-		return oauth2.Endpoint{}, fmt.Errorf("oidcdev: discover issuer: %w", err)
+		return oauth2.Endpoint{}, fmt.Errorf("oidcdev: discover issuer: %w: %w", ErrIssuerUnreachable, err)
 	}
 	var claims struct {
 		Device string `json:"device_authorization_endpoint"`
 	}
 	if err := p.Claims(&claims); err != nil {
-		return oauth2.Endpoint{}, fmt.Errorf("oidcdev: read discovery: %w", err)
+		return oauth2.Endpoint{}, fmt.Errorf("oidcdev: read discovery: %w: %w", ErrIssuerUnreachable, err)
 	}
 	ep := p.Endpoint()
 	ep.DeviceAuthURL = claims.Device
@@ -158,9 +169,12 @@ func post(ctx context.Context, cfg Config, tokenURL string, form url.Values) (to
 		if ctx.Err() != nil {
 			return tokenResp{}, ctx.Err()
 		}
-		return tokenResp{}, fmt.Errorf("oidcdev: token request: %w", urlErrOnly(err))
+		return tokenResp{}, fmt.Errorf("oidcdev: token request: %w: %w", ErrIssuerUnreachable, urlErrOnly(err))
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 500 {
+		return tokenResp{}, fmt.Errorf("oidcdev: token endpoint returned status %d: %w", resp.StatusCode, ErrIssuerUnreachable)
+	}
 	var tr tokenResp
 	if err := json.NewDecoder(http.MaxBytesReader(nil, resp.Body, 1<<20)).Decode(&tr); err != nil {
 		return tokenResp{}, fmt.Errorf("oidcdev: token endpoint returned status %d with an unreadable body", resp.StatusCode)
@@ -302,7 +316,7 @@ func (s *Source) saveLocked(ctx context.Context) {
 
 func (s *Source) refreshLocked(ctx context.Context) error {
 	if s.t.Refresh == "" {
-		return errors.New("oidcdev: no refresh token; run `rig-relay login` again")
+		return ErrNoRefreshToken
 	}
 	if s.ep == nil {
 		ep, err := discover(ctx, s.cfg)
@@ -322,7 +336,7 @@ func (s *Source) refreshLocked(ctx context.Context) error {
 	switch tr.Error {
 	case "":
 	case "invalid_grant":
-		return errors.New("oidcdev: refresh token rejected (invalid_grant); run `rig-relay login` again")
+		return ErrRefreshRejected
 	default:
 		return fmt.Errorf("oidcdev: refresh failed: %s", tr.Error)
 	}

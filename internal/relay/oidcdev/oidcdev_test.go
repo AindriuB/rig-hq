@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
 	"log/slog"
 	"net/http"
@@ -19,6 +20,7 @@ import (
 type fake struct {
 	srv         *httptest.Server
 	noDevice    bool
+	badDevice   bool // device_authorization_endpoint is a number
 	devForm     map[string][]string
 	pollReplies []string // error codes in order; "" = success
 	polls       atomic.Int32
@@ -38,7 +40,9 @@ func newFake(t *testing.T) *fake {
 			"issuer": f.srv.URL, "authorization_endpoint": f.srv.URL + "/auth",
 			"token_endpoint": f.srv.URL + "/token", "jwks_uri": f.srv.URL + "/jwks",
 		}
-		if !f.noDevice {
+		if f.badDevice {
+			d["device_authorization_endpoint"] = 5
+		} else if !f.noDevice {
 			d["device_authorization_endpoint"] = f.srv.URL + "/device"
 		}
 		json.NewEncoder(w).Encode(d)
@@ -446,5 +450,121 @@ func TestRefreshWaiterRetriesFailedPersist(t *testing.T) {
 	}
 	if n := f.refreshes.Load(); n != 1 {
 		t.Fatalf("refreshes=%d", n)
+	}
+}
+
+func TestRefreshErrorsAreTyped(t *testing.T) {
+	closed := httptest.NewServer(http.NotFoundHandler())
+	deadURL := closed.URL
+	closed.Close()
+	reply := func(code int, body map[string]any) func(map[string][]string) (int, map[string]any) {
+		return func(map[string][]string) (int, map[string]any) { return code, body }
+	}
+	for name, c := range map[string]struct {
+		cfg     func(*fake) Config
+		refresh string
+		fn      func(map[string][]string) (int, map[string]any)
+		want    error // nil: none of the three
+	}{
+		"no refresh token": {refresh: "", want: ErrNoRefreshToken},
+		"invalid_grant":    {refresh: "R", fn: reply(400, map[string]any{"error": "invalid_grant"}), want: ErrRefreshRejected},
+		"5xx with json":    {refresh: "R", fn: reply(503, map[string]any{"error": "server_error"}), want: ErrIssuerUnreachable},
+		"5xx empty":        {refresh: "R", fn: reply(502, nil), want: ErrIssuerUnreachable},
+		"discovery fails":  {cfg: func(*fake) Config { return Config{Issuer: deadURL, ClientID: "relay"} }, refresh: "R", want: ErrIssuerUnreachable},
+		"invalid_client":   {refresh: "R", fn: reply(401, map[string]any{"error": "invalid_client"})},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFake(t)
+			f.refreshFn = c.fn
+			cfg := f.cfg()
+			if c.cfg != nil {
+				cfg = c.cfg(f)
+			}
+			err := NewSource(cfg, Tokens{Access: "A0", Refresh: c.refresh}, nil).Refresh(context.Background())
+			if err == nil {
+				t.Fatal("no error")
+
+			}
+			for _, k := range []error{ErrNoRefreshToken, ErrRefreshRejected, ErrIssuerUnreachable} {
+				if got := errors.Is(err, k); got != (k == c.want) {
+					t.Errorf("errors.Is(%v) = %v for %q", k, got, err)
+				}
+			}
+		})
+	}
+}
+
+func TestRefreshTransportFailureIsUnreachable(t *testing.T) {
+	f := newFake(t)
+	f.refreshFn = okRefresh
+	cfg := f.cfg()
+	cfg.HTTP = &http.Client{Transport: roundTripFn(func(r *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(r.URL.Path, "/token") {
+			return nil, errors.New("connection reset")
+		}
+		return http.DefaultTransport.RoundTrip(r)
+	})}
+	err := NewSource(cfg, Tokens{Access: "A0", Refresh: "R"}, nil).Refresh(context.Background())
+	if !errors.Is(err, ErrIssuerUnreachable) {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+type roundTripFn func(*http.Request) (*http.Response, error)
+
+func (f roundTripFn) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// A refresh that fails any way but the three typed ones is "anything else":
+// none of ErrNoRefreshToken, ErrRefreshRejected or ErrIssuerUnreachable.
+func TestRefreshOutcomeEdges(t *testing.T) {
+	type answer struct {
+		status int
+		body   string
+	}
+	for name, c := range map[string]struct {
+		token  *answer // nil: the fake answers
+		fn     func(map[string][]string) (int, map[string]any)
+		bad    bool  // the discovery document types device_authorization_endpoint as a number
+		cancel bool  // cancel the ctx as the token request goes out
+		want   error // nil: none of the three
+	}{
+		"4xx with a non-json body":               {token: &answer{404, "<html>no</html>"}},
+		"200 with a non-json body":               {token: &answer{200, "ok"}},
+		"200 json without a token":               {fn: func(map[string][]string) (int, map[string]any) { return 200, map[string]any{"expires_in": 60} }},
+		"plain 500":                              {fn: func(map[string][]string) (int, map[string]any) { return 500, nil }, want: ErrIssuerUnreachable},
+		"discovery document does not decode":     {bad: true, want: ErrIssuerUnreachable},
+		"ctx cancelled during the token request": {cancel: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFake(t)
+			f.refreshFn = c.fn
+			f.badDevice = c.bad
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			cfg := f.cfg()
+			cfg.HTTP = &http.Client{Transport: roundTripFn(func(r *http.Request) (*http.Response, error) {
+				reply := func(a answer) (*http.Response, error) {
+					return &http.Response{StatusCode: a.status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(a.body)), Request: r}, nil
+				}
+				switch {
+				case c.cancel && strings.HasSuffix(r.URL.Path, "/token"):
+					cancel()
+					return nil, errors.New("connection reset")
+				case c.token != nil && strings.HasSuffix(r.URL.Path, "/token"):
+					return reply(*c.token)
+				}
+				return http.DefaultTransport.RoundTrip(r)
+			})}
+			err := NewSource(cfg, Tokens{Access: "A0", Refresh: "R"}, nil).Refresh(ctx)
+			if err == nil {
+				t.Fatal("no error")
+
+			}
+			for _, k := range []error{ErrNoRefreshToken, ErrRefreshRejected, ErrIssuerUnreachable} {
+				if got := errors.Is(err, k); got != (k == c.want) {
+					t.Errorf("errors.Is(%v) = %v for %q", k, got, err)
+				}
+			}
+		})
 	}
 }

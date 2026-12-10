@@ -352,3 +352,16 @@ func TestReportNoWarningWhenFar(t *testing.T) {
 		t.Errorf("next_action should be omitted: %s", b)
 	}
 }
+
+// A failed token fetch keeps its cause in the chain and its message scrubbed.
+func TestCredentialErrorKeepsCause(t *testing.T) {
+	cause := errors.New("refresh failed for " + hexOf("x"))
+	c := &Client{Server: "http://127.0.0.1:1", Token: func(context.Context) (string, error) { return "", cause }}
+	_, err := c.Me(context.Background(), "")
+	if !errors.Is(err, cause) {
+		t.Fatalf("cause lost: %v", err)
+	}
+	if strings.Contains(err.Error(), hexOf("x")) {
+		t.Fatalf("message not scrubbed: %v", err)
+	}
+}
