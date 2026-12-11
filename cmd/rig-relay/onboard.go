@@ -265,29 +265,6 @@ func sameFile(a, b string) bool {
 	return err1 == nil && err2 == nil && os.SameFile(x, y)
 }
 
-// peek reads the clone's state without creating anything.
-type peek struct{ root, dir string }
-
-func peekState(common, server string) peek {
-	sum := sha256.Sum256([]byte(server))
-	root := filepath.Join(common, "rig-relay")
-	return peek{root: root, dir: filepath.Join(root, hex.EncodeToString(sum[:])[:16])}
-}
-
-func (p peek) cloneID() string {
-	b, _ := os.ReadFile(filepath.Join(p.root, "clone-id"))
-	return strings.TrimSpace(string(b))
-}
-
-func (p peek) time(name string) (time.Time, bool) {
-	b, err := os.ReadFile(filepath.Join(p.dir, name))
-	if err != nil {
-		return time.Time{}, false
-	}
-	t, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(string(b)))
-	return t, err == nil
-}
-
 // localEvents counts the events rig would still send past the cursor (from the
 // start when fromStart), scanning into a scratch copy of the cursor so no state
 // changes.
@@ -804,7 +781,7 @@ func installCmd(ctx context.Context, args []string, getenv func(string) string, 
 	}
 	f.Me = &me
 	if me.Repo != nil && me.Repo.State == "registered_empty" {
-		n, err := localEvents(ctx, source.Runner{Bin: cfg.Rig, Repo: absRepo, Remote: remote}, filepath.Join(dir.Path(), "cursor"), true)
+		n, err := localEvents(ctx, source.Runner{Bin: cfg.Rig, Repo: absRepo, Remote: remote}, state.NewReader(common, cfg.Server).CursorPath(), true)
 		switch {
 		case err == nil:
 			f.LocalEvents = n
@@ -875,8 +852,8 @@ func statusCmd(ctx context.Context, args []string, getenv func(string) string, s
 	if err != nil {
 		return fail("%v", err)
 	}
-	ps := peekState(common, cfg.Server)
-	cloneID := ps.cloneID()
+	ps := state.NewReader(common, cfg.Server)
+	cloneID, _ := ps.CloneID()
 	var rec relayconf.Clone
 	if cfgPath != "" && cloneID != "" {
 		saved, err := relayconf.ReadSaved(cfgPath, "")
@@ -907,8 +884,8 @@ func statusCmd(ctx context.Context, args []string, getenv func(string) string, s
 			f.ServiceTokenPresent, f.ServiceTokenExpires = true, svc.ExpiresAt
 		}
 	}
-	ack, hasAck := ps.time("last_ack")
-	fail_, hasFail := ps.time("last_fail")
+	ack, hasAck := ps.LastAck()
+	fail_, hasFail := ps.LastFail()
 	f.LastAck = ack
 	f.SyncFailed = hasFail && (!hasAck || fail_.After(ack))
 	if f.SyncFailed {
@@ -961,7 +938,7 @@ func statusCmd(ctx context.Context, args []string, getenv func(string) string, s
 	if f.Team == "" && len(me.Teams) == 1 {
 		f.Team = me.Teams[0]
 	}
-	cursor := filepath.Join(ps.dir, "cursor")
+	cursor := ps.CursorPath()
 	n, err := localEvents(ctx, runner, cursor, false)
 	if err == nil {
 		f.CheckpointAtHead = n == 0
@@ -1300,14 +1277,14 @@ func identify(ctx context.Context, repo string) identity {
 		return identity{cause: fmt.Errorf("git: %v: %s", err, strings.TrimSpace(gerr.String()))}
 	}
 	common := strings.TrimSpace(string(out))
-	b, err := os.ReadFile(filepath.Join(peekState(common, "").root, "clone-id"))
+	id, err := state.NewReader(common, "").CloneID()
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		return identity{common: common}
 	case err != nil:
 		return identity{common: common, cause: err}
-	case strings.TrimSpace(string(b)) == "":
+	case id == "":
 		return identity{common: common, cause: errors.New("the clone-id file is empty")}
 	}
-	return identity{common: common, cloneID: strings.TrimSpace(string(b))}
+	return identity{common: common, cloneID: id}
 }

@@ -27,9 +27,7 @@ type Dir struct {
 
 // Open creates the state directories (mode 0700) and records the server URL.
 func Open(commonDir, serverURL string) (*Dir, error) {
-	root := filepath.Join(commonDir, "rig-relay")
-	sum := sha256.Sum256([]byte(serverURL))
-	dir := filepath.Join(root, hex.EncodeToString(sum[:])[:16])
+	root, dir := layout(commonDir, serverURL)
 	for _, p := range []string{root, dir} {
 		if err := os.MkdirAll(p, 0o700); err != nil {
 			return nil, err
@@ -42,6 +40,13 @@ func Open(commonDir, serverURL string) (*Dir, error) {
 		return nil, err
 	}
 	return &Dir{root: root, dir: dir}, nil
+}
+
+// layout returns the state root and the per-server directory.
+func layout(commonDir, serverURL string) (root, dir string) {
+	root = filepath.Join(commonDir, "rig-relay")
+	sum := sha256.Sum256([]byte(serverURL))
+	return root, filepath.Join(root, hex.EncodeToString(sum[:])[:16])
 }
 
 // Path returns the server's state directory.
@@ -190,7 +195,11 @@ func (d *Dir) writeTime(name string, t time.Time) error {
 }
 
 func (d *Dir) readTime(name string) (time.Time, bool, error) {
-	b, err := os.ReadFile(filepath.Join(d.dir, name))
+	return readTimeFile(d.dir, name)
+}
+
+func readTimeFile(dir, name string) (time.Time, bool, error) {
+	b, err := os.ReadFile(filepath.Join(dir, name))
 	if errors.Is(err, os.ErrNotExist) {
 		return time.Time{}, false, nil
 	}
