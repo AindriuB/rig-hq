@@ -59,27 +59,28 @@ type coordinates struct {
 }
 
 type summary struct {
-	ID           string      `json:"id"`
-	Repo         string      `json:"repo"`
-	Short        string      `json:"short"`
-	Slug         string      `json:"slug"`
-	Title        string      `json:"title"`
-	State        string      `json:"state"`
-	Previous     string      `json:"previous"`
-	Workflow     workflow    `json:"workflow"`
-	Parent       *string     `json:"parent"`
-	External     *string     `json:"external"`
-	PR           *int        `json:"pr"`
-	OpenFindings int         `json:"openFindings"`
-	OpenBlocking int         `json:"openBlocking"`
-	Rounds       int         `json:"rounds"`
-	Developers   []string    `json:"developers"`
-	Coordinates  coordinates `json:"coordinates"`
-	Environments []string    `json:"environments"`
-	Created      time.Time   `json:"created"`
-	Updated      time.Time   `json:"updated"`
-	IngestedAt   time.Time   `json:"ingestedAt"`
-	Href         string      `json:"href"`
+	ID             string      `json:"id"`
+	Repo           string      `json:"repo"`
+	Short          string      `json:"short"`
+	Slug           string      `json:"slug"`
+	Title          string      `json:"title"`
+	State          string      `json:"state"`
+	StateEnteredAt *time.Time  `json:"stateEnteredAt"`
+	Previous       string      `json:"previous"`
+	Workflow       workflow    `json:"workflow"`
+	Parent         *string     `json:"parent"`
+	External       *string     `json:"external"`
+	PR             *int        `json:"pr"`
+	OpenFindings   int         `json:"openFindings"`
+	OpenBlocking   int         `json:"openBlocking"`
+	Rounds         int         `json:"rounds"`
+	Developers     []string    `json:"developers"`
+	Coordinates    coordinates `json:"coordinates"`
+	Environments   []string    `json:"environments"`
+	Created        time.Time   `json:"created"`
+	Updated        time.Time   `json:"updated"`
+	IngestedAt     time.Time   `json:"ingestedAt"`
+	Href           string      `json:"href"`
 }
 
 func taskHref(id, repo string) string {
@@ -89,7 +90,7 @@ func taskHref(id, repo string) string {
 func toSummary(r postgres.TaskRow) summary {
 	s := summary{
 		ID: r.TaskID, Repo: r.RepoKey, Short: r.Short, Slug: r.Slug, Title: r.Title, State: r.State,
-		Previous: r.Previous, Workflow: workflow{r.WorkflowName, r.WorkflowVersion},
+		StateEnteredAt: r.StateEnteredAt, Previous: r.Previous, Workflow: workflow{r.WorkflowName, r.WorkflowVersion},
 		OpenFindings: r.OpenFindings, OpenBlocking: r.OpenBlocking, Rounds: r.Rounds,
 		Developers: r.Developers, Created: r.Created, Updated: r.Updated, IngestedAt: r.IngestedAt,
 		Href:         taskHref(r.TaskID, r.RepoKey),
