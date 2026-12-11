@@ -631,11 +631,10 @@ func adminOrg(ctx context.Context, args []string, getenv func(string) string, st
 // checkPublicURL requires an absolute http(s) URL with no query or fragment,
 // and https unless the host is loopback (relayconf refuses other http).
 func checkPublicURL(s string) error {
-	u, err := url.Parse(s)
-	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") ||
-		u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(s, "#") {
+	if !config.IsHTTPURL(s) {
 		return errors.New("public URL must be an absolute http or https URL with no query or fragment")
 	}
+	u, _ := url.Parse(s)
 	if u.User != nil {
 		return errors.New("public URL must not contain userinfo")
 	}

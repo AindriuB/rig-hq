@@ -178,15 +178,21 @@ func checkIssuer(s string) error {
 	return nil
 }
 
+// IsHTTPURL reports whether s is an absolute http(s) URL with a host and no
+// query or fragment.
+func IsHTTPURL(s string) bool {
+	u, err := url.Parse(s)
+	return err == nil && u.Host != "" && (u.Scheme == "http" || u.Scheme == "https") &&
+		u.RawQuery == "" && !u.ForceQuery && u.Fragment == "" && !strings.Contains(s, "#")
+}
+
 // checkHTTPURL accepts empty, or an absolute http(s) URL with a host and no
 // query or fragment. The error never echoes the value.
 func checkHTTPURL(s, name string) error {
 	if s == "" {
 		return nil
 	}
-	u, err := url.Parse(s)
-	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") ||
-		u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(s, "#") {
+	if !IsHTTPURL(s) {
 		return fmt.Errorf("%s: must be an absolute http or https URL with no query or fragment", name)
 	}
 	return nil
