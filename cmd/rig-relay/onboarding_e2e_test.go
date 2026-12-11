@@ -346,11 +346,16 @@ func (e *onbEnv) relay(clone, stdin, sub string, extra ...string) relOut {
 func (e *onbEnv) relayRaw(stdin string, args ...string) relOut {
 	e.t.Helper()
 	r := e.exec(stdin, args...)
-	e.refreshSecrets()
-	if l := onbLeaks(r.stdout+"\n"+r.stderr, e.secrets); len(l) > 0 {
+	if l := e.leaksIn(r); len(l) > 0 {
 		e.t.Errorf("rig-relay %s leaked %v\nstdout: %s\nstderr: %s", args[0], l, r.stdout, r.stderr)
 	}
 	return r
+}
+
+// leaksIn lists the secrets the scenario knows that r's output holds.
+func (e *onbEnv) leaksIn(r relOut) []string {
+	e.refreshSecrets()
+	return onbLeaks(r.stdout+"\n"+r.stderr, e.secrets)
 }
 
 // exec runs rig-relay and returns what it said, without the leak check.
@@ -500,6 +505,19 @@ func (e *onbEnv) waitTasks(token, repo, team string, n int) []string {
 	}
 }
 
+// eventCount is how many events the feed shows token.
+func (e *onbEnv) eventCount(token string) int {
+	e.t.Helper()
+	code, b := e.api("GET", "/v1/events?limit=500", token, nil)
+	var page struct {
+		Items []json.RawMessage `json:"items"`
+	}
+	if code != 200 || json.Unmarshal(b, &page) != nil {
+		e.t.Fatalf("GET /v1/events: %d %s", code, b)
+	}
+	return len(page.Items)
+}
+
 func (e *onbEnv) meRepoState(token, repo string) string {
 	e.t.Helper()
 	code, b := e.api("GET", "/v1/me?repo="+repo, token, nil)
@@ -604,7 +622,9 @@ func TestOnboardingE2ENoReach(t *testing.T) {
 	e.admin("team", "create", "team-x")
 	e.admin("repo", "map", "team-x", onbRepoKey)
 	e.admin("member", "add", "team-a", "amy")
+	e.admin("member", "add", "team-x", "xmem")
 	amy := e.userToken("amy")
+	xmem := e.userToken("xmem")
 	obs := e.observer()
 
 	// X's own events put tasks under R, so "sees nothing" below is meaningful.
@@ -619,6 +639,9 @@ func TestOnboardingE2ENoReach(t *testing.T) {
 		t.Fatalf("seed run: %s %s", r.stdout, r.stderr)
 	}
 	e.waitTasks(obs, onbRepoKey, "", 2)
+	if n := e.eventCount(xmem); n == 0 {
+		t.Fatal("a member of X sees no events: the feed check below would prove nothing")
+	}
 
 	// A member registering R for A gets a pending registration.
 	token1 := redeem(t, e, e.invite("team-a", "dev"))
@@ -642,6 +665,11 @@ func TestOnboardingE2ENoReach(t *testing.T) {
 	for name, tok := range map[string]string{"dev": e.devToken(), "token1 (dev)": token1, "amy": amy} {
 		if ids := e.tasks(tok, onbRepoKey, ""); len(ids) != 0 {
 			t.Fatalf("%s sees tasks of R: %v", name, ids)
+		}
+	}
+	for name, tok := range map[string]string{"dev": e.devToken(), "token1 (dev)": token1, "amy": amy} {
+		if n := e.eventCount(tok); n != 0 {
+			t.Fatalf("%s sees %d events of X", name, n)
 		}
 	}
 	if got := e.meRepoState(token1, onbRepoKey); got != "pending" {
@@ -680,7 +708,7 @@ func TestOnboardingE2ERerun(t *testing.T) {
 	name := "relay:" + onbRepoKey + ":" + id
 	events := e.count(`select count(*) from events`)
 	cursors, units := e.cursors(clone), e.units()
-	if len(cursors) != 1 || len(units) == 0 || events == 0 {
+	if len(cursors) != 1 || len(units) != 1 || events == 0 {
 		t.Fatalf("after install: cursors %v units %v events %d", cursors, units, events)
 	}
 	e.waitTasks(e.devToken(), onbRepoKey, "team-a", 3)
@@ -792,46 +820,52 @@ func TestOnboardingE2ERecovery(t *testing.T) {
 
 // TestOnboardingE2ENoSecrets covers AC6: install, status and uninstall, as
 // text and as --json, with HQ up and down, leak no invite, token or hash.
-// onbRelay checks every call's output; this test also proves the check bites.
+// relayRaw checks every call's output; the end of this test plants secrets in
+// output and runs that same check on it.
 func TestOnboardingE2ENoSecrets(t *testing.T) {
 	e := newOnb(t)
 	e.admin("team", "create", "team-a")
 	invite := e.invite("team-a", "dev")
 	clone := e.newClone(onbRepoURL, 2)
 
-	e.relay(clone, invite+"\n", "install", "--invite", "-") // text
-	e.relay(clone, "", "status")
-	e.relay(clone, "", "status", "--json")
-	e.relay(clone, "", "install", "--json")
-	e.stopHQ()
-	e.relay(clone, "", "install", "--json")
-	e.relay(clone, "", "uninstall")
-	e.startHQ()
-	e.relay(clone, "", "uninstall")
-
-	// The secrets the checks above compared against must be the real ones.
-	code := invite[strings.Index(invite, "#")+1:]
-	dev, _ := e.storedCred(e.server) // gone only if uninstall dropped it: it must not
-	svcRows := e.count(`select count(*) from tokens where repo_key is not null`)
-	if dev.Token == "" || svcRows == 0 {
-		t.Fatalf("scenario did not exercise a developer token (%q) and a service token (%d)", dev.Token, svcRows)
-	}
-	var planted []string
-	for _, secret := range []string{invite, code, dev.Token} {
-		sum := sha256.Sum256([]byte(secret))
-		planted = append(planted, secret, hex.EncodeToString(sum[:]), strings.ToUpper(hex.EncodeToString(sum[:])))
-	}
-	for _, p := range planted {
-		if l := onbLeaks("status: ready\nnote: "+p+"\n", e.secrets); len(l) == 0 {
-			t.Errorf("a planted %d-char leak was not detected", len(p))
+	step := func(r relOut, code int, stateWord string) {
+		t.Helper()
+		if r.code != code || !strings.Contains(r.stdout, stateWord) {
+			t.Fatalf("exit %d, want %d with %q\nstdout: %s\nstderr: %s", r.code, code, stateWord, r.stdout, r.stderr)
 		}
 	}
-	if l := onbLeaks("status: ready\nrepo: "+onbRepoKey+"\n", e.secrets); len(l) != 0 {
-		t.Errorf("clean output flagged: %v", l)
+	step(e.relay(clone, invite+"\n", "install", "--invite", "-"), 0, "ready") // text
+	step(e.relay(clone, "", "status"), 0, "ready")
+	e.relay(clone, "", "status", "--json").want(t, "ready", 0)
+	e.relay(clone, "", "install", "--json").want(t, "ready", 0)
+
+	// Learn the real secrets while they are stored: uninstall drops them.
+	code := invite[strings.Index(invite, "#")+1:]
+	dev, _ := e.storedCred(e.server)
+	svc, _ := e.storedCred("svc:" + e.cloneID(clone) + "@" + e.server)
+	if dev.Token == "" || svc.Token == "" {
+		t.Fatalf("scenario did not store a developer token (%q) and a service token (%q)", dev.Token, svc.Token)
 	}
-	// The same check, run on real output with a secret appended, fails.
-	r := e.exec("", "status", "--repo", clone, "--config", e.cfgPath, "--store", "file", "--store-file", e.store, "--json")
-	if l := onbLeaks(r.stdout+dev.Token, e.secrets); len(l) == 0 {
-		t.Error("real output plus a token was not flagged")
+	e.stopHQ()
+	e.relay(clone, "", "install", "--json").want(t, "sync_failed", 5)
+	if r := e.relay(clone, "", "uninstall"); r.code != 1 {
+		t.Fatalf("uninstall with HQ down: exit %d, want 1\n%s\n%s", r.code, r.stdout, r.stderr)
+	}
+	e.startHQ()
+	if r := e.relay(clone, "", "uninstall"); r.code != 0 {
+		t.Fatalf("uninstall rerun: exit %d\n%s\n%s", r.code, r.stdout, r.stderr)
+	}
+
+	// Planted leaks go through the check relayRaw runs; each must be caught.
+	for _, secret := range []string{invite, code, dev.Token, svc.Token} {
+		sum := sha256.Sum256([]byte(secret))
+		for _, p := range []string{secret, hex.EncodeToString(sum[:]), strings.ToUpper(hex.EncodeToString(sum[:]))} {
+			if l := e.leaksIn(relOut{stdout: "status: ready\n", stderr: "note: " + p + "\n"}); len(l) == 0 {
+				t.Errorf("a planted %d-char leak was not detected", len(p))
+			}
+		}
+	}
+	if l := e.leaksIn(relOut{stdout: "status: ready\nrepo: " + onbRepoKey + "\n"}); len(l) != 0 {
+		t.Errorf("clean output flagged: %v", l)
 	}
 }
