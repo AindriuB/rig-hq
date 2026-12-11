@@ -639,8 +639,16 @@ func TestOnboardingE2ENoReach(t *testing.T) {
 		t.Fatalf("seed run: %s %s", r.stdout, r.stderr)
 	}
 	e.waitTasks(obs, onbRepoKey, "", 2)
-	if n := e.eventCount(xmem); n == 0 {
-		t.Fatal("a member of X sees no events: the feed check below would prove nothing")
+	// The feed hides events until the cluster-wide snapshot xmin passes them,
+	// so poll until X's member sees every seeded event before asserting "none".
+	seeded := e.count(`select count(*) from events`)
+	if seeded == 0 {
+		t.Fatal("seed run wrote no events")
+	}
+	for deadline := time.Now().Add(60 * time.Second); e.eventCount(xmem) < seeded; time.Sleep(100 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("a member of X sees %d of %d events: the feed check below would prove nothing", e.eventCount(xmem), seeded)
+		}
 	}
 
 	// A member registering R for A gets a pending registration.
