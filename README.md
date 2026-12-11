@@ -484,6 +484,25 @@ each with `rig-hq admin token revoke ID`, or revoke the developer token that
 minted them). Each clone then needs
 `rig relay install` again after the server is upgraded.
 
+## Upgrading the task projection to rig-eventlog v0.3.0
+
+Upgrade every rig-hq instance that writes projections, then run the following
+once with the server's database and final-state configuration.
+
+    rig-hq admin reproject
+
+This rebuilds existing tasks from stored events without changing the event
+log. It also resets each rebuilt row's `ingestedAt` to the rebuild time.
+Use `--repo KEY` to limit the rebuild to one repository. No schema migration
+or relay replay is needed for events already stored by HQ.
+
+Check a known task with `GET /v1/tasks/{id}?repo=KEY`. Its folded `task`
+can now include `evals` (including superseded results) and the current
+`claim` until release. Findings and notes retain their recorded `sha` when
+present. Previously skipped, valid eval and claim events can advance
+`updated` and affect stale-task counts. A recorded verdict alone does
+not establish that a check passes at the current branch head.
+
 ## Install / releases
 
 Releases come from annotated `vX.Y.Z` tags on `main`. A tag push runs the

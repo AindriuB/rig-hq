@@ -24,6 +24,8 @@ type TaskRow struct {
 	Created, Updated, IngestedAt                                                         time.Time
 	Doc                                                                                  []byte
 	Transitions                                                                          []TransitionRow
+	// StateEnteredAt is read from accepted transitions at query time.
+	StateEnteredAt *time.Time
 	// Coordinates, read at query time by the task queries (not stored):
 	// the latest event's developer, its clone's label (nil when none) and
 	// the trail of labels by first appearance.

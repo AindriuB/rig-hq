@@ -782,7 +782,7 @@
     "/v1/tasks/{id}": {
       "get": {
         "summary": "Task detail",
-        "description": "Requires scope `rig.read`. The task's summary fields plus its folded `task`, `findings`, `notes` and `children`.",
+        "description": "Requires scope `rig.read`. The task's summary fields plus its folded `task`, `findings`, `notes` and `children`. With rig-eventlog v0.3.0, `task.evals` includes recorded evaluation results in log order, including superseded results. `task.claim` is the current recorded claim. Both fields are omitted when empty. Findings and notes may carry a recorded `sha`. These records do not determine current gate eligibility.",
         "tags": [
           "tasks"
         ],
@@ -3271,6 +3271,11 @@
           "state": {
             "type": "string"
           },
+          "stateEnteredAt": {
+            "type": ["string", "null"],
+            "format": "date-time",
+            "description": "Time of the last accepted creation or transition in fold order, capped at receipt time. Null when unavailable. Independent of waiting or assignment."
+          },
           "previous": {
             "type": [
               "string",
@@ -3392,7 +3397,106 @@
           {
             "type": "object",
             "properties": {
-              "task": {},
+              "task": {
+                "type": "object",
+                "properties": {
+                  "state": {
+                    "type": "string"
+                  },
+                  "stateSha": {
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  },
+                  "skipped": {
+                    "type": "integer"
+                  },
+                  "evals": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "description": "Historical evaluation in fold order. Its ID identifies the evaluation, not the event. Includes superseded results.",
+                      "properties": {
+                        "id": {
+                          "type": "string"
+                        },
+                        "task": {
+                          "type": "string"
+                        },
+                        "actor": {
+                          "type": "string"
+                        },
+                        "stage": {
+                          "type": "string"
+                        },
+                        "verdict": {
+                          "type": "string"
+                        },
+                        "sha": {
+                          "type": "string"
+                        },
+                        "claim": {
+                          "type": "string"
+                        },
+                        "short": {
+                          "type": "string"
+                        },
+                        "repo": {
+                          "type": "string"
+                        },
+                        "base": {
+                          "type": "string"
+                        },
+                        "mode": {
+                          "type": "string"
+                        },
+                        "range": {
+                          "type": "string"
+                        },
+                        "spec": {
+                          "type": "string"
+                        },
+                        "run": {
+                          "type": "string"
+                        },
+                        "created": {
+                          "type": "string",
+                          "format": "date-time"
+                        },
+                        "evidence": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "claim": {
+                    "type": "object",
+                    "description": "Current recorded claim. Holder is opaque and actor is the event author. Neither establishes reviewer assignment.",
+                    "properties": {
+                      "id": {
+                        "type": "string"
+                      },
+                      "holder": {
+                        "type": "string"
+                      },
+                      "actor": {
+                        "type": "string"
+                      },
+                      "sha": {
+                        "type": "string"
+                      },
+                      "since": {
+                        "type": "string",
+                        "format": "date-time"
+                      }
+                    }
+                  }
+                }
+              },
               "findings": {
                 "type": "array",
                 "items": {}

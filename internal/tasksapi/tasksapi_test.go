@@ -12,7 +12,9 @@ import (
 	"time"
 
 	"github.com/AindriuB/rig-eventlog"
+	"github.com/AindriuB/rig-hq/internal/admin"
 	"github.com/AindriuB/rig-hq/internal/auth"
+	"github.com/AindriuB/rig-hq/internal/projection"
 	"github.com/AindriuB/rig-hq/internal/store/postgres"
 	"github.com/AindriuB/rig-hq/internal/store/postgres/pgtest"
 	"github.com/AindriuB/rig-hq/internal/tasksapi"
@@ -419,5 +421,104 @@ func TestEmptyParams(t *testing.T) {
 				t.Errorf("%s %s: param %q", path, p, b.Param)
 			}
 		}
+	}
+}
+
+func TestReprojectStoredEvalAndClaim(t *testing.T) {
+	e := newEnv(t)
+	e.seed("repo-a", "T1", nil)
+	appendEvent := func(seq int, kind, data string) {
+		t.Helper()
+		ev := eventlog.Event{V: 1, ID: fmt.Sprintf("E%d", seq), Seq: seq, Actor: "tester", Time: base.Add(time.Duration(seq) * time.Minute), Kind: kind, Data: json.RawMessage(data)}
+		_, _, err := e.s.AppendEvents(ctx, 1, []postgres.EventRecord{
+			{RepoKey: "repo-a", TaskID: "T1", CloneID: "c", Developer: "dev", Event: ev},
+		})
+		must(t, err)
+	}
+	appendEvent(2, "claim", `{"action":"claim","id":"c","holder":"worker"}`)
+	appendEvent(3, "eval", `{"id":"result","stage":"tester","verdict":"pass","sha":"abc","evidence":["test.log"]}`)
+	// Simulate an existing projection from a reader that skipped both kinds.
+	must(t, e.s.RefreshTask(ctx, 1, "repo-a", "T1", func(events []eventlog.Event, devs []string) (postgres.TaskRow, bool) {
+		for i := range events {
+			if events[i].Kind != "created" {
+				events[i].Kind = "unknown"
+			}
+		}
+		return projection.Fold(events, devs)
+	}))
+	const path = "/v1/tasks/T1?repo=repo-a"
+	before := e.get("alice", path)
+	if before.Code != 200 || !strings.Contains(before.Body.String(), `"skipped":2`) {
+		t.Fatalf("before: %s", before.Body)
+	}
+	for i := 0; i < 2; i++ {
+		n, err := admin.Reproject(ctx, e.s, projection.Fold, "repo-a")
+		must(t, err)
+		if n != 1 {
+			t.Fatalf("reprojected %d tasks", n)
+		}
+		w := e.get("alice", path, "If-None-Match", before.Header().Get("ETag"))
+		var detail struct{ Task eventlog.Task }
+		if w.Code != 200 {
+			t.Fatalf("detail: %d %s", w.Code, w.Body)
+		}
+		must(t, json.Unmarshal(w.Body.Bytes(), &detail))
+		task := detail.Task
+		if task.Skipped != 0 || task.Claim == nil || task.Claim.ID != "c" || len(task.Evals) != 1 ||
+			task.Evals[0].ID != "result" || task.Evals[0].Actor != "tester" || task.Evals[0].Sha != "abc" {
+			t.Fatalf("after: %s", w.Body)
+		}
+	}
+	appendEvent(4, "claim", `{"action":"release","id":"c"}`)
+	must(t, e.s.RefreshTask(ctx, 1, "repo-a", "T1", projection.Fold))
+	after := e.get("alice", path)
+	var released struct {
+		Task           eventlog.Task
+		StateEnteredAt *time.Time
+	}
+	must(t, json.Unmarshal(after.Body.Bytes(), &released))
+	if released.Task.Claim != nil || len(released.Task.Evals) != 1 || released.StateEnteredAt == nil || !released.StateEnteredAt.Equal(base) {
+		t.Fatalf("release: %s", after.Body)
+	}
+	if w := e.get("bob", path); w.Code != 404 {
+		t.Fatalf("out-of-scope detail returned %d", w.Code)
+	}
+}
+
+func TestStateEnteredAt(t *testing.T) {
+	e := newEnv(t)
+	e.seed("repo-a", "legacy", nil)
+	list, _ := e.list("alice", "/v1/tasks")
+	if v, ok := list.Items[0]["stateEnteredAt"]; !ok || v != nil {
+		t.Fatalf("legacy: %v", list.Items)
+	}
+	for i, step := range []struct {
+		kind, data string
+		minutes    int
+	}{
+		{"created", `{"state":"new","short":"s"}`, 0},
+		{"transition", `{"from":"new","to":"review"}`, 5},
+		{"transition", `{"from":"review","to":"new"}`, 6},
+		{"transition", `{"from":"new","to":"review"}`, 3},
+		{"note", `{"text":"later"}`, 10},
+	} {
+		ev := eventlog.Event{V: 1, ID: fmt.Sprintf("step%d", i), Seq: i + 1, Actor: "tester", Time: base.Add(time.Duration(step.minutes) * time.Minute), Kind: step.kind, Data: json.RawMessage(step.data)}
+		_, _, err := e.s.AppendEvents(ctx, 1, []postgres.EventRecord{{RepoKey: "repo-a", TaskID: "steps", CloneID: "c", Developer: "dev", Event: ev}})
+		must(t, err)
+	}
+	must(t, e.s.RefreshTask(ctx, 1, "repo-a", "steps", projection.Fold))
+	want := base.Add(3 * time.Minute)
+	w := e.get("alice", "/v1/tasks/steps")
+	var d struct {
+		StateEnteredAt *time.Time
+		State          string
+	}
+	must(t, json.Unmarshal(w.Body.Bytes(), &d))
+	if d.StateEnteredAt == nil || !d.StateEnteredAt.Equal(want) || d.State != "review" {
+		t.Fatalf("detail: %s", w.Body)
+	}
+	list, _ = e.list("alice", "/v1/tasks?state=review")
+	if len(list.Items) != 1 || list.Items[0]["stateEnteredAt"] != want.Format(time.RFC3339) {
+		t.Fatalf("list: %v", list.Items)
 	}
 }
