@@ -324,7 +324,7 @@ func onbLeaks(text string, secrets []string) []string {
 	low := strings.ToLower(text)
 	for _, s := range secrets {
 		if strings.Contains(low, strings.ToLower(s)) {
-			out = append(out, s[:4]+"…("+fmt.Sprint(len(s))+")")
+			out = append(out, fmt.Sprintf("a %d-char secret", len(s)))
 		}
 	}
 	return out
