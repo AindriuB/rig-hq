@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/AindriuB/rig-hq/internal/reviewhead"
+	"github.com/AindriuB/rig-hq/internal/workflowcheck"
 )
 
 // TokenSource supplies the bearer token.
@@ -28,6 +29,7 @@ type Refresher interface {
 
 // Source identifies the sending clone and workflow.
 type Source struct {
+	WorkflowChecks            []workflowcheck.Observation
 	ReviewHeads               []reviewhead.Observation
 	Repo, Clone, WorkflowName string
 	WorkflowVersion           int

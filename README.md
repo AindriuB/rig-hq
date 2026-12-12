@@ -545,6 +545,19 @@ deletion, expiry and unavailable observations yield unknown freshness.
 The request, wait timer and historical results survive branch changes.
 A report failure never rewinds the event cursor.
 
+### Workflow guidance
+
+After migration 0017, enable `rig-relay run --workflow-checks` on the clone
+sending task events. It works alongside `--review-heads`. Every 30 seconds
+after successful scans the relay samples `rig next --json` without executing
+command gates. Restart the relay when changing workflow versions.
+
+Only the latest event's clone and writer can report guidance for that task
+and workflow. HQ drops it on the next event or after 90 seconds. It reports
+the workflow action, role and reasons for individual blocked moves. Unknown
+checks and claim failures make the result partial. Raw gate messages stay
+local. An agent step does not establish that a process is running.
+
 List, detail and child summaries expose `attention` only for valid active
 requests. HQ matches the subject exactly after applying repository visibility.
 A request can name an unknown subject and grants no access. The timer uses the

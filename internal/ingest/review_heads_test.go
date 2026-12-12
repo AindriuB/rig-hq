@@ -30,7 +30,7 @@ func TestReviewBranchMove(t *testing.T) {
 	srv := newServer(t, ingest.Deps{Store: s}, writer)
 	dir := t.TempDir()
 	wf := filepath.Join(dir, "workflow.json")
-	if err := os.WriteFile(wf, []byte(`{"name":"pilot","version":1,"initial":"planned","branch":"task/{slug}","states":{"planned":{},"done":{"final":true}},"transitions":[{"from":"planned","to":"done"}]}`), 0600); err != nil {
+	if err := os.WriteFile(wf, []byte(`{"name":"pilot","version":1,"initial":"planned","branch":"task/{slug}","states":{"planned":{"action":"fanout"},"done":{"final":true}},"transitions":[{"from":"planned","to":"done"}]}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("HOME", dir)
@@ -65,12 +65,12 @@ func TestReviewBranchMove(t *testing.T) {
 		t.Fatal(err)
 	}
 	sync := func() string {
-		loop := relay.Loop{Once: true, State: st, Scanner: runner, ReviewHeads: runner.ReviewHeads, Source: client.Source{Repo: repo, Clone: "c1", WorkflowName: "pilot", WorkflowVersion: 1}, Poster: &client.Client{HTTP: srv.Client(), BaseURL: srv.URL, Tokens: testWriter{}}}
+		loop := relay.Loop{Once: true, State: st, Scanner: runner, ReviewHeads: runner.ReviewHeads, WorkflowChecks: runner.WorkflowChecks, Source: client.Source{Repo: repo, Clone: "c1", WorkflowName: "pilot", WorkflowVersion: 1}, Poster: &client.Client{HTTP: srv.Client(), BaseURL: srv.URL, Tokens: testWriter{}}}
 		if loop.Run(ctx) != 0 {
 			t.Fatal("relay failed")
 		}
 		rows, err := s.TasksByID(ctx, 1, nil, task.ID, repo)
-		if err != nil || len(rows) != 1 || rows[0].EventCount != 2 || rows[0].ReviewHead == "" {
+		if err != nil || len(rows) != 1 || rows[0].EventCount != 2 || rows[0].ReviewHead == "" || len(rows[0].WorkflowCheck) == 0 {
 			t.Fatalf("missing observation or unexpected task events: %v %+v", err, rows)
 		}
 		return rows[0].ReviewHead

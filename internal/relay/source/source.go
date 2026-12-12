@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/AindriuB/rig-hq/internal/reviewhead"
+	"github.com/AindriuB/rig-hq/internal/workflowcheck"
 	"github.com/AindriuB/rig-hq/internal/workflowdef"
 )
 
@@ -394,4 +395,15 @@ func parseReviewHeads(raw []byte, at time.Time) ([]reviewhead.Observation, error
 		}
 	}
 	return out, nil
+}
+
+// WorkflowChecks uses Rig's side-effect-free check. The relay never runs
+// workflow commands or forwards their arguments.
+func (r Runner) WorkflowChecks(ctx context.Context) ([]workflowcheck.Observation, error) {
+	at := time.Now().UTC()
+	raw, err := r.run(ctx, r.bin(), "next", "--json", "--repo", r.Repo)
+	if err != nil {
+		return nil, err
+	}
+	return workflowcheck.Parse(raw, at)
 }

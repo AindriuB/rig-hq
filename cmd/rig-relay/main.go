@@ -25,6 +25,7 @@ import (
 	"github.com/AindriuB/rig-hq/internal/relay/secret"
 	"github.com/AindriuB/rig-hq/internal/relay/source"
 	"github.com/AindriuB/rig-hq/internal/relay/state"
+	"github.com/AindriuB/rig-hq/internal/workflowcheck"
 )
 
 var version = "dev"
@@ -32,7 +33,7 @@ var version = "dev"
 const usage = `usage: rig-relay <command>
 
 commands:
-  run [--repo DIR] [--server URL] [--rig PATH] [--interval D] [--once] [--from-start]
+  run [--workflow-checks] [--review-heads] [--repo DIR] [--server URL] [--rig PATH] [--interval D] [--once] [--from-start]
       [--credential ACCOUNT] [--remote NAME] [--config FILE] [--store keychain|file] [--store-file PATH]
                          forward this clone's rig events to rig-hq
   login [--server URL] (--token | --device --issuer URL --client-id ID [--scope S]...)
@@ -349,6 +350,7 @@ func runCmd(ctx context.Context, args []string, getenv func(string) string, stde
 	environment := fs.String("environment", "", "label for this machine (default: short hostname)")
 	credAccount := fs.String("credential", "", "credential account to read (default: the server URL)")
 	remote := fs.String("remote", "", "git remote for the repo key (default: the clone's saved remote, then origin)")
+	watchWorkflow := fs.Bool("workflow-checks", false, "report workflow actions and failed gates from rig next")
 	watchHeads := fs.Bool("review-heads", false, "report local branch tips for review requests")
 	once := fs.Bool("once", false, "exit after one committed cycle")
 	fromStart := fs.Bool("from-start", false, "forget the cursor and send the whole feed")
@@ -403,25 +405,26 @@ func runCmd(ctx context.Context, args []string, getenv func(string) string, stde
 	cfgPath, _ := configPath(c)
 	return runRelay(ctx, relayRun{
 		cfg: cfg, cfgPath: cfgPath, repo: absRepo, remote: *remote, tokens: tokens, flush: flush,
-		watchHeads: *watchHeads, once: *once, fromStart: *fromStart, log: log, stderr: stderr,
+		watchWorkflow: *watchWorkflow, watchHeads: *watchHeads, once: *once, fromStart: *fromStart, log: log, stderr: stderr,
 	})
 }
 
 // relayRun is one pass of the relay loop for a clone: what run does after it
 // has a credential, and what install's foreground sync reuses.
 type relayRun struct {
-	watchHeads bool
-	cfg        relayconf.Config
-	cfgPath    string
-	repo       string
-	remote     string // "" means the clone record's remote, then origin
-	tokens     client.TokenSource
-	flush      func(context.Context) error
-	once       bool
-	fromStart  bool
-	failFast   bool // give up at the first retry instead of backing off
-	log        *slog.Logger
-	stderr     io.Writer
+	watchWorkflow bool
+	watchHeads    bool
+	cfg           relayconf.Config
+	cfgPath       string
+	repo          string
+	remote        string // "" means the clone record's remote, then origin
+	tokens        client.TokenSource
+	flush         func(context.Context) error
+	once          bool
+	fromStart     bool
+	failFast      bool // give up at the first retry instead of backing off
+	log           *slog.Logger
+	stderr        io.Writer
 }
 
 // runRelay holds the clone's lock and runs the loop; it returns run's exit code.
@@ -496,6 +499,18 @@ func runRelay(ctx context.Context, p relayRun) int {
 		Once:      p.once,
 		FromStart: p.fromStart,
 		Log:       log,
+	}
+	if p.watchWorkflow {
+		loop.WorkflowChecks = func(ctx context.Context) ([]workflowcheck.Observation, error) {
+			name, version, _, _, err := runner.Workflow(ctx)
+			if err != nil {
+				return nil, err
+			}
+			if name != wfName || version != wfVersion {
+				return nil, errors.New("workflow changed since relay startup")
+			}
+			return runner.WorkflowChecks(ctx)
+		}
 	}
 	if p.watchHeads {
 		loop.ReviewHeads = runner.ReviewHeads

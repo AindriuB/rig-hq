@@ -20,6 +20,7 @@ import (
 	"github.com/AindriuB/rig-hq/internal/store/postgres"
 	"github.com/AindriuB/rig-hq/internal/store/postgres/pgtest"
 	"github.com/AindriuB/rig-hq/internal/tasksapi"
+	"github.com/AindriuB/rig-hq/internal/workflowcheck"
 	"log/slog"
 )
 
@@ -615,5 +616,29 @@ func TestReviewRequest(t *testing.T) {
 	appendEvent("transition", `{"from":"build","to":"review"}`)
 	if got := e.get("alice", path).Body.String(); strings.Contains(got, `"attention":`) {
 		t.Fatal(got)
+	}
+}
+
+func TestWorkflowGuidance(t *testing.T) {
+	e := newEnv(t)
+	e.seed("repo-a", "T", nil)
+	at := time.Now().UTC()
+	for _, clone := range []string{"other", "c"} {
+		must(t, e.s.TouchSource(ctx, 1, postgres.Source{RepoKey: "repo-a", CloneID: clone, Developer: "dev", WorkflowName: "wf", WorkflowVersion: 1, WorkflowChecks: []workflowcheck.Observation{{Task: "T", State: "new", Action: "decide", Who: "human", ObservedAt: at}}}, at))
+		page, _ := e.list("alice", "/v1/tasks?with_checks=true")
+		if clone == "other" && len(page.Items) != 0 {
+			t.Fatal(page)
+		}
+		if clone == "c" && (len(page.Items) != 1 || page.Items[0]["guidance"] == nil) {
+			t.Fatal(page)
+		}
+	}
+	ev := eventlog.Event{V: 1, ID: "N", Seq: 2, Actor: "x", Time: base.Add(time.Minute), Kind: "note", Data: json.RawMessage(`{"id":"N","kind":"decision","text":"update"}`)}
+	_, _, err := e.s.AppendEvents(ctx, 1, []postgres.EventRecord{{RepoKey: "repo-a", TaskID: "T", CloneID: "c", Developer: "dev", Event: ev}})
+	must(t, err)
+	must(t, e.s.RefreshTask(ctx, 1, "repo-a", "T", projection.Fold))
+	page, _ := e.list("alice", "/v1/tasks?with_checks=true")
+	if len(page.Items) != 0 {
+		t.Fatal(page)
 	}
 }

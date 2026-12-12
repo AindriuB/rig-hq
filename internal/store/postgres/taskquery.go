@@ -21,6 +21,7 @@ type TaskCursor struct {
 // TaskFilter selects tasks. Teams nil means unrestricted; non-nil restricts
 // to tasks whose repo maps to one of the teams (empty matches nothing).
 type TaskFilter struct {
+	WithChecks   bool
 	Teams        []string
 	Team         string
 	Developer    string
@@ -36,7 +37,7 @@ type TaskFilter struct {
 
 const taskQueryCols = `t.repo_key, t.task_id, t.short, t.slug, t.title, t.state, t.previous, t.workflow_name,
 	t.workflow_version, t.parent, coalesce(t.external,''), t.pr, t.open_findings, t.open_blocking, t.rounds,
-	t.event_count, t.last_pos, t.developers, t.created, t.updated, t.ingested_at, t.doc,coalesce(h.request_id,''),coalesce(h.sha,''),h.observed_at,
+	t.event_count, t.last_pos, t.developers, t.created, t.updated, t.ingested_at, t.doc, wc.observation, coalesce(h.request_id,''),coalesce(h.sha,''),h.observed_at,
 	(select case when tr.to_state = t.state then tr.at end from task_transitions tr
 		where tr.realm_id = t.realm_id and tr.repo_key = t.repo_key and tr.task_id = t.task_id
 		order by tr.seq desc, tr.event_id collate "C" desc limit 1),
@@ -51,7 +52,9 @@ const taskQueryCols = `t.repo_key, t.task_id, t.short, t.slug, t.title, t.state,
 // its latest event and the label of that event's clone. The lateral's
 // `order by e.pos desc limit 1` relies on events_task_pos_idx (migration 0009)
 // to read one index entry backward instead of sorting every event of the task.
-const taskQueryFrom = ` from tasks t left join review_heads h on h.realm_id=t.realm_id and h.repo_key=t.repo_key and h.task_id=t.task_id
+const taskQueryFrom = ` from tasks t
+ left join workflow_checks wc on wc.realm_id=t.realm_id and wc.repo_key=t.repo_key and wc.task_id=t.task_id and wc.last_pos=t.last_pos
+ left join review_heads h on h.realm_id=t.realm_id and h.repo_key=t.repo_key and h.task_id=t.task_id
  left join lateral (
 		select e.developer as dev, s.environment as env from events e
 		left join sources s on s.realm_id = e.realm_id and s.repo_key = e.repo_key
@@ -72,7 +75,7 @@ func taskQueryScan(rows pgx.Rows) ([]TaskRow, error) {
 		if err := rows.Scan(&r.RepoKey, &r.TaskID, &r.Short, &r.Slug, &r.Title, &r.State, &r.Previous,
 			&r.WorkflowName, &r.WorkflowVersion, &r.Parent, &r.External, &r.PR, &r.OpenFindings,
 			&r.OpenBlocking, &r.Rounds, &r.EventCount, &r.LastPos, &r.Developers, &r.Created, &r.Updated,
-			&r.IngestedAt, &r.Doc, &r.ReviewEventID, &r.ReviewHead, &r.ReviewObservedAt, &r.StateEnteredAt, &r.CoordDeveloper, &r.CoordEnvironment, &r.Environments); err != nil {
+			&r.IngestedAt, &r.Doc, &r.WorkflowCheck, &r.ReviewEventID, &r.ReviewHead, &r.ReviewObservedAt, &r.StateEnteredAt, &r.CoordDeveloper, &r.CoordEnvironment, &r.Environments); err != nil {
 			return nil, fmt.Errorf("task query: %w", err)
 		}
 		out = append(out, r)
@@ -124,6 +127,7 @@ func (s *Store) ListTasks(ctx context.Context, realm int64, f TaskFilter) ([]Tas
 		          and se.clone_id <> '' and exists (select 1 from events ee
 		            where ee.realm_id = se.realm_id and ee.repo_key = se.repo_key
 		              and ee.clone_id = se.clone_id and ee.task_id = t.task_id)))
+		  and (not $16::boolean or wc.observed_at>now()-interval '90 seconds')
 		  and ($15 = '' or (c.env is not null
 		        and c.dev || '@' || c.env || ':' || t.repo_key || '/' || t.slug = $15))
 		  and ($7 = '' or t.external = $7)
@@ -134,7 +138,7 @@ func (s *Store) ListTasks(ctx context.Context, realm int64, f TaskFilter) ([]Tas
 		order by t.updated desc, t.repo_key, t.task_id
 		limit $13`,
 		realm, restrict, teams, f.Team, f.Developer, f.Repo, f.External, states, since,
-		afterU, afterR, afterI, limit, f.Environment, f.Address)
+		afterU, afterR, afterI, limit, f.Environment, f.Address, f.WithChecks)
 	if err != nil {
 		return nil, fmt.Errorf("list tasks: %w", err)
 	}

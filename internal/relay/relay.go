@@ -14,6 +14,7 @@ import (
 	"github.com/AindriuB/rig-hq/internal/relay/client"
 	"github.com/AindriuB/rig-hq/internal/relay/source"
 	"github.com/AindriuB/rig-hq/internal/reviewhead"
+	"github.com/AindriuB/rig-hq/internal/workflowcheck"
 )
 
 // Poster sends one batch. *client.Client implements it.
@@ -49,6 +50,8 @@ const (
 // Loop is one relay: Run drives it until stopped, or after one committed cycle
 // when Once is set.
 type Loop struct {
+	WorkflowChecks  func(context.Context) ([]workflowcheck.Observation, error)
+	nextCheck       time.Time
 	ReviewHeads     func(context.Context) ([]reviewhead.Observation, error)
 	nextObservation time.Time
 	State           State
@@ -126,6 +129,7 @@ func (l *Loop) Run(ctx context.Context) int {
 			continue
 		case committed:
 			l.reportHeads(ctx)
+			l.reportWorkflow(ctx)
 			backoff = minBackoff
 		}
 		if l.Once {
@@ -332,5 +336,30 @@ func (l *Loop) reportHeads(ctx context.Context) {
 			return
 		}
 		heads = heads[n:]
+	}
+}
+
+func (l *Loop) reportWorkflow(ctx context.Context) {
+	if l.WorkflowChecks == nil || time.Now().Before(l.nextCheck) {
+		return
+	}
+	l.nextCheck = time.Now().Add(30 * time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	checks, err := l.WorkflowChecks(ctx)
+	if err != nil {
+		l.Log.Warn("workflow check failed")
+		return
+	}
+	src := l.Source
+	src.Definition = nil
+	for len(checks) > 0 {
+		n := min(len(checks), workflowcheck.BatchSize)
+		src.WorkflowChecks = checks[:n]
+		if _, err := l.Poster.Post(ctx, src, nil); err != nil {
+			l.Log.Warn("workflow report failed")
+			return
+		}
+		checks = checks[n:]
 	}
 }

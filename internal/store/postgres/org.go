@@ -2,11 +2,13 @@ package postgres
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
 
 	"github.com/AindriuB/rig-hq/internal/reviewhead"
+	"github.com/AindriuB/rig-hq/internal/workflowcheck"
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
@@ -150,6 +152,7 @@ func (s *Store) TeamsOf(ctx context.Context, realm int64, subject string) ([]str
 
 // Source is a clone seen by ingest.
 type Source struct {
+	WorkflowChecks                            []workflowcheck.Observation
 	ReviewHeads                               []reviewhead.Observation
 	RepoKey, CloneID, Developer, WorkflowName string
 	WorkflowVersion                           int
@@ -198,6 +201,33 @@ func (s *Store) TouchSource(ctx context.Context, realm int64, src Source, at tim
 	for _, st := range stmts {
 		if _, err := tx.Exec(ctx, st.sql, st.args...); err != nil {
 			return fmt.Errorf("touch source: %w", err)
+		}
+	}
+	// Only the writer and clone of the latest task event can report.
+	// A new event invalidates the observation by changing last_pos.
+	for _, o := range src.WorkflowChecks {
+		if !o.Valid(at) {
+			continue
+		}
+		if o.ObservedAt.After(at) {
+			o.ObservedAt = at
+		}
+		raw, err := json.Marshal(o)
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `insert into workflow_checks (realm_id,repo_key,task_id,last_pos,observed_at,observation)
+ select t.realm_id,t.repo_key,t.task_id,t.last_pos,$9,$10::jsonb
+ from tasks t join events e on e.realm_id=t.realm_id and e.pos=t.last_pos
+ where t.realm_id=$1 and t.repo_key=$2 and t.task_id=$3 and t.state=$4
+ and t.workflow_name=$5 and t.workflow_version=$6 and e.clone_id=$7 and e.developer=$8
+ and e.received_at <= $9
+ on conflict(realm_id,repo_key,task_id) do update set
+ last_pos=excluded.last_pos,observed_at=excluded.observed_at,observation=excluded.observation
+ where excluded.observed_at>workflow_checks.observed_at`,
+			realm, src.RepoKey, o.Task, o.State, src.WorkflowName, src.WorkflowVersion, src.CloneID, src.Developer, o.ObservedAt, raw)
+		if err != nil {
+			return fmt.Errorf("record workflow check: %w", err)
 		}
 	}
 	// Bind observations to the latest request's exact bytes, clone and

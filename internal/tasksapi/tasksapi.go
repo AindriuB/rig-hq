@@ -20,6 +20,7 @@ import (
 	"github.com/AindriuB/rig-hq/internal/projection"
 	"github.com/AindriuB/rig-hq/internal/reviewhead"
 	"github.com/AindriuB/rig-hq/internal/store/postgres"
+	"github.com/AindriuB/rig-hq/internal/workflowcheck"
 )
 
 // Store is the part of the Postgres store the task read endpoints need.
@@ -77,29 +78,30 @@ type attention struct {
 }
 
 type summary struct {
-	Attention      *attention  `json:"attention,omitempty"`
-	ID             string      `json:"id"`
-	Repo           string      `json:"repo"`
-	Short          string      `json:"short"`
-	Slug           string      `json:"slug"`
-	Title          string      `json:"title"`
-	State          string      `json:"state"`
-	StateEnteredAt *time.Time  `json:"stateEnteredAt"`
-	Previous       string      `json:"previous"`
-	Workflow       workflow    `json:"workflow"`
-	Parent         *string     `json:"parent"`
-	External       *string     `json:"external"`
-	PR             *int        `json:"pr"`
-	OpenFindings   int         `json:"openFindings"`
-	OpenBlocking   int         `json:"openBlocking"`
-	Rounds         int         `json:"rounds"`
-	Developers     []string    `json:"developers"`
-	Coordinates    coordinates `json:"coordinates"`
-	Environments   []string    `json:"environments"`
-	Created        time.Time   `json:"created"`
-	Updated        time.Time   `json:"updated"`
-	IngestedAt     time.Time   `json:"ingestedAt"`
-	Href           string      `json:"href"`
+	Guidance       *workflowcheck.Guidance `json:"guidance,omitempty"`
+	Attention      *attention              `json:"attention,omitempty"`
+	ID             string                  `json:"id"`
+	Repo           string                  `json:"repo"`
+	Short          string                  `json:"short"`
+	Slug           string                  `json:"slug"`
+	Title          string                  `json:"title"`
+	State          string                  `json:"state"`
+	StateEnteredAt *time.Time              `json:"stateEnteredAt"`
+	Previous       string                  `json:"previous"`
+	Workflow       workflow                `json:"workflow"`
+	Parent         *string                 `json:"parent"`
+	External       *string                 `json:"external"`
+	PR             *int                    `json:"pr"`
+	OpenFindings   int                     `json:"openFindings"`
+	OpenBlocking   int                     `json:"openBlocking"`
+	Rounds         int                     `json:"rounds"`
+	Developers     []string                `json:"developers"`
+	Coordinates    coordinates             `json:"coordinates"`
+	Environments   []string                `json:"environments"`
+	Created        time.Time               `json:"created"`
+	Updated        time.Time               `json:"updated"`
+	IngestedAt     time.Time               `json:"ingestedAt"`
+	Href           string                  `json:"href"`
 }
 
 func taskHref(id, repo string) string {
@@ -115,6 +117,14 @@ func toSummary(r postgres.TaskRow, viewer string) summary {
 		Href:         taskHref(r.TaskID, r.RepoKey),
 		Coordinates:  coordinates{r.CoordDeveloper, r.CoordEnvironment},
 		Environments: r.Environments,
+	}
+	if len(r.WorkflowCheck) > 0 {
+		var o workflowcheck.Observation
+		var doc struct{ Task struct{ Skipped int } }
+		if json.Unmarshal(r.WorkflowCheck, &o) == nil && o.Valid(time.Now()) && o.State == r.State && o.Task == r.TaskID && json.Unmarshal(r.Doc, &doc) == nil && doc.Task.Skipped == 0 {
+			g := o.Guidance()
+			s.Guidance = &g
+		}
 	}
 	// Compute the viewer flag after applying task visibility, never in the shared projection.
 	if bytes.Contains(r.Doc, []byte(`"review"`)) {
@@ -189,7 +199,7 @@ func noEmpty(w http.ResponseWriter, q url.Values) bool {
 }
 
 func (h *handler) list(w http.ResponseWriter, r *http.Request) {
-	q, ok := httpx.Query(w, r, "team", "developer", "environment", "address", "repo", "state", "external", "updated_since", "limit", "cursor")
+	q, ok := httpx.Query(w, r, "team", "developer", "environment", "address", "repo", "state", "external", "updated_since", "limit", "cursor", "with_checks")
 	if !ok || !noEmpty(w, q) {
 		return
 	}
@@ -208,6 +218,13 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		f.Address = a
+	}
+	if q.Has("with_checks") {
+		if q.Get("with_checks") != "true" && q.Get("with_checks") != "false" {
+			httpx.InvalidParam(w, "with_checks", "with_checks must be true or false")
+			return
+		}
+		f.WithChecks = q.Get("with_checks") == "true"
 	}
 	if q.Has("updated_since") {
 		t, err := time.Parse(time.RFC3339, q.Get("updated_since"))

@@ -6,6 +6,7 @@ import (
 	"errors"
 
 	"github.com/AindriuB/rig-hq/internal/reviewhead"
+	"github.com/AindriuB/rig-hq/internal/workflowcheck"
 )
 
 const (
@@ -93,12 +94,13 @@ func bodyPrefix(src Source) []byte {
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
 	_ = enc.Encode(struct {
-		Repo        string                   `json:"repo"`
-		Clone       string                   `json:"clone"`
-		Environment string                   `json:"environment,omitempty"`
-		ReviewHeads []reviewhead.Observation `json:"reviewHeads,omitempty"`
-		Workflow    wf                       `json:"workflow"`
-	}{src.Repo, src.Clone, src.Environment, src.ReviewHeads, wf{src.WorkflowName, src.WorkflowVersion, src.Definition}})
+		Repo           string                      `json:"repo"`
+		Clone          string                      `json:"clone"`
+		Environment    string                      `json:"environment,omitempty"`
+		WorkflowChecks []workflowcheck.Observation `json:"workflowChecks,omitempty"`
+		ReviewHeads    []reviewhead.Observation    `json:"reviewHeads,omitempty"`
+		Workflow       wf                          `json:"workflow"`
+	}{src.Repo, src.Clone, src.Environment, src.WorkflowChecks, src.ReviewHeads, wf{src.WorkflowName, src.WorkflowVersion, src.Definition}})
 	s := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
 	return append(append([]byte(`{"source":`), s...), `,"events":[`...)
 }
