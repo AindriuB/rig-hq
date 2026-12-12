@@ -22,3 +22,10 @@ func TestMixedRoutes(t *testing.T) {
 		t.Fatal(string(raw))
 	}
 }
+
+func TestMissingActionAndSHA(t *testing.T) {
+	obs, err := Parse([]byte(`{"items":[{"task":"T","state":"review","who":"human","transitions":[{"to":"done","ok":false,"gates":[{"gate":"shaIsHead","ok":false,"message":"no sha given"}]}]}]}`), time.Now())
+	if err != nil || len(obs) != 1 || !obs[0].Partial || obs[0].Who != "human" || len(obs[0].Failures) != 1 || obs[0].Failures[0].Gate != "unverifiedRevision" {
+		t.Fatal(obs, err)
+	}
+}

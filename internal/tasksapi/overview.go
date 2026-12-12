@@ -57,7 +57,7 @@ func (h *handler) overview(w http.ResponseWriter, r *http.Request) {
 	}
 	items := make([]summary, len(rows))
 	for i, row := range rows {
-		items[i] = toSummary(row, p.Subject)
+		items[i] = summaryAt(row, p.Subject, result.At)
 	}
 	w.Header().Set("Cache-Control", "private, no-store")
 	httpx.JSON(w, 200, map[string]any{"asOf": result.At, "revision": fmt.Sprintf("%x", digest.Sum(nil)), "groups": result.Groups, "items": items, "next": next})

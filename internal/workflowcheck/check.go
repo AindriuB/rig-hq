@@ -53,6 +53,10 @@ func Parse(data []byte, at time.Time) ([]Observation, error) {
 tasks:
 	for _, item := range response.Items {
 		o := Observation{Task: item.Task, State: item.State, Action: item.Action, Who: item.Who, ObservedAt: at, Partial: len(item.Transitions) == 0}
+		if strings.TrimSpace(o.Action) == "" {
+			o.Action = "Action unspecified"
+			o.Partial = true
+		}
 		for _, tr := range item.Transitions {
 			if tr.OK == nil || tr.Gates == nil {
 				o.Partial = true
@@ -79,7 +83,15 @@ tasks:
 					} else if m := evalMessage.FindStringSubmatch(g.Message); m != nil {
 						f.Stage = m[1]
 					}
-				case "budget", "counterBelow", "fieldSet", "dependsIn", "shaIs", "shaIsHead", "noOpenFindings":
+				case "shaIs", "shaIsHead":
+					switch {
+					case g.Message == "the task's branch does not exist":
+						f.Gate = "missingBranch"
+					case !strings.HasPrefix(g.Message, "sha "):
+						f.Gate = "unverifiedRevision"
+						o.Partial = true
+					}
+				case "budget", "counterBelow", "fieldSet", "dependsIn", "noOpenFindings":
 				default:
 					o.Partial = true
 					continue
@@ -120,15 +132,16 @@ func (o Observation) Valid(now time.Time) bool {
 }
 
 var remedies = map[string][2]string{
-	"evals":          {"Required checks have not passed", "Run the required checks on the task branch"},
-	"missingBranch":  {"Task branch missing", "Create the task branch before running checks"},
-	"noOpenFindings": {"Open findings prevent this move", "Resolve the findings required by this step"},
-	"dependsIn":      {"Dependencies are not ready", "Check the prerequisite tasks"},
-	"fieldSet":       {"Required task information missing", "Complete the required task fields"},
-	"counterBelow":   {"Retry limit reached", "Review the retry limit before continuing"},
-	"budget":         {"Workflow budget exhausted", "Review the budget before retrying"},
-	"shaIs":          {"Revision does not match the recorded step", "Verify the expected revision"},
-	"shaIsHead":      {"Branch tip has changed", "Recheck the current branch tip"},
+	"evals":              {"Required checks have not passed", "Run the required checks on the task branch"},
+	"missingBranch":      {"Task branch missing", "Create the task branch before running checks"},
+	"noOpenFindings":     {"Open findings prevent this move", "Resolve the findings required by this step"},
+	"dependsIn":          {"Dependencies are not ready", "Check the prerequisite tasks"},
+	"fieldSet":           {"Required task information missing", "Complete the required task fields"},
+	"counterBelow":       {"Retry limit reached", "Review the retry limit before continuing"},
+	"budget":             {"Workflow budget exhausted", "Review the budget before retrying"},
+	"unverifiedRevision": {"Revision unavailable", "Check the task branch and recorded revision"},
+	"shaIs":              {"Revision does not match the recorded step", "Verify the expected revision"},
+	"shaIsHead":          {"Branch tip has changed", "Recheck the current branch tip"},
 }
 
 type Blocker struct {

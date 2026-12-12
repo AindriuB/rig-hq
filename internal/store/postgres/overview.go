@@ -38,11 +38,13 @@ type Overview struct {
 
 // Both reads share the same visibility, decision predicates and database
 // snapshot. Only the cursor page needs the more expensive task summary joins.
+// Postgres rejects escaped NULs even in unrelated JSON fields. Replace
+// them only in the query copy, preserving literal escaped backslash pairs.
 const overviewScope = `with visible as (
  select t.repo_key,t.task_id,t.last_pos,t.updated,t.workflow_name,t.workflow_version,
  t.open_blocking>0 as blocking, wc.observation,
  case when wc.observation is not null or position('"review"'::bytea in t.doc)>0
- then convert_from(t.doc,'UTF8')::jsonb end as doc
+ then regexp_replace(convert_from(t.doc,'UTF8'), '(?<!\\)((?:\\\\)*)\\u0000', '\1�', 'g')::json end as doc
  from tasks t left join workflow_checks wc on wc.realm_id=t.realm_id and wc.repo_key=t.repo_key
  and wc.task_id=t.task_id and wc.last_pos=t.last_pos and wc.observed_at>now()-interval '90 seconds'
  where t.realm_id=$1 and ` + taskQueryVisible + `
@@ -54,7 +56,7 @@ const overviewScope = `with visible as (
  and ($8='' or t.workflow_name||' v'||t.workflow_version=$8)
 ), decisions as (
  select *,doc->'review' as review,
- case when coalesce(doc#>>'{task,skipped}','0')='0' then observation end as checks from visible
+ case when coalesce((doc#>'{task,skipped}')::text,'0')='0' then observation end as checks from visible
 ), classified as (
  select *,coalesce(jsonb_array_length(checks->'failures')>0,false) as blocked,
  coalesce(review->>'subject'=$9,false) as mine,

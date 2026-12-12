@@ -38,7 +38,7 @@ func reviewRequest(task eventlog.Task, events []eventlog.Event) *Review {
 		Review
 	}
 	if json.Unmarshal([]byte(raw), &req) != nil || req.V != 1 || req.Task != task.ID || req.State != task.State ||
-		req.Subject == "" || strings.TrimSpace(req.Subject) != req.Subject || len(req.Subject) > 256 || !revision.MatchString(req.Revision) {
+		req.Subject == "" || strings.ContainsRune(req.Subject, 0) || strings.TrimSpace(req.Subject) != req.Subject || len(req.Subject) > 256 || !revision.MatchString(req.Revision) {
 		return nil
 	}
 	// A field survives state changes in the folded task. A request does not,

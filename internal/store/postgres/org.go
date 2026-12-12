@@ -238,10 +238,10 @@ func (s *Store) TouchSource(ctx context.Context, realm int64, src Source, at tim
 		}
 		_, err := tx.Exec(ctx, `insert into review_heads (realm_id,repo_key,task_id,request_id,sha,observed_at)
  select $1,$2,$3,r.id,$4,least($5::timestamptz,$6::timestamptz)
- from (select id,clone_id,developer,data from events
+ from (select id,clone_id,developer,data,received_at from events
  where realm_id=$1 and repo_key=$2 and task_id=$3 and kind='field' and data->>'name'='reviewRequest'
  order by seq desc,id collate "C" desc limit 1) r
- where r.clone_id=$7 and r.developer=$8 and encode(sha256(convert_to(r.data->>'value','UTF8')),'hex')=$9
+ where r.received_at <= $5 and r.clone_id=$7 and r.developer=$8 and encode(sha256(convert_to(r.data->>'value','UTF8')),'hex')=$9
  on conflict (realm_id,repo_key,task_id) do update set
  request_id=excluded.request_id,sha=excluded.sha,observed_at=excluded.observed_at
  where excluded.request_id<>review_heads.request_id or excluded.observed_at>review_heads.observed_at`,

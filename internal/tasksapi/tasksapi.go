@@ -111,6 +111,10 @@ func taskHref(id, repo string) string {
 }
 
 func toSummary(r postgres.TaskRow, viewer string) summary {
+	return summaryAt(r, viewer, time.Now())
+}
+
+func summaryAt(r postgres.TaskRow, viewer string, at time.Time) summary {
 	s := summary{
 		ID: r.TaskID, Repo: r.RepoKey, Short: r.Short, Slug: r.Slug, Title: r.Title, State: r.State,
 		StateEnteredAt: r.StateEnteredAt, Previous: r.Previous, Workflow: workflow{r.WorkflowName, r.WorkflowVersion},
@@ -123,7 +127,7 @@ func toSummary(r postgres.TaskRow, viewer string) summary {
 	if len(r.WorkflowCheck) > 0 {
 		var o workflowcheck.Observation
 		var doc struct{ Task struct{ Skipped int } }
-		if json.Unmarshal(r.WorkflowCheck, &o) == nil && o.Valid(time.Now()) && o.State == r.State && o.Task == r.TaskID && json.Unmarshal(r.Doc, &doc) == nil && doc.Task.Skipped == 0 {
+		if json.Unmarshal(r.WorkflowCheck, &o) == nil && o.Valid(at) && o.State == r.State && o.Task == r.TaskID && json.Unmarshal(r.Doc, &doc) == nil && doc.Task.Skipped == 0 {
 			g := o.Guidance()
 			s.Guidance = &g
 		}
@@ -137,7 +141,7 @@ func toSummary(r postgres.TaskRow, viewer string) summary {
 				WaitingOn: req.Subject, WaitingOnViewer: viewer != "" && viewer == req.Subject, WaitingSince: req.Since, ReviewRevision: req.Revision, Checks: req.Checks, Freshness: "unknown"}
 			if req.EventID != "" && req.EventID == r.ReviewEventID && r.ReviewObservedAt != nil && r.ReviewHead != "" {
 				expires := r.ReviewObservedAt.Add(reviewhead.TTL)
-				if time.Now().Before(expires) {
+				if at.Before(expires) {
 					a := s.Attention
 					a.Head, a.HeadObservedAt, a.HeadExpiresAt = r.ReviewHead, r.ReviewObservedAt, &expires
 					a.Freshness = "current"
