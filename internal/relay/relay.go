@@ -13,6 +13,8 @@ import (
 
 	"github.com/AindriuB/rig-hq/internal/relay/client"
 	"github.com/AindriuB/rig-hq/internal/relay/source"
+	"github.com/AindriuB/rig-hq/internal/reviewhead"
+	"github.com/AindriuB/rig-hq/internal/workflowcheck"
 )
 
 // Poster sends one batch. *client.Client implements it.
@@ -48,16 +50,20 @@ const (
 // Loop is one relay: Run drives it until stopped, or after one committed cycle
 // when Once is set.
 type Loop struct {
-	State     State
-	Scanner   Scanner
-	Poster    Poster
-	Source    client.Source
-	MaxEvents int // 0 = the client default
-	MaxBytes  int // 0 = the client default
-	Interval  time.Duration
-	Once      bool
-	FromStart bool // discard the committed cursor before the first cycle
-	Log       *slog.Logger
+	WorkflowChecks  func(context.Context) ([]workflowcheck.Observation, error)
+	nextCheck       time.Time
+	ReviewHeads     func(context.Context) ([]reviewhead.Observation, error)
+	nextObservation time.Time
+	State           State
+	Scanner         Scanner
+	Poster          Poster
+	Source          client.Source
+	MaxEvents       int // 0 = the client default
+	MaxBytes        int // 0 = the client default
+	Interval        time.Duration
+	Once            bool
+	FromStart       bool // discard the committed cursor before the first cycle
+	Log             *slog.Logger
 	// Wait sleeps for d or until ctx ends, returning ctx.Err() in that case.
 	// Nil means a real timer.
 	Wait func(ctx context.Context, d time.Duration) error
@@ -122,6 +128,8 @@ func (l *Loop) Run(ctx context.Context) int {
 			}
 			continue
 		case committed:
+			l.reportHeads(ctx)
+			l.reportWorkflow(ctx)
 			backoff = minBackoff
 		}
 		if l.Once {
@@ -301,5 +309,57 @@ func (l *Loop) logGaps(r client.Result) {
 			l.gaps[k] = true
 			l.Log.Warn("server reports a gap", "repo", g.Repo, "task", g.Task, "from", m.From, "to", m.To)
 		}
+	}
+}
+
+// A failed heartbeat must never prevent event cursor advancement or cause
+// an event replay. HQ expires observations independently of the relay.
+func (l *Loop) reportHeads(ctx context.Context) {
+	if l.ReviewHeads == nil || time.Now().Before(l.nextObservation) {
+		return
+	}
+	l.nextObservation = time.Now().Add(30 * time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	heads, err := l.ReviewHeads(ctx)
+	if err != nil {
+		l.Log.Warn("review head scan failed")
+		return
+	}
+	src := l.Source
+	src.Definition = nil
+	for len(heads) > 0 {
+		n := min(len(heads), reviewhead.BatchSize)
+		src.ReviewHeads = heads[:n]
+		if _, err := l.Poster.Post(ctx, src, nil); err != nil {
+			l.Log.Warn("review head report failed")
+			return
+		}
+		heads = heads[n:]
+	}
+}
+
+func (l *Loop) reportWorkflow(ctx context.Context) {
+	if l.WorkflowChecks == nil || time.Now().Before(l.nextCheck) {
+		return
+	}
+	l.nextCheck = time.Now().Add(30 * time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	checks, err := l.WorkflowChecks(ctx)
+	if err != nil {
+		l.Log.Warn("workflow check failed")
+		return
+	}
+	src := l.Source
+	src.Definition = nil
+	for len(checks) > 0 {
+		n := min(len(checks), workflowcheck.BatchSize)
+		src.WorkflowChecks = checks[:n]
+		if _, err := l.Poster.Post(ctx, src, nil); err != nil {
+			l.Log.Warn("workflow report failed")
+			return
+		}
+		checks = checks[n:]
 	}
 }

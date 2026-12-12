@@ -24,6 +24,9 @@ type TaskRow struct {
 	Created, Updated, IngestedAt                                                         time.Time
 	Doc                                                                                  []byte
 	Transitions                                                                          []TransitionRow
+	WorkflowCheck                                                                        []byte
+	ReviewEventID, ReviewHead                                                            string
+	ReviewObservedAt                                                                     *time.Time
 	// StateEnteredAt is read from accepted transitions at query time.
 	StateEnteredAt *time.Time
 	// Coordinates, read at query time by the task queries (not stored):

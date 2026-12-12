@@ -1,0 +1,27 @@
+#!/bin/sh
+# Exercise the real CLI with a disposable repository and workflow.
+set -eu
+helper=$(cd "$(dirname "$0")" && pwd)/request-review
+dir=$(mktemp -d "${TMPDIR:-/tmp}/rig-review-test.XXXXXXXX")
+trap 'rm -rf "$dir"' EXIT
+cd "$dir"
+export HOME="$dir" RIG_WORKFLOW="$dir/test.json" TMPDIR="$dir"
+git init -q
+git -c user.email=pilot@example.test -c user.name=Tester commit -qm base --allow-empty
+git branch task/demo
+printf '%s\n' '{"name":"pilot","version":1,"initial":"planned","branch":"task/{slug}","states":{"planned":{},"done":{"final":true}},"transitions":[{"from":"planned","to":"done"}]}' > test.json
+rig task new --slug demo --title Demo --actor tester --json >task.json
+if "$helper" demo pilot-a >/dev/null 2>&1; then
+  echo 'Unexpectedly wrote an undeclared field' >&2
+  exit 1
+fi
+for subject in pilot-a pilot-b; do
+  "$helper" --with-review-field demo "$subject"
+  rig task show demo --json | jq -e --arg reviewer "$subject" --arg sha "$(git rev-parse HEAD)" '
+    . as $task | .fields.reviewRequest | fromjson |
+    .task == $task.id and .subject == $reviewer and .revision == $sha and .state == "planned"'
+done
+"$helper" --with-review-field demo --cancel
+rig task show demo --json | jq -e '.fields.reviewRequest == ""'
+rig workflow show --json | jq -e '.workflow.fields.reviewRequest == null'
+test -z "$(find . -name 'rig-review.*' -type d -print)"
