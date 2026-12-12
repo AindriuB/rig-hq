@@ -642,3 +642,49 @@ func TestWorkflowGuidance(t *testing.T) {
 		t.Fatal(page)
 	}
 }
+
+func TestOverview(t *testing.T) {
+	e := newEnv(t)
+	e.seed("repo-a", "T", func(r *postgres.TaskRow) {
+		r.OpenBlocking = 2
+		r.Doc = []byte(`{"task":{},"review":{"subject":"alice","since":"2026-01-01T00:00:00Z"}}`)
+	})
+	e.seed("repo-a", "U", func(r *postgres.TaskRow) { r.WorkflowVersion = 2 })
+	e.seed("repo-b", "T", nil)
+	at := time.Now().UTC()
+	must(t, e.s.TouchSource(ctx, 1, postgres.Source{RepoKey: "repo-a", CloneID: "c", Developer: "dev", WorkflowName: "wf", WorkflowVersion: 1, WorkflowChecks: []workflowcheck.Observation{{Task: "T", State: "new", Action: "review", Who: "agent", ObservedAt: at, Failures: []workflowcheck.Failure{{To: "done", Gate: "evals", Stage: "test"}}}}}, at))
+	get := func(tok, q string) map[string]any {
+		w := e.get(tok, "/v1/overview?"+q)
+		if w.Code != 200 {
+			t.Fatal(w.Code, w.Body)
+		}
+		var result map[string]any
+		must(t, json.Unmarshal(w.Body.Bytes(), &result))
+		return result
+	}
+	a := get("alice", "queue=mine")
+	groups := a["groups"].([]any)
+	if len(groups) != 2 || len(a["items"].([]any)) != 1 {
+		t.Fatal(a)
+	}
+	g := groups[0].(map[string]any)
+	for _, key := range []string{"all", "attention", "mine", "blocking", "blocked"} {
+		if g[key] != float64(1) {
+			t.Fatal(g)
+		}
+	}
+	if len(get("admin", "queue=mine")["items"].([]any)) != 0 {
+		t.Fatal("viewer leaked")
+	}
+	first := get("admin", "queue=all&limit=2")
+	second := get("admin", "queue=all&limit=2&cursor="+first["next"].(string))
+	if len(first["items"].([]any)) != 2 || len(second["items"].([]any)) != 1 || second["next"] != nil || first["revision"] != second["revision"] {
+		t.Fatal(first, second)
+	}
+	if len(get("admin", "queue=unknown&workflow=wf+v2&repo=repo-a")["items"].([]any)) != 1 {
+		t.Fatal("scope")
+	}
+	if len(get("alice", "queue=all&repo=repo-b")["groups"].([]any)) != 0 {
+		t.Fatal("scope leaked")
+	}
+}

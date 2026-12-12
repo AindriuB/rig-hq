@@ -26,6 +26,7 @@ import (
 // Store is the part of the Postgres store the task read endpoints need.
 type Store interface {
 	TeamsOf(ctx context.Context, realm int64, subject string) ([]string, error)
+	ReadOverview(context.Context, int64, postgres.OverviewFilter) (postgres.Overview, error)
 	ListTasks(ctx context.Context, realm int64, f postgres.TaskFilter) ([]postgres.TaskRow, error)
 	TasksByID(ctx context.Context, realm int64, teams []string, id, repo string) ([]postgres.TaskRow, error)
 	ChildTasks(ctx context.Context, realm int64, teams []string, repo, parent string) ([]postgres.TaskRow, error)
@@ -43,6 +44,7 @@ func Routes(d Deps) []api.Route {
 	h := &handler{d}
 	wrap := func(f http.HandlerFunc) http.Handler { return auth.RequireScope(auth.ScopeRead, f) }
 	return []api.Route{
+		{Pattern: "GET /v1/overview", Handler: wrap(h.overview)},
 		{Pattern: "GET /v1/tasks", Handler: wrap(h.list)},
 		{Pattern: "GET /v1/tasks/{id}", Handler: wrap(h.detail)},
 		{Pattern: "GET /v1/tasks/{id}/events", Handler: wrap(h.events)},
