@@ -507,7 +507,7 @@ not establish that a check passes at the current branch head.
 
 A workflow can opt in by declaring `"reviewRequest": {"type": "string"}` under
 `fields`. Use `rig workflow show --json` in the task checkout to confirm which
-workflow is active. The helper requires Rig with `task situation` and `jq`.
+workflow is active. The helper requires Rig with `task situation` and `jq`. CI tests it with Rig v1.2.0.
 Run it from the task checkout, using the exact HQ subject from the reviewer's
 `GET /v1/me`. This identifier will be visible in the task log to everyone
 who can read that task. Use only a subject suitable for that audience.
