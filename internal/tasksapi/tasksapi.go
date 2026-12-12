@@ -17,6 +17,7 @@ import (
 	"github.com/AindriuB/rig-hq/internal/api"
 	"github.com/AindriuB/rig-hq/internal/auth"
 	"github.com/AindriuB/rig-hq/internal/httpx"
+	"github.com/AindriuB/rig-hq/internal/projection"
 	"github.com/AindriuB/rig-hq/internal/store/postgres"
 )
 
@@ -58,7 +59,20 @@ type coordinates struct {
 	Environment *string `json:"environment"`
 }
 
+type attention struct {
+	V               int                      `json:"v"`
+	State           string                   `json:"state"`
+	Status          string                   `json:"status"`
+	Reason          string                   `json:"reason"`
+	WaitingOn       string                   `json:"waitingOn"`
+	WaitingOnViewer bool                     `json:"waitingOnViewer"`
+	WaitingSince    time.Time                `json:"waitingSince"`
+	ReviewRevision  string                   `json:"reviewRevision"`
+	Checks          []projection.ReviewCheck `json:"checks,omitempty"`
+}
+
 type summary struct {
+	Attention      *attention  `json:"attention,omitempty"`
 	ID             string      `json:"id"`
 	Repo           string      `json:"repo"`
 	Short          string      `json:"short"`
@@ -87,7 +101,7 @@ func taskHref(id, repo string) string {
 	return "/v1/tasks/" + url.PathEscape(id) + "?repo=" + url.QueryEscape(repo)
 }
 
-func toSummary(r postgres.TaskRow) summary {
+func toSummary(r postgres.TaskRow, viewer string) summary {
 	s := summary{
 		ID: r.TaskID, Repo: r.RepoKey, Short: r.Short, Slug: r.Slug, Title: r.Title, State: r.State,
 		StateEnteredAt: r.StateEnteredAt, Previous: r.Previous, Workflow: workflow{r.WorkflowName, r.WorkflowVersion},
@@ -96,6 +110,15 @@ func toSummary(r postgres.TaskRow) summary {
 		Href:         taskHref(r.TaskID, r.RepoKey),
 		Coordinates:  coordinates{r.CoordDeveloper, r.CoordEnvironment},
 		Environments: r.Environments,
+	}
+	// Compute the viewer flag after applying task visibility, never in the shared projection.
+	if bytes.Contains(r.Doc, []byte(`"review"`)) {
+		var doc struct{ Review *projection.Review }
+		if json.Unmarshal(r.Doc, &doc) == nil && doc.Review != nil {
+			req := doc.Review
+			s.Attention = &attention{V: 1, State: r.State, Status: "waiting", Reason: "Review requested",
+				WaitingOn: req.Subject, WaitingOnViewer: viewer != "" && viewer == req.Subject, WaitingSince: req.Since, ReviewRevision: req.Revision, Checks: req.Checks}
+		}
 	}
 	if s.Environments == nil {
 		s.Environments = []string{}
@@ -207,7 +230,7 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 	}
 	items := make([]summary, len(rows))
 	for i, row := range rows {
-		items[i] = toSummary(row)
+		items[i] = toSummary(row, p.Subject)
 	}
 	httpx.JSON(w, http.StatusOK, map[string]any{"items": items, "next": next})
 }
@@ -256,7 +279,7 @@ func (h *handler) detail(w http.ResponseWriter, r *http.Request) {
 	}
 	children := make([]summary, len(kids))
 	for i, k := range kids {
-		children[i] = toSummary(k)
+		children[i] = toSummary(k, p.Subject)
 	}
 	var doc struct {
 		Task     json.RawMessage `json:"task"`
@@ -273,7 +296,7 @@ func (h *handler) detail(w http.ResponseWriter, r *http.Request) {
 		Findings json.RawMessage `json:"findings"`
 		Notes    json.RawMessage `json:"notes"`
 		Children []summary       `json:"children"`
-	}{toSummary(row), doc.Task, doc.Findings, doc.Notes, children})
+	}{toSummary(row, p.Subject), doc.Task, doc.Findings, doc.Notes, children})
 }
 
 type eventCursor struct {

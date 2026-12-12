@@ -503,6 +503,44 @@ present. Previously skipped, valid eval and claim events can advance
 `updated` and affect stale-task counts. A recorded verdict alone does
 not establish that a check passes at the current branch head.
 
+## Review requests in the task queue
+
+A workflow can opt in by declaring `"reviewRequest": {"type": "string"}` under
+`fields`. Use `rig workflow show --json` in the task checkout to confirm which
+workflow is active. The helper requires Rig with `task situation` and `jq`.
+Run it from the task checkout, using the exact HQ subject from the reviewer's
+`GET /v1/me`. This identifier will be visible in the task log to everyone
+who can read that task. Use only a subject suitable for that audience.
+
+    /path/to/rig-hq/scripts/request-review TASK HQ_SUBJECT
+    /path/to/rig-hq/scripts/request-review TASK --cancel
+
+For a one-off pilot with a shared workflow, pass `--with-review-field` before
+the task on both commands. This copies the active workflow to a temporary file
+and adds the string field for that invocation only. The underlying workflow
+and global config stay unchanged. The request itself persists in the task
+log. A task needs a local commit on its configured task branch.
+
+The helper reads the local task branch tip and declared stage results offline,
+then records a versioned request using `rig task set`. The usual relay delivers
+that field event to HQ. Repeating the command renews the request and its timer.
+A replacement, cancellation or transition ends the previous request, including
+when a task later returns to that step. Notes and claim changes leave it intact.
+Use the command again when the branch moves. HQ does not watch Git refs.
+
+List, detail and child summaries expose `attention` only for valid active
+requests. HQ matches the subject exactly after applying repository visibility.
+A request can name an unknown subject and grants no access. The timer uses the
+field event's writer timestamp. Incomplete folds and invalid requests are omitted.
+A later evaluation or mismatched evidence reference suppresses the check summary
+until a new request. Results are reported by the requesting writer and describe
+that revision at request time. They never authorize a transition. The raw field
+is history and can survive a transition, so clients should use `attention`.
+
+Deploy the new HQ readers and projection writers before enabling the field.
+New requests need no migration. Reproject any requests written with older
+writers using the procedure above.
+
 ## Install / releases
 
 Releases come from annotated `vX.Y.Z` tags on `main`. A tag push runs the

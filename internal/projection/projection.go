@@ -62,7 +62,8 @@ func fold(fs config.FinalStates, events []eventlog.Event, developers []string) (
 		Task     eventlog.Task      `json:"task"`
 		Findings []eventlog.Finding `json:"findings"`
 		Notes    []eventlog.Note    `json:"notes"`
-	}{task, findings, notes})
+		Review   *Review            `json:"review,omitempty"`
+	}{task, findings, notes, reviewRequest(task, events)})
 	if err != nil {
 		return postgres.TaskRow{}, false
 	}

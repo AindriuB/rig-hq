@@ -3271,6 +3271,74 @@
           "state": {
             "type": "string"
           },
+          "attention": {
+            "type": "object",
+            "description": "Explicit review request for a fixed revision. Omitted without a valid active request. Checks are reported by the requesting writer at request time and omitted after a subsequent evaluation. They do not establish current branch or gate status.",
+            "required": [
+              "v",
+              "status",
+              "state",
+              "reason",
+              "waitingOn",
+              "waitingOnViewer",
+              "waitingSince",
+              "reviewRevision"
+            ],
+            "properties": {
+              "v": {
+                "const": 1
+              },
+              "status": {
+                "const": "waiting"
+              },
+              "state": {
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "waitingOn": {
+                "type": "string"
+              },
+              "waitingOnViewer": {
+                "type": "boolean",
+                "description": "Exact match with the authenticated HQ subject."
+              },
+              "waitingSince": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "reviewRevision": {
+                "type": "string"
+              },
+              "checks": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "stage",
+                    "status"
+                  ],
+                  "properties": {
+                    "stage": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "enum": [
+                        "pass",
+                        "fail",
+                        "stale",
+                        "missing"
+                      ]
+                    },
+                    "evalId": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
           "stateEnteredAt": {
             "type": ["string", "null"],
             "format": "date-time",

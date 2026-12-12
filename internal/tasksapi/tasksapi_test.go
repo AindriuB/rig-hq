@@ -522,3 +522,64 @@ func TestStateEnteredAt(t *testing.T) {
 		t.Fatalf("list: %v", list.Items)
 	}
 }
+
+func TestReviewRequest(t *testing.T) {
+	e := newEnv(t)
+	seq := 0
+	appendEvent := func(kind, data string) {
+		t.Helper()
+		seq++
+		id := fmt.Sprintf("event%d", seq)
+		if seq == 1 {
+			id = "T"
+		}
+		ev := eventlog.Event{V: 1, ID: id, Seq: seq, Actor: "author", Time: base.Add(time.Duration(seq) * time.Minute), Kind: kind, Data: json.RawMessage(data)}
+		_, _, err := e.s.AppendEvents(ctx, 1, []postgres.EventRecord{{RepoKey: "repo-a", TaskID: "T", CloneID: "c", Developer: "dev", Event: ev}})
+		must(t, err)
+		must(t, e.s.RefreshTask(ctx, 1, "repo-a", "T", projection.Fold))
+	}
+	request := func(subject string) {
+		raw := ""
+		if subject != "" {
+			raw = fmt.Sprintf(`{"v":1,"task":"T","state":"review","subject":%q,"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","checks":[{"stage":"test","status":"stale","evalId":"result"}]}`, subject)
+		}
+		appendEvent("field", fmt.Sprintf(`{"name":"reviewRequest","value":%q}`, raw))
+	}
+	appendEvent("created", `{"state":"review","short":"s"}`)
+	appendEvent("eval", `{"id":"result","stage":"test","verdict":"pass","sha":"old"}`)
+	request("alice")
+	appendEvent("note", `{"id":"N","kind":"decision","text":"update"}`)
+	const path = "/v1/tasks/T"
+	w := e.get("alice", path)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"waitingOnViewer":true`) || !strings.Contains(w.Body.String(), `"waitingSince":"2026-11-28T10:03:00Z"`) || !strings.Contains(w.Body.String(), `"status":"stale"`) {
+		t.Fatal(w.Body)
+	}
+	if other := e.get("admin", path, "If-None-Match", w.Header().Get("ETag")); other.Code != 200 || !strings.Contains(other.Body.String(), `"waitingOnViewer":false`) {
+		t.Fatal(other.Body)
+	}
+	if denied := e.get("bob", path); denied.Code != 404 {
+		t.Fatal(denied.Code)
+	}
+	list, _ := e.list("alice", "/v1/tasks")
+	if list.Items[0]["attention"].(map[string]any)["waitingOnViewer"] != true {
+		t.Fatal(list)
+	}
+	appendEvent("eval", `{"id":"new","stage":"test","verdict":"pass","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}`)
+	if got := e.get("alice", path).Body.String(); strings.Contains(got, `"checks":`) || !strings.Contains(got, `"waitingOnViewer":true`) {
+		t.Fatal(got)
+	}
+	request("root")
+	if got := e.get("alice", path).Body.String(); !strings.Contains(got, `"waitingOnViewer":false`) || strings.Contains(got, `"checks":`) {
+		t.Fatal(got)
+	}
+	request("")
+	if got := e.get("alice", path).Body.String(); strings.Contains(got, `"attention":`) {
+		t.Fatal(got)
+	}
+	request("alice")
+	appendEvent("transition", `{"from":"review","to":"build"}`)
+	appendEvent("transition", `{"from":"build","to":"review"}`)
+	if got := e.get("alice", path).Body.String(); strings.Contains(got, `"attention":`) {
+		t.Fatal(got)
+	}
+}
