@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/AindriuB/rig-hq/internal/reviewhead"
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
@@ -149,6 +150,7 @@ func (s *Store) TeamsOf(ctx context.Context, realm int64, subject string) ([]str
 
 // Source is a clone seen by ingest.
 type Source struct {
+	ReviewHeads                               []reviewhead.Observation
 	RepoKey, CloneID, Developer, WorkflowName string
 	WorkflowVersion                           int
 	// LastEventAt is the newest event time in the batch; nil for an empty
@@ -196,6 +198,26 @@ func (s *Store) TouchSource(ctx context.Context, realm int64, src Source, at tim
 	for _, st := range stmts {
 		if _, err := tx.Exec(ctx, st.sql, st.args...); err != nil {
 			return fmt.Errorf("touch source: %w", err)
+		}
+	}
+	// Bind observations to the latest request's exact bytes, clone and
+	// authenticated author. An old request or another clone cannot refresh it.
+	for _, o := range src.ReviewHeads {
+		if !o.Valid(at) {
+			continue
+		}
+		_, err := tx.Exec(ctx, `insert into review_heads (realm_id,repo_key,task_id,request_id,sha,observed_at)
+ select $1,$2,$3,r.id,$4,least($5::timestamptz,$6::timestamptz)
+ from (select id,clone_id,developer,data from events
+ where realm_id=$1 and repo_key=$2 and task_id=$3 and kind='field' and data->>'name'='reviewRequest'
+ order by seq desc,id collate "C" desc limit 1) r
+ where r.clone_id=$7 and r.developer=$8 and encode(sha256(convert_to(r.data->>'value','UTF8')),'hex')=$9
+ on conflict (realm_id,repo_key,task_id) do update set
+ request_id=excluded.request_id,sha=excluded.sha,observed_at=excluded.observed_at
+ where excluded.request_id<>review_heads.request_id or excluded.observed_at>review_heads.observed_at`,
+			realm, src.RepoKey, o.Task, o.SHA, o.ObservedAt, at, src.CloneID, src.Developer, o.RequestHash)
+		if err != nil {
+			return fmt.Errorf("record review head: %w", err)
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {

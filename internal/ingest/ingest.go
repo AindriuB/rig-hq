@@ -23,6 +23,7 @@ import (
 	"github.com/AindriuB/rig-hq/internal/httpx"
 	"github.com/AindriuB/rig-hq/internal/projection"
 	"github.com/AindriuB/rig-hq/internal/repokey"
+	"github.com/AindriuB/rig-hq/internal/reviewhead"
 	"github.com/AindriuB/rig-hq/internal/store/postgres"
 	"github.com/AindriuB/rig-hq/internal/workflowdef"
 )
@@ -81,8 +82,9 @@ type handler struct{ Deps }
 
 type envelope struct {
 	Source *struct {
-		Repo  string `json:"repo"`
-		Clone string `json:"clone"`
+		ReviewHeads []reviewhead.Observation `json:"reviewHeads"`
+		Repo        string                   `json:"repo"`
+		Clone       string                   `json:"clone"`
 		// Environment is optional; absent and null both leave it nil.
 		Environment *string `json:"environment"`
 		Workflow    struct {
@@ -203,6 +205,10 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if len(env.Source.ReviewHeads) > reviewhead.BatchSize {
+		malformed(w, "too many review head observations")
+		return
+	}
 	if errs := checkSource(env); len(errs) > 0 {
 		httpx.Problem(w, http.StatusUnprocessableEntity, "INVALID_SOURCE", "source is invalid", map[string]any{"errors": errs})
 		return
@@ -261,7 +267,7 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request) {
 	err = h.Store.TouchSource(ctx, p.RealmID, postgres.Source{
 		RepoKey: src.Repo, CloneID: src.Clone, Developer: p.Subject,
 		WorkflowName: src.Workflow.Name, WorkflowVersion: src.Workflow.Version,
-		LastEventAt: newest, Environment: src.Environment,
+		ReviewHeads: src.ReviewHeads, LastEventAt: newest, Environment: src.Environment,
 	}, now)
 	if err != nil {
 		httpx.StoreError(w, h.Log, err)

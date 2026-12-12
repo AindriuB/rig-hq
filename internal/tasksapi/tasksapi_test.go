@@ -2,6 +2,7 @@ package tasksapi_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	"github.com/AindriuB/rig-hq/internal/admin"
 	"github.com/AindriuB/rig-hq/internal/auth"
 	"github.com/AindriuB/rig-hq/internal/projection"
+	"github.com/AindriuB/rig-hq/internal/reviewhead"
 	"github.com/AindriuB/rig-hq/internal/store/postgres"
 	"github.com/AindriuB/rig-hq/internal/store/postgres/pgtest"
 	"github.com/AindriuB/rig-hq/internal/tasksapi"
@@ -538,11 +540,13 @@ func TestReviewRequest(t *testing.T) {
 		must(t, err)
 		must(t, e.s.RefreshTask(ctx, 1, "repo-a", "T", projection.Fold))
 	}
+	var digest string
 	request := func(subject string) {
 		raw := ""
 		if subject != "" {
 			raw = fmt.Sprintf(`{"v":1,"task":"T","state":"review","subject":%q,"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","checks":[{"stage":"test","status":"stale","evalId":"result"}]}`, subject)
 		}
+		digest = fmt.Sprintf("%x", sha256.Sum256([]byte(raw)))
 		appendEvent("field", fmt.Sprintf(`{"name":"reviewRequest","value":%q}`, raw))
 	}
 	appendEvent("created", `{"state":"review","short":"s"}`)
@@ -564,11 +568,41 @@ func TestReviewRequest(t *testing.T) {
 	if list.Items[0]["attention"].(map[string]any)["waitingOnViewer"] != true {
 		t.Fatal(list)
 	}
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	observe := func(clone, author, hash, sha string, at time.Time) {
+		must(t, e.s.TouchSource(ctx, 1, postgres.Source{RepoKey: "repo-a", CloneID: clone, Developer: author, WorkflowName: "wf", WorkflowVersion: 1,
+			ReviewHeads: []reviewhead.Observation{{Task: "T", RequestHash: hash, SHA: sha, ObservedAt: at}}}, at))
+	}
+	check := func(want string) {
+		t.Helper()
+		got := e.get("alice", path).Body.String()
+		if !strings.Contains(got, `"freshness":"`+want+`"`) || (want == "unknown") == strings.Contains(got, `"head":`) {
+			t.Fatal(got)
+		}
+	}
+	a, b := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	check("unknown")
+	observe("c", "dev", digest, a, now.Add(-2*time.Minute))
+	check("unknown")
+	observe("c", "dev", digest, a, now.Add(-10*time.Second))
+	check("current")
+	observe("x", "dev", digest, b, now)
+	observe("c", "other", digest, b, now)
+	observe("c", "dev", strings.Repeat("f", 64), b, now)
+	check("current")
+	observe("c", "dev", digest, b, now.Add(-3*time.Second))
+	observe("c", "dev", digest, a, now.Add(-6*time.Second))
+	check("stale")
+	observe("c", "dev", digest, "", now.Add(-time.Second))
+	check("unknown")
+	observe("c", "dev", digest, a, now)
+	check("current")
 	appendEvent("eval", `{"id":"new","stage":"test","verdict":"pass","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}`)
 	if got := e.get("alice", path).Body.String(); strings.Contains(got, `"checks":`) || !strings.Contains(got, `"waitingOnViewer":true`) {
 		t.Fatal(got)
 	}
 	request("root")
+	check("unknown")
 	if got := e.get("alice", path).Body.String(); !strings.Contains(got, `"waitingOnViewer":false`) || strings.Contains(got, `"checks":`) {
 		t.Fatal(got)
 	}

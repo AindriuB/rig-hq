@@ -159,7 +159,7 @@
     "/v1/events": {
       "post": {
         "summary": "Ingest events",
-        "description": "Requires scope `rig.events:write`. Stores a batch of rig events and refreshes the affected tasks. The whole batch is refused if any event is invalid. Unknown body members are refused. `source.environment` is optional: a label for the sending clone (1 to 128 bytes; an empty value, one over 128 bytes, or one containing NUL refuses the batch with 422 `INVALID_SOURCE`, field `source.environment`; invalid UTF-8 is not refused and is stored with U+FFFD in its place). When present it is stored on the clone's source row and relabels all of that clone's events, past and future; when absent an existing label is kept. `source.workflow.definition` is optional advisory metadata: the declared graph of the workflow, an object `{initial, transitions:[{from:[...], to}], final:[...]}` (`from` may hold `*`). State names are 1 to 128 bytes with no NUL and valid UTF-8, and `*` only as an element of `from`; at most 256 transitions, 1 to 64 `from` entries each, 64 distinct states, 64 `final` entries, and the canonical encoding at most 16384 bytes. It is stored per (realm, workflow name, version) after the batch is accepted; the same content changes nothing and different content replaces the earlier one. Unknown members inside the definition are ignored. A definition that is `null`, absent or invalid is never an error: an invalid one is dropped with a server warning and the batch is processed exactly as without it.",
+        "description": "Requires scope `rig.events:write`. Stores a batch of rig events and refreshes the affected tasks. The whole batch is refused if any event is invalid. Unknown body members are refused. Optional source.reviewHeads holds up to 100 observations per batch (task, requestHash as SHA-256 of the UTF-8 request string, sha as a full lowercase commit ID or empty for a missing branch, observedAt as an RFC3339 timestamp). Send these in separate batches with an empty events array. `source.environment` is optional: a label for the sending clone (1 to 128 bytes; an empty value, one over 128 bytes, or one containing NUL refuses the batch with 422 `INVALID_SOURCE`, field `source.environment`; invalid UTF-8 is not refused and is stored with U+FFFD in its place). When present it is stored on the clone's source row and relabels all of that clone's events, past and future; when absent an existing label is kept. `source.workflow.definition` is optional advisory metadata: the declared graph of the workflow, an object `{initial, transitions:[{from:[...], to}], final:[...]}` (`from` may hold `*`). State names are 1 to 128 bytes with no NUL and valid UTF-8, and `*` only as an element of `from`; at most 256 transitions, 1 to 64 `from` entries each, 64 distinct states, 64 `final` entries, and the canonical encoding at most 16384 bytes. It is stored per (realm, workflow name, version) after the batch is accepted; the same content changes nothing and different content replaces the earlier one. Unknown members inside the definition are ignored. A definition that is `null`, absent or invalid is never an error: an invalid one is dropped with a server warning and the batch is processed exactly as without it.",
         "tags": [
           "ingest"
         ],
@@ -3308,6 +3308,14 @@
                 "type": "string",
                 "format": "date-time"
               },
+              "freshness": {
+                "type": "string",
+                "enum": ["current", "stale", "unknown"],
+                "description": "Whether the requested revision matches the last reported local task branch tip. Treat as unknown after headExpiresAt. Independent of check verdicts."
+              },
+              "head": { "type": "string" },
+              "headObservedAt": { "type": "string", "format": "date-time" },
+              "headExpiresAt": { "type": "string", "format": "date-time" },
               "reviewRevision": {
                 "type": "string"
               },

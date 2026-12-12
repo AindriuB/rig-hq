@@ -18,6 +18,7 @@ import (
 	"github.com/AindriuB/rig-hq/internal/auth"
 	"github.com/AindriuB/rig-hq/internal/httpx"
 	"github.com/AindriuB/rig-hq/internal/projection"
+	"github.com/AindriuB/rig-hq/internal/reviewhead"
 	"github.com/AindriuB/rig-hq/internal/store/postgres"
 )
 
@@ -60,6 +61,10 @@ type coordinates struct {
 }
 
 type attention struct {
+	Head            string                   `json:"head,omitempty"`
+	HeadObservedAt  *time.Time               `json:"headObservedAt,omitempty"`
+	HeadExpiresAt   *time.Time               `json:"headExpiresAt,omitempty"`
+	Freshness       string                   `json:"freshness"`
 	V               int                      `json:"v"`
 	State           string                   `json:"state"`
 	Status          string                   `json:"status"`
@@ -117,7 +122,18 @@ func toSummary(r postgres.TaskRow, viewer string) summary {
 		if json.Unmarshal(r.Doc, &doc) == nil && doc.Review != nil {
 			req := doc.Review
 			s.Attention = &attention{V: 1, State: r.State, Status: "waiting", Reason: "Review requested",
-				WaitingOn: req.Subject, WaitingOnViewer: viewer != "" && viewer == req.Subject, WaitingSince: req.Since, ReviewRevision: req.Revision, Checks: req.Checks}
+				WaitingOn: req.Subject, WaitingOnViewer: viewer != "" && viewer == req.Subject, WaitingSince: req.Since, ReviewRevision: req.Revision, Checks: req.Checks, Freshness: "unknown"}
+			if req.EventID != "" && req.EventID == r.ReviewEventID && r.ReviewObservedAt != nil && r.ReviewHead != "" {
+				expires := r.ReviewObservedAt.Add(reviewhead.TTL)
+				if time.Now().Before(expires) {
+					a := s.Attention
+					a.Head, a.HeadObservedAt, a.HeadExpiresAt = r.ReviewHead, r.ReviewObservedAt, &expires
+					a.Freshness = "current"
+					if a.Head != req.Revision {
+						a.Freshness = "stale"
+					}
+				}
+			}
 		}
 	}
 	if s.Environments == nil {

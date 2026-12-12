@@ -526,7 +526,24 @@ then records a versioned request using `rig task set`. The usual relay delivers
 that field event to HQ. Repeating the command renews the request and its timer.
 A replacement, cancellation or transition ends the previous request, including
 when a task later returns to that step. Notes and claim changes leave it intact.
-Use the command again when the branch moves. HQ does not watch Git refs.
+Use the command again to request review of a different revision.
+
+### Optional branch observations
+
+Upgrade HQ first (migration 0016). Run `rig-hq admin reproject` once for
+pre-existing requests to bind them to their field event IDs. On the requesting
+clone use `rig-relay run --review-heads` with the usual repo, credential and
+server options. This is opt-in. The relay reads `rig task list --all --format json`
+at most once every 30 seconds after successful event scans. A one-shot run
+reports once. Use an interval shorter than 90 seconds to maintain coverage.
+
+Each separate empty-event batch carries task IDs, request fingerprints, local
+branch tips and sample times. HQ requires the originating clone ID and writer
+subject. It ignores late observations and expires reports after 90 seconds.
+The reported clone tip can differ from a forge or another checkout. Branch
+deletion, expiry and unavailable observations yield unknown freshness.
+The request, wait timer and historical results survive branch changes.
+A report failure never rewinds the event cursor.
 
 List, detail and child summaries expose `attention` only for valid active
 requests. HQ matches the subject exactly after applying repository visibility.

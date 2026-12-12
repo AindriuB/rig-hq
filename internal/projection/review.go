@@ -12,6 +12,7 @@ import (
 // Review is a revision-specific request. Checks are Rig's assessment at
 // request time. Never use them to grant permission to advance a workflow.
 type Review struct {
+	EventID  string        `json:"eventId"`
 	Subject  string        `json:"subject"`
 	Revision string        `json:"revision"`
 	Since    time.Time     `json:"since"`
@@ -59,6 +60,7 @@ func reviewRequest(task eventlog.Task, events []eventlog.Event) *Review {
 			if e.Time.IsZero() {
 				return nil
 			}
+			req.EventID = e.ID
 			req.Since = e.Time
 			if !validChecks(req.Review, task.Evals) {
 				req.Checks = nil

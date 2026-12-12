@@ -349,6 +349,7 @@ func runCmd(ctx context.Context, args []string, getenv func(string) string, stde
 	environment := fs.String("environment", "", "label for this machine (default: short hostname)")
 	credAccount := fs.String("credential", "", "credential account to read (default: the server URL)")
 	remote := fs.String("remote", "", "git remote for the repo key (default: the clone's saved remote, then origin)")
+	watchHeads := fs.Bool("review-heads", false, "report local branch tips for review requests")
 	once := fs.Bool("once", false, "exit after one committed cycle")
 	fromStart := fs.Bool("from-start", false, "forget the cursor and send the whole feed")
 	if err := fs.Parse(args); err != nil {
@@ -402,24 +403,25 @@ func runCmd(ctx context.Context, args []string, getenv func(string) string, stde
 	cfgPath, _ := configPath(c)
 	return runRelay(ctx, relayRun{
 		cfg: cfg, cfgPath: cfgPath, repo: absRepo, remote: *remote, tokens: tokens, flush: flush,
-		once: *once, fromStart: *fromStart, log: log, stderr: stderr,
+		watchHeads: *watchHeads, once: *once, fromStart: *fromStart, log: log, stderr: stderr,
 	})
 }
 
 // relayRun is one pass of the relay loop for a clone: what run does after it
 // has a credential, and what install's foreground sync reuses.
 type relayRun struct {
-	cfg       relayconf.Config
-	cfgPath   string
-	repo      string
-	remote    string // "" means the clone record's remote, then origin
-	tokens    client.TokenSource
-	flush     func(context.Context) error
-	once      bool
-	fromStart bool
-	failFast  bool // give up at the first retry instead of backing off
-	log       *slog.Logger
-	stderr    io.Writer
+	watchHeads bool
+	cfg        relayconf.Config
+	cfgPath    string
+	repo       string
+	remote     string // "" means the clone record's remote, then origin
+	tokens     client.TokenSource
+	flush      func(context.Context) error
+	once       bool
+	fromStart  bool
+	failFast   bool // give up at the first retry instead of backing off
+	log        *slog.Logger
+	stderr     io.Writer
 }
 
 // runRelay holds the clone's lock and runs the loop; it returns run's exit code.
@@ -494,6 +496,9 @@ func runRelay(ctx context.Context, p relayRun) int {
 		Once:      p.once,
 		FromStart: p.fromStart,
 		Log:       log,
+	}
+	if p.watchHeads {
+		loop.ReviewHeads = runner.ReviewHeads
 	}
 	if p.failFast {
 		// A retry means the sync did not finish; the loop would report a clean stop.
