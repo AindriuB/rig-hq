@@ -4,8 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -67,21 +65,6 @@ func updateClone(cfgPath, cloneID string, set func(*relayconf.Clone)) error {
 		s.Clones[cloneID] = r
 		return nil
 	})
-}
-
-// redact hides each secret and its SHA-256 hex in msg.
-func redact(msg string, secrets ...string) string {
-	for _, s := range secrets {
-		if s == "" {
-			continue
-		}
-		sum := sha256.Sum256([]byte(s))
-		h := hex.EncodeToString(sum[:])
-		msg = strings.ReplaceAll(msg, s, "[redacted]")
-		msg = strings.ReplaceAll(msg, h, "[redacted]")
-		msg = strings.ReplaceAll(msg, strings.ToUpper(h), "[redacted]")
-	}
-	return msg
 }
 
 func contains(list []string, s string) bool {
@@ -542,18 +525,18 @@ func installCmd(ctx context.Context, args []string, getenv func(string) string, 
 			if status, _ := apiStatus(err); errors.Is(err, onboard.ErrUnreachable) || status >= 500 {
 				// HQ did not answer: report the stored developer credential as it stands.
 				_, f.Cred, _ = devCredential(ctx, st, cfg.Server, now)
-				return syncFailed(f, redact(err.Error(), inviteCode), *asJSON, stdout)
+				return syncFailed(f, onboard.Redact(err.Error(), inviteCode), *asJSON, stdout)
 			}
 			f.Cred = onboard.CredRejected
 			if st, code := apiStatus(err); st == http.StatusConflict && code == "MODE_UNSUPPORTED" {
-				return finish(redact(err.Error(), inviteCode), "rig-relay login --device --issuer URL --client-id ID")
+				return finish(onboard.Redact(err.Error(), inviteCode), "rig-relay login --device --issuer URL --client-id ID")
 			}
-			return finish(redact(err.Error(), inviteCode))
+			return finish(onboard.Redact(err.Error(), inviteCode))
 		}
 		cred := credential{Kind: "bearer", Token: rd.Token, ExpiresAt: rd.ExpiresAt}
 		b, _ := json.Marshal(cred)
 		if err := st.Set(ctx, cfg.Server, string(b)); err != nil {
-			return fail("install: store credential: %s (the invite is used up; ask for a new one)", redact(err.Error(), rd.Token, inviteCode))
+			return fail("install: store credential: %s (the invite is used up; ask for a new one)", onboard.Redact(err.Error(), rd.Token, inviteCode))
 		}
 		err = relayconf.UpdateSaved(cfgPath, "", func(s *relayconf.Saved) error {
 			s.Server, s.Team = cfg.Server, rd.Team
@@ -702,9 +685,9 @@ func installCmd(ctx context.Context, args []string, getenv func(string) string, 
 		}
 		b, _ := json.Marshal(credential{Kind: "bearer", Token: tok.Token, ID: tok.ID, ExpiresAt: tok.ExpiresAt})
 		if err := st.Set(ctx, account, string(b)); err != nil {
-			msg := redact(err.Error(), tok.Token)
+			msg := onboard.Redact(err.Error(), tok.Token)
 			if rerr := revokeOwn(ctx, cfg.Server, tok.Token, tok.ID); rerr != nil {
-				return fail("install: store service token: %s; the new token %s could not be revoked (%s); run rig-hq admin token revoke %s", msg, tok.ID, redact(rerr.Error(), tok.Token), tok.ID)
+				return fail("install: store service token: %s; the new token %s could not be revoked (%s); run rig-hq admin token revoke %s", msg, tok.ID, onboard.Redact(rerr.Error(), tok.Token), tok.ID)
 			}
 			return fail("install: store service token: %s; the new token was revoked, rerun install", msg)
 		}
@@ -719,7 +702,7 @@ func installCmd(ctx context.Context, args []string, getenv func(string) string, 
 			// 204, 404 and 401 (the server already revoked it at the mint) need no word.
 			err := revokeOwn(ctx, cfg.Server, old.Token, old.ID)
 			if status, _ := apiStatus(err); err != nil && status != http.StatusUnauthorized {
-				fmt.Fprintf(stderr, "rig-relay: install: the previous service token %s was not revoked: %s\nrevoke it with: rig-hq admin token revoke %s\n", old.ID, redact(err.Error(), old.Token, tok.Token), old.ID)
+				fmt.Fprintf(stderr, "rig-relay: install: the previous service token %s was not revoked: %s\nrevoke it with: rig-hq admin token revoke %s\n", old.ID, onboard.Redact(err.Error(), old.Token, tok.Token), old.ID)
 			}
 		}
 		syncTokens = staticToken(tok.Token)
@@ -1087,7 +1070,7 @@ func uninstallCmd(ctx context.Context, args []string, getenv func(string) string
 
 	var secrets []string
 	keep := func(id, why string) {
-		fmt.Fprintf(stderr, "rig-relay: uninstall: the service token %s was not revoked: %s\n", id, redact(why, secrets...))
+		fmt.Fprintf(stderr, "rig-relay: uninstall: the service token %s was not revoked: %s\n", id, onboard.Redact(why, secrets...))
 		fmt.Fprintf(stderr, "revoke it with: rig-hq admin token revoke %s\nor rerun rig-relay uninstall when HQ is reachable\n", id)
 	}
 	// dev revokes id with the developer token; only a 204 counts.
@@ -1154,7 +1137,7 @@ func uninstallCmd(ctx context.Context, args []string, getenv func(string) string
 					fmt.Fprintln(stdout, "service token revoked")
 				}
 			}
-			fmt.Fprintf(stderr, "rig-relay: uninstall: the service token in the keychain (%s) could not be read: %s; it may still be live\n", account, redact(kerr.Error(), secrets...))
+			fmt.Fprintf(stderr, "rig-relay: uninstall: the service token in the keychain (%s) could not be read: %s; it may still be live\n", account, onboard.Redact(kerr.Error(), secrets...))
 		default:
 			if err := own(k.Token, k.ID); err != nil {
 				keep(k.ID, err.Error())
