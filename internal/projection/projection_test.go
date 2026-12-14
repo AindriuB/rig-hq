@@ -104,3 +104,49 @@ func TestFolderEqualsFold(t *testing.T) {
 		t.Fatalf("%+v %+v", a, b)
 	}
 }
+
+func TestFoldEvaluationsAndClaims(t *testing.T) {
+	events := []eventlog.Event{
+		pev(1, "T", "created", `{"short":"t","state":"new","workflow":{"name":"wf","version":1}}`),
+		pev(2, "A", "transition", `{"from":"new","to":"review","sha":"abc"}`),
+		pev(3, "B", "claim", `{"action":"claim","id":"c1","holder":"worker1","sha":"abc"}`),
+		pev(4, "C", "eval", `{"id":"test1","stage":"tester","verdict":"fail","sha":"abc","claim":"c1"}`),
+		pev(5, "D", "finding", `{"id":"f1","severity":"P1","summary":"missing check","sha":"abc"}`),
+		pev(6, "E", "note", `{"id":"n1","kind":"decision","text":"retry","sha":"abc"}`),
+		pev(7, "F", "claim", `{"action":"take-over","prev":"c1","id":"c2","holder":"worker2","sha":"def"}`),
+		pev(8, "G", "eval", `{"id":"test2","stage":"tester","verdict":"pass","sha":"def","claim":"c2","evidence":["report.json"]}`),
+	}
+	check := func(events []eventlog.Event) eventlog.Task {
+		t.Helper()
+		row, ok := projection.Fold(events, nil)
+		if !ok || row.State != "review" || row.OpenBlocking != 1 || len(row.Transitions) != 2 ||
+			!row.Updated.Equal(events[len(events)-1].Time) {
+			t.Fatalf("unexpected projection: %+v", row)
+		}
+		var doc struct {
+			Task     eventlog.Task
+			Findings []eventlog.Finding
+			Notes    []eventlog.Note
+		}
+		if err := json.Unmarshal(row.Doc, &doc); err != nil {
+			t.Fatal(err)
+		}
+		task := doc.Task
+		if task.Skipped != 0 || task.StateSha != "abc" || len(task.Evals) != 2 ||
+			task.Evals[0].Verdict != "fail" || task.Evals[1].Sha != "def" || task.Evals[1].Claim != "c2" ||
+			!reflect.DeepEqual(task.Evals[1].Evidence, []string{"report.json"}) {
+			t.Fatalf("unexpected task: %+v", task)
+		}
+		if len(doc.Findings) != 1 || doc.Findings[0].Sha != "abc" || len(doc.Notes) != 1 || doc.Notes[0].Sha != "abc" {
+			t.Fatalf("missing revision: %s", row.Doc)
+		}
+		return task
+	}
+	if c := check(events).Claim; c == nil || c.ID != "c2" || c.Holder != "worker2" {
+		t.Fatalf("claim after takeover: %+v", c)
+	}
+	events = append(events, pev(9, "H", "claim", `{"action":"release","id":"c2"}`))
+	if c := check(events).Claim; c != nil {
+		t.Fatalf("claim after release: %+v", c)
+	}
+}

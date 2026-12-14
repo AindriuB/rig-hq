@@ -313,3 +313,25 @@ func TestCoordinatesLatestEventUsesIndex(t *testing.T) {
 		t.Fatalf("without index expected a Sort on pos\n%s", plan)
 	}
 }
+
+func TestOverviewBeyondDashboardCap(t *testing.T) {
+	dsn := pgtest.DSN(t)
+	s := pgtest.Open(t, dsn)
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	_, err = conn.Exec(ctx, `insert into tasks(realm_id,repo_key,task_id,created,updated,doc)
+ select 1,'r',lpad(n::text,5,'0'),$1,$1,'{}'::bytea from generate_series(1,5001) n`, tqBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := s.ReadOverview(ctx, 1, postgres.OverviewFilter{Queue: "all", Limit: 200, After: &postgres.TaskCursor{Updated: tqBase, Repo: "r", ID: "05000"}})
+	if err != nil || len(result.Groups) != 1 || result.Groups[0].All != 5001 || len(result.Rows) != 1 || result.Rows[0].TaskID != "05001" {
+		t.Fatal(err, result.Groups, len(result.Rows))
+	}
+}

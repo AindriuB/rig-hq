@@ -12,6 +12,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/AindriuB/rig-hq/internal/reviewhead"
+	"github.com/AindriuB/rig-hq/internal/workflowcheck"
 )
 
 // TokenSource supplies the bearer token.
@@ -26,6 +29,8 @@ type Refresher interface {
 
 // Source identifies the sending clone and workflow.
 type Source struct {
+	WorkflowChecks            []workflowcheck.Observation
+	ReviewHeads               []reviewhead.Observation
 	Repo, Clone, WorkflowName string
 	WorkflowVersion           int
 	// Environment labels the machine; empty means no label and the member is omitted.

@@ -2,6 +2,7 @@ package tasksapi_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -12,10 +13,14 @@ import (
 	"time"
 
 	"github.com/AindriuB/rig-eventlog"
+	"github.com/AindriuB/rig-hq/internal/admin"
 	"github.com/AindriuB/rig-hq/internal/auth"
+	"github.com/AindriuB/rig-hq/internal/projection"
+	"github.com/AindriuB/rig-hq/internal/reviewhead"
 	"github.com/AindriuB/rig-hq/internal/store/postgres"
 	"github.com/AindriuB/rig-hq/internal/store/postgres/pgtest"
 	"github.com/AindriuB/rig-hq/internal/tasksapi"
+	"github.com/AindriuB/rig-hq/internal/workflowcheck"
 	"log/slog"
 )
 
@@ -419,5 +424,273 @@ func TestEmptyParams(t *testing.T) {
 				t.Errorf("%s %s: param %q", path, p, b.Param)
 			}
 		}
+	}
+}
+
+func TestReprojectStoredEvalAndClaim(t *testing.T) {
+	e := newEnv(t)
+	e.seed("repo-a", "T1", nil)
+	appendEvent := func(seq int, kind, data string) {
+		t.Helper()
+		ev := eventlog.Event{V: 1, ID: fmt.Sprintf("E%d", seq), Seq: seq, Actor: "tester", Time: base.Add(time.Duration(seq) * time.Minute), Kind: kind, Data: json.RawMessage(data)}
+		_, _, err := e.s.AppendEvents(ctx, 1, []postgres.EventRecord{
+			{RepoKey: "repo-a", TaskID: "T1", CloneID: "c", Developer: "dev", Event: ev},
+		})
+		must(t, err)
+	}
+	appendEvent(2, "claim", `{"action":"claim","id":"c","holder":"worker"}`)
+	appendEvent(3, "eval", `{"id":"result","stage":"tester","verdict":"pass","sha":"abc","evidence":["test.log"]}`)
+	// Simulate an existing projection from a reader that skipped both kinds.
+	must(t, e.s.RefreshTask(ctx, 1, "repo-a", "T1", func(events []eventlog.Event, devs []string) (postgres.TaskRow, bool) {
+		for i := range events {
+			if events[i].Kind != "created" {
+				events[i].Kind = "unknown"
+			}
+		}
+		return projection.Fold(events, devs)
+	}))
+	const path = "/v1/tasks/T1?repo=repo-a"
+	before := e.get("alice", path)
+	if before.Code != 200 || !strings.Contains(before.Body.String(), `"skipped":2`) {
+		t.Fatalf("before: %s", before.Body)
+	}
+	for i := 0; i < 2; i++ {
+		n, err := admin.Reproject(ctx, e.s, projection.Fold, "repo-a")
+		must(t, err)
+		if n != 1 {
+			t.Fatalf("reprojected %d tasks", n)
+		}
+		w := e.get("alice", path, "If-None-Match", before.Header().Get("ETag"))
+		var detail struct{ Task eventlog.Task }
+		if w.Code != 200 {
+			t.Fatalf("detail: %d %s", w.Code, w.Body)
+		}
+		must(t, json.Unmarshal(w.Body.Bytes(), &detail))
+		task := detail.Task
+		if task.Skipped != 0 || task.Claim == nil || task.Claim.ID != "c" || len(task.Evals) != 1 ||
+			task.Evals[0].ID != "result" || task.Evals[0].Actor != "tester" || task.Evals[0].Sha != "abc" {
+			t.Fatalf("after: %s", w.Body)
+		}
+	}
+	appendEvent(4, "claim", `{"action":"release","id":"c"}`)
+	must(t, e.s.RefreshTask(ctx, 1, "repo-a", "T1", projection.Fold))
+	after := e.get("alice", path)
+	var released struct {
+		Task           eventlog.Task
+		StateEnteredAt *time.Time
+	}
+	must(t, json.Unmarshal(after.Body.Bytes(), &released))
+	if released.Task.Claim != nil || len(released.Task.Evals) != 1 || released.StateEnteredAt == nil || !released.StateEnteredAt.Equal(base) {
+		t.Fatalf("release: %s", after.Body)
+	}
+	if w := e.get("bob", path); w.Code != 404 {
+		t.Fatalf("out-of-scope detail returned %d", w.Code)
+	}
+}
+
+func TestStateEnteredAt(t *testing.T) {
+	e := newEnv(t)
+	e.seed("repo-a", "legacy", nil)
+	list, _ := e.list("alice", "/v1/tasks")
+	if v, ok := list.Items[0]["stateEnteredAt"]; !ok || v != nil {
+		t.Fatalf("legacy: %v", list.Items)
+	}
+	for i, step := range []struct {
+		kind, data string
+		minutes    int
+	}{
+		{"created", `{"state":"new","short":"s"}`, 0},
+		{"transition", `{"from":"new","to":"review"}`, 5},
+		{"transition", `{"from":"review","to":"new"}`, 6},
+		{"transition", `{"from":"new","to":"review"}`, 3},
+		{"note", `{"text":"later"}`, 10},
+	} {
+		ev := eventlog.Event{V: 1, ID: fmt.Sprintf("step%d", i), Seq: i + 1, Actor: "tester", Time: base.Add(time.Duration(step.minutes) * time.Minute), Kind: step.kind, Data: json.RawMessage(step.data)}
+		_, _, err := e.s.AppendEvents(ctx, 1, []postgres.EventRecord{{RepoKey: "repo-a", TaskID: "steps", CloneID: "c", Developer: "dev", Event: ev}})
+		must(t, err)
+	}
+	must(t, e.s.RefreshTask(ctx, 1, "repo-a", "steps", projection.Fold))
+	want := base.Add(3 * time.Minute)
+	w := e.get("alice", "/v1/tasks/steps")
+	var d struct {
+		StateEnteredAt *time.Time
+		State          string
+	}
+	must(t, json.Unmarshal(w.Body.Bytes(), &d))
+	if d.StateEnteredAt == nil || !d.StateEnteredAt.Equal(want) || d.State != "review" {
+		t.Fatalf("detail: %s", w.Body)
+	}
+	list, _ = e.list("alice", "/v1/tasks?state=review")
+	if len(list.Items) != 1 || list.Items[0]["stateEnteredAt"] != want.Format(time.RFC3339) {
+		t.Fatalf("list: %v", list.Items)
+	}
+}
+
+func TestReviewRequest(t *testing.T) {
+	e := newEnv(t)
+	seq := 0
+	appendEvent := func(kind, data string) {
+		t.Helper()
+		seq++
+		id := fmt.Sprintf("event%d", seq)
+		if seq == 1 {
+			id = "T"
+		}
+		ev := eventlog.Event{V: 1, ID: id, Seq: seq, Actor: "author", Time: base.Add(time.Duration(seq) * time.Minute), Kind: kind, Data: json.RawMessage(data)}
+		_, _, err := e.s.AppendEvents(ctx, 1, []postgres.EventRecord{{RepoKey: "repo-a", TaskID: "T", CloneID: "c", Developer: "dev", Event: ev}})
+		must(t, err)
+		must(t, e.s.RefreshTask(ctx, 1, "repo-a", "T", projection.Fold))
+	}
+	var digest string
+	request := func(subject string) {
+		raw := ""
+		if subject != "" {
+			raw = fmt.Sprintf(`{"v":1,"task":"T","state":"review","subject":%q,"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","checks":[{"stage":"test","status":"stale","evalId":"result"}]}`, subject)
+		}
+		digest = fmt.Sprintf("%x", sha256.Sum256([]byte(raw)))
+		appendEvent("field", fmt.Sprintf(`{"name":"reviewRequest","value":%q}`, raw))
+	}
+	appendEvent("created", `{"state":"review","short":"s"}`)
+	appendEvent("eval", `{"id":"result","stage":"test","verdict":"pass","sha":"old"}`)
+	request("alice")
+	appendEvent("note", `{"id":"N","kind":"decision","text":"update"}`)
+	const path = "/v1/tasks/T"
+	w := e.get("alice", path)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"waitingOnViewer":true`) || !strings.Contains(w.Body.String(), `"waitingSince":"2026-11-28T10:03:00Z"`) || !strings.Contains(w.Body.String(), `"status":"stale"`) {
+		t.Fatal(w.Body)
+	}
+	if other := e.get("admin", path, "If-None-Match", w.Header().Get("ETag")); other.Code != 200 || !strings.Contains(other.Body.String(), `"waitingOnViewer":false`) {
+		t.Fatal(other.Body)
+	}
+	if denied := e.get("bob", path); denied.Code != 404 {
+		t.Fatal(denied.Code)
+	}
+	list, _ := e.list("alice", "/v1/tasks")
+	if list.Items[0]["attention"].(map[string]any)["waitingOnViewer"] != true {
+		t.Fatal(list)
+	}
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	observe := func(clone, author, hash, sha string, at time.Time) {
+		must(t, e.s.TouchSource(ctx, 1, postgres.Source{RepoKey: "repo-a", CloneID: clone, Developer: author, WorkflowName: "wf", WorkflowVersion: 1,
+			ReviewHeads: []reviewhead.Observation{{Task: "T", RequestHash: hash, SHA: sha, ObservedAt: at}}}, at))
+	}
+	check := func(want string) {
+		t.Helper()
+		got := e.get("alice", path).Body.String()
+		if !strings.Contains(got, `"freshness":"`+want+`"`) || (want == "unknown") == strings.Contains(got, `"head":`) {
+			t.Fatal(got)
+		}
+	}
+	a, b := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	check("unknown")
+	observe("c", "dev", digest, a, now.Add(-2*time.Minute))
+	check("unknown")
+	observe("c", "dev", digest, a, now)
+	check("current")
+	observe("x", "dev", digest, b, now)
+	observe("c", "other", digest, b, now)
+	observe("c", "dev", strings.Repeat("f", 64), b, now)
+	check("current")
+	observe("c", "dev", digest, b, now.Add(time.Microsecond))
+	observe("c", "dev", digest, a, now)
+	check("stale")
+	observe("c", "dev", digest, "", now.Add(2*time.Microsecond))
+	check("unknown")
+	observe("c", "dev", digest, a, now.Add(3*time.Microsecond))
+	check("current")
+	request("")
+	request("alice")
+	observe("c", "dev", digest, a, now)
+	check("unknown")
+	observe("c", "dev", digest, a, time.Now().UTC())
+	check("current")
+	appendEvent("eval", `{"id":"new","stage":"test","verdict":"pass","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}`)
+	if got := e.get("alice", path).Body.String(); strings.Contains(got, `"checks":`) || !strings.Contains(got, `"waitingOnViewer":true`) {
+		t.Fatal(got)
+	}
+	request("root")
+	check("unknown")
+	if got := e.get("alice", path).Body.String(); !strings.Contains(got, `"waitingOnViewer":false`) || strings.Contains(got, `"checks":`) {
+		t.Fatal(got)
+	}
+	request("")
+	if got := e.get("alice", path).Body.String(); strings.Contains(got, `"attention":`) {
+		t.Fatal(got)
+	}
+	request("alice")
+	appendEvent("transition", `{"from":"review","to":"build"}`)
+	appendEvent("transition", `{"from":"build","to":"review"}`)
+	if got := e.get("alice", path).Body.String(); strings.Contains(got, `"attention":`) {
+		t.Fatal(got)
+	}
+}
+
+func TestWorkflowGuidance(t *testing.T) {
+	e := newEnv(t)
+	e.seed("repo-a", "T", nil)
+	at := time.Now().UTC()
+	for _, clone := range []string{"other", "c"} {
+		must(t, e.s.TouchSource(ctx, 1, postgres.Source{RepoKey: "repo-a", CloneID: clone, Developer: "dev", WorkflowName: "wf", WorkflowVersion: 1, WorkflowChecks: []workflowcheck.Observation{{Task: "T", State: "new", Action: "decide", Who: "human", ObservedAt: at}}}, at))
+		page, _ := e.list("alice", "/v1/tasks?with_checks=true")
+		if clone == "other" && len(page.Items) != 0 {
+			t.Fatal(page)
+		}
+		if clone == "c" && (len(page.Items) != 1 || page.Items[0]["guidance"] == nil) {
+			t.Fatal(page)
+		}
+	}
+	ev := eventlog.Event{V: 1, ID: "N", Seq: 2, Actor: "x", Time: base.Add(time.Minute), Kind: "note", Data: json.RawMessage(`{"id":"N","kind":"decision","text":"update"}`)}
+	_, _, err := e.s.AppendEvents(ctx, 1, []postgres.EventRecord{{RepoKey: "repo-a", TaskID: "T", CloneID: "c", Developer: "dev", Event: ev}})
+	must(t, err)
+	must(t, e.s.RefreshTask(ctx, 1, "repo-a", "T", projection.Fold))
+	page, _ := e.list("alice", "/v1/tasks?with_checks=true")
+	if len(page.Items) != 0 {
+		t.Fatal(page)
+	}
+}
+
+func TestOverview(t *testing.T) {
+	e := newEnv(t)
+	e.seed("repo-a", "T", func(r *postgres.TaskRow) {
+		r.OpenBlocking = 2
+		r.Doc = []byte(`{"task":{},"notes":[{"text":"note\u0000text"}],"review":{"subject":"alice","since":"2026-01-01T00:00:00Z"}}`)
+	})
+	e.seed("repo-a", "U", func(r *postgres.TaskRow) { r.WorkflowVersion = 2 })
+	e.seed("repo-b", "T", nil)
+	at := time.Now().UTC()
+	must(t, e.s.TouchSource(ctx, 1, postgres.Source{RepoKey: "repo-a", CloneID: "c", Developer: "dev", WorkflowName: "wf", WorkflowVersion: 1, WorkflowChecks: []workflowcheck.Observation{{Task: "T", State: "new", Action: "review", Who: "agent", ObservedAt: at, Failures: []workflowcheck.Failure{{To: "done", Gate: "evals", Stage: "test"}}}}}, at))
+	get := func(tok, q string) map[string]any {
+		w := e.get(tok, "/v1/overview?"+q)
+		if w.Code != 200 {
+			t.Fatal(w.Code, w.Body)
+		}
+		var result map[string]any
+		must(t, json.Unmarshal(w.Body.Bytes(), &result))
+		return result
+	}
+	a := get("alice", "queue=mine")
+	groups := a["groups"].([]any)
+	if len(groups) != 2 || len(a["items"].([]any)) != 1 {
+		t.Fatal(a)
+	}
+	g := groups[0].(map[string]any)
+	for _, key := range []string{"all", "attention", "mine", "blocking", "blocked"} {
+		if g[key] != float64(1) {
+			t.Fatal(g)
+		}
+	}
+	if len(get("admin", "queue=mine")["items"].([]any)) != 0 {
+		t.Fatal("viewer leaked")
+	}
+	first := get("admin", "queue=all&limit=2")
+	second := get("admin", "queue=all&limit=2&cursor="+first["next"].(string))
+	if len(first["items"].([]any)) != 2 || len(second["items"].([]any)) != 1 || second["next"] != nil || first["revision"] != second["revision"] {
+		t.Fatal(first, second)
+	}
+	if len(get("admin", "queue=unknown&workflow=wf+v2&repo=repo-a")["items"].([]any)) != 1 {
+		t.Fatal("scope")
+	}
+	if len(get("alice", "queue=all&repo=repo-b")["groups"].([]any)) != 0 {
+		t.Fatal("scope leaked")
 	}
 }

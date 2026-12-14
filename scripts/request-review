@@ -1,0 +1,39 @@
+#!/bin/sh
+# Run in the task checkout. Keep any pilot workflow override local to this process.
+set -eu
+pilot=false
+if [ "${1:-}" = --with-review-field ]; then
+  pilot=true
+  shift
+fi
+if [ "$#" -ne 2 ] || [ -z "$2" ]; then
+  echo 'usage: request-review [--with-review-field] TASK (HQ_SUBJECT | --cancel)' >&2
+  exit 2
+fi
+if "$pilot"; then
+  dir=$(mktemp -d "${TMPDIR:-/tmp}/rig-review.XXXXXXXX")
+  trap 'rm -f "$dir/workflow.json"; rmdir "$dir"' EXIT
+  workflow=$(rig workflow show --json)
+  printf '%s' "$workflow" | jq -e '
+    .workflow |
+    if .fields.reviewRequest == null then .fields.reviewRequest = {type:"string"}
+    elif .fields.reviewRequest.type == "string" then .
+    else error("reviewRequest must be a string field") end
+  ' > "$dir/workflow.json"
+  export RIG_WORKFLOW="$dir/workflow.json"
+fi
+if [ "$2" = --cancel ]; then
+  rig task set "$1" --field reviewRequest=
+  exit 0
+fi
+situation=$(rig task situation "$1" --offline --json)
+request=$(printf '%s' "$situation" | jq -ce --arg subject "$2" '
+  if (.head.sha | test("^[0-9a-f]{40}([0-9a-f]{24})?$")) and
+     (.state.recorded | length > 0) and (.task.id | length > 0) and
+     ($subject | test("^\\S(.*\\S)?$")) and ($subject | utf8bytelength <= 256)
+  then {v:1, task:.task.id, state:.state.recorded, revision:.head.sha, subject:$subject,
+        requestedAt:now, checks:[.evals[] | {stage,status,evalId:.record.id}]}
+  else error("Expected a reviewer subject and a task with a local branch tip") end
+  | if (.checks | length > 64) or (tojson | utf8bytelength > 16384)
+    then error("Review snapshot too large") else . end')
+rig task set "$1" --field "reviewRequest=$request"

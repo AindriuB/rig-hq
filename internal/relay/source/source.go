@@ -7,6 +7,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +18,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/AindriuB/rig-hq/internal/reviewhead"
+	"github.com/AindriuB/rig-hq/internal/workflowcheck"
 	"github.com/AindriuB/rig-hq/internal/workflowdef"
 )
 
@@ -355,4 +358,52 @@ func RepoKey(remote string) (string, error) {
 		return "", fmt.Errorf("remote %q has no repo key: it names no host and path", remote)
 	}
 	return strings.ToLower(host) + "/" + path, nil
+}
+
+// ReviewHeads sends only request fingerprints and local branch tips. Rig
+// resolves the configured task branch even when another branch is checked out.
+func (r Runner) ReviewHeads(ctx context.Context) ([]reviewhead.Observation, error) {
+	at := time.Now().UTC()
+	raw, err := r.run(ctx, r.bin(), "task", "list", "--all", "--format", "json", "--repo", r.Repo)
+	if err != nil {
+		return nil, err
+	}
+	return parseReviewHeads(raw, at)
+}
+
+func parseReviewHeads(raw []byte, at time.Time) ([]reviewhead.Observation, error) {
+	var tasks []struct {
+		ID, RecordedState, HeadSha string
+		Fields                     map[string]json.RawMessage
+	}
+	if err := json.Unmarshal(raw, &tasks); err != nil {
+		return nil, err
+	}
+	var out []reviewhead.Observation
+	for _, task := range tasks {
+		var request string
+		var req struct {
+			V           int
+			Task, State string
+		}
+		if json.Unmarshal(task.Fields["reviewRequest"], &request) != nil || request == "" || json.Unmarshal([]byte(request), &req) != nil || req.V != 1 || req.Task != task.ID || req.State != task.RecordedState {
+			continue
+		}
+		o := reviewhead.Observation{Task: task.ID, RequestHash: fmt.Sprintf("%x", sha256.Sum256([]byte(request))), SHA: task.HeadSha, ObservedAt: at}
+		if o.Valid(at) {
+			out = append(out, o)
+		}
+	}
+	return out, nil
+}
+
+// WorkflowChecks uses Rig's side-effect-free check. The relay never runs
+// workflow commands or forwards their arguments.
+func (r Runner) WorkflowChecks(ctx context.Context) ([]workflowcheck.Observation, error) {
+	at := time.Now().UTC()
+	raw, err := r.run(ctx, r.bin(), "next", "--json", "--repo", r.Repo)
+	if err != nil {
+		return nil, err
+	}
+	return workflowcheck.Parse(raw, at)
 }

@@ -14,6 +14,7 @@ import (
 	"github.com/AindriuB/rig-hq/internal/relay/client"
 	"github.com/AindriuB/rig-hq/internal/relay/source"
 	"github.com/AindriuB/rig-hq/internal/relay/state"
+	"github.com/AindriuB/rig-hq/internal/reviewhead"
 )
 
 type fakeState struct {
@@ -464,5 +465,20 @@ func TestLastFailWrittenOnTransportError(t *testing.T) {
 	}
 	if _, ok, _ := d.LastAck(); ok {
 		t.Fatal("last_ack written without an ack")
+	}
+}
+
+func TestReviewReportFailureLeavesEventCursorCommitted(t *testing.T) {
+	r := newRig(0)
+	r.loop.ReviewHeads = func(context.Context) ([]reviewhead.Observation, error) {
+		return []reviewhead.Observation{{Task: "T"}}, nil
+	}
+	r.po.replies = []error{errors.New("old server")}
+	if code := r.loop.Run(context.Background()); code != 0 || r.st.commits != 1 || r.st.aborts != 0 || len(r.po.srcs) != 1 || len(r.po.srcs[0].ReviewHeads) != 1 {
+		t.Fatalf("exit %d: %s", code, r.logs)
+	}
+	r.loop.reportHeads(context.Background())
+	if len(r.po.srcs) != 1 {
+		t.Fatal("unthrottled heartbeat")
 	}
 }
