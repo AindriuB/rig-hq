@@ -81,8 +81,8 @@ type Client struct {
 
 // Redeemed is the result of redeeming an invite code.
 type Redeemed struct {
-	Token, Subject, Team, ServerURL string
-	ExpiresAt                       time.Time
+	Token, Subject, Team string
+	ExpiresAt            time.Time
 }
 
 // JoinRequest is a pending team join request on /v1/me.
@@ -122,9 +122,9 @@ const maxResponse = 1 << 20
 
 var shapeRE = regexp.MustCompile(`rhqi_[A-Za-z0-9]+|\b[0-9a-fA-F]{64}\b`)
 
-// scrub hides each known secret and its SHA-256 hex in msg, and anything shaped
-// like an invite code or a SHA-256 hex.
-func scrub(msg string, secrets ...string) string {
+// Redact hides each secret and its SHA-256 hex in msg, in order. An empty
+// secret is skipped.
+func Redact(msg string, secrets ...string) string {
 	for _, s := range secrets {
 		if s == "" {
 			continue
@@ -135,6 +135,12 @@ func scrub(msg string, secrets ...string) string {
 		msg = strings.ReplaceAll(msg, h, "[redacted]")
 		msg = strings.ReplaceAll(msg, strings.ToUpper(h), "[redacted]")
 	}
+	return msg
+}
+
+// scrub is Redact, then hides anything shaped like an invite code or a SHA-256 hex.
+func scrub(msg string, secrets ...string) string {
+	msg = Redact(msg, secrets...)
 	return shapeRE.ReplaceAllString(msg, "[redacted]")
 }
 
@@ -208,7 +214,7 @@ func (c *Client) Redeem(ctx context.Context, code string) (Redeemed, error) {
 	if _, err := c.do(ctx, http.MethodPost, "/v1/invites/redeem", map[string]string{"code": code}, false, &r, code); err != nil {
 		return Redeemed{}, err
 	}
-	return Redeemed{Token: r.Token, Subject: r.Subject, Team: r.Team, ServerURL: r.ServerURL, ExpiresAt: r.ExpiresAt}, nil
+	return Redeemed{Token: r.Token, Subject: r.Subject, Team: r.Team, ExpiresAt: r.ExpiresAt}, nil
 }
 
 // Me fetches /v1/me, with the repo's view when repo is not empty.

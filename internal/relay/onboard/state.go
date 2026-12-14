@@ -20,7 +20,7 @@ const (
 
 // Exit codes. Usage (2) and other errors (1) belong to the commands.
 const (
-	ExitOK, ExitOther, ExitUsage                           = 0, 1, 2
+	ExitOK, ExitUsage                                      = 0, 2
 	ExitApproval, ExitSignIn, ExitSyncFailed               = 3, 4, 5
 	ExitNotVisible, ExitNotInstalled                       = 6, 7
 	credExpiringWindow, tokenExpiringWindow  time.Duration = 14 * 24 * time.Hour, 30 * 24 * time.Hour
