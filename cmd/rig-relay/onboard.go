@@ -59,6 +59,16 @@ func staticFn(t string) func(context.Context) (string, error) {
 	return func(context.Context) (string, error) { return t, nil }
 }
 
+// updateClone reads the saved record of cloneID, lets set change it and writes it back.
+func updateClone(cfgPath, cloneID string, set func(*relayconf.Clone)) error {
+	return relayconf.UpdateSaved(cfgPath, "", func(s *relayconf.Saved) error {
+		r := s.Clones[cloneID]
+		set(&r)
+		s.Clones[cloneID] = r
+		return nil
+	})
+}
+
 // redact hides each secret and its SHA-256 hex in msg.
 func redact(msg string, secrets ...string) string {
 	for _, s := range secrets {
@@ -107,6 +117,21 @@ func refreshOutcome(f *onboard.Facts, err error) bool {
 	return true
 }
 
+// hqFailure records a refresh failure, an unreachable HQ or a 401 on f and
+// says whether it did. A 403 and any other error are the caller's.
+func hqFailure(f *onboard.Facts, err error) bool {
+	switch status, _ := apiStatus(err); {
+	case refreshOutcome(f, err):
+	case errors.Is(err, onboard.ErrUnreachable):
+		f.Unreachable = err
+	case status == http.StatusUnauthorized:
+		f.Cred = onboard.CredRejected
+	default:
+		return false
+	}
+	return true
+}
+
 // report prints the outcome of install or status and returns its exit code.
 func report(f onboard.Facts, errMsg string, extraNext []string, asJSON bool, stdout io.Writer) int {
 	r := onboard.NewReport(f)
@@ -116,12 +141,7 @@ func report(f onboard.Facts, errMsg string, extraNext []string, asJSON bool, std
 	if len(extraNext) > 0 { // the caller's hint replaces the derived action
 		r.NextAction = extraNext
 	}
-	if asJSON {
-		b, _ := json.Marshal(r)
-		fmt.Fprintf(stdout, "%s\n", b)
-	} else {
-		fmt.Fprint(stdout, onboard.Text(r))
-	}
+	printReport(stdout, r, asJSON)
 	return onboard.Derive(f).Exit
 }
 
@@ -130,13 +150,28 @@ func report(f onboard.Facts, errMsg string, extraNext []string, asJSON bool, std
 func syncFailed(f onboard.Facts, msg string, asJSON bool, stdout io.Writer) int {
 	r := onboard.NewReport(f)
 	r.State, r.Error, r.NextAction = onboard.StateSyncFailed, msg, []string{"rig relay install"}
+	printReport(stdout, r, asJSON)
+	return onboard.ExitSyncFailed
+}
+
+// printReport writes r as one JSON document, or as text.
+func printReport(stdout io.Writer, r onboard.Report, asJSON bool) {
 	if asJSON {
 		b, _ := json.Marshal(r)
 		fmt.Fprintf(stdout, "%s\n", b)
 	} else {
 		fmt.Fprint(stdout, onboard.Text(r))
 	}
-	return onboard.ExitSyncFailed
+}
+
+// echoBuffered copies a buffered "rig-relay: ..." error to stderr, adds the
+// --json error document when asJSON, and returns code.
+func echoBuffered(stdout, stderr io.Writer, buf *bytes.Buffer, code int, asJSON bool) int {
+	stderr.Write(buf.Bytes())
+	if asJSON {
+		errorReport(stdout, code, strings.TrimSpace(strings.TrimPrefix(buf.String(), "rig-relay: ")))
+	}
+	return code
 }
 
 // errorReport prints the one --json document for a usage (2) or other (1) error.
@@ -332,11 +367,7 @@ func installCmd(ctx context.Context, args []string, getenv func(string) string, 
 	fromStart := fs.Bool("from-start", false, "send the whole feed again")
 	asJSON := fs.Bool("json", false, "print one JSON document")
 	if err := fs.Parse(args); err != nil {
-		stderr.Write(perr.Bytes())
-		if wantsJSON(args) {
-			errorReport(stdout, 2, strings.TrimSpace(strings.TrimPrefix(perr.String(), "rig-relay: ")))
-		}
-		return 2
+		return echoBuffered(stdout, stderr, &perr, 2, wantsJSON(args))
 	}
 	usageErr := func(format string, a ...any) int {
 		msg := fmt.Sprintf("install: "+format, a...)
@@ -407,11 +438,7 @@ func installCmd(ctx context.Context, args []string, getenv func(string) string, 
 	var lerr bytes.Buffer
 	cfg, code := loadConf(c, relayconf.Overrides{Rig: *rigBin, Interval: *interval, Environment: *environment}, getenv, &lerr)
 	if code != 0 {
-		stderr.Write(lerr.Bytes())
-		if *asJSON {
-			errorReport(stdout, code, strings.TrimSpace(strings.TrimPrefix(lerr.String(), "rig-relay: ")))
-		}
-		return code
+		return echoBuffered(stdout, stderr, &lerr, code, *asJSON)
 	}
 	// stdout carries exactly one JSON document, so everything else moves to stderr.
 	text := stdout
@@ -555,37 +582,22 @@ func installCmd(ctx context.Context, args []string, getenv func(string) string, 
 			return finish("")
 		}
 	}
-	if flush != nil {
-		defer func() {
-			fctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			if err := flush(fctx); err != nil {
-				log.Error("could not save refreshed tokens; next start may need rig-relay login", "err", err)
-			}
-		}()
-	}
+	defer flushTokens(flush, log)
 	hq = hqClient(cfg.Server, tokens.Token)
 
 	// apiErr maps an HQ failure on the developer credential to a state, or exit 1.
-	apiErr := func(what string, err error) (int, bool) {
-		switch status, _ := apiStatus(err); {
-		case refreshOutcome(&f, err):
-			return finish(""), true
-		case errors.Is(err, onboard.ErrUnreachable):
-			f.Unreachable = err
-			return finish(""), true
-		case status == http.StatusUnauthorized:
-			f.Cred = onboard.CredRejected
-			return finish(""), true
-		case status == http.StatusForbidden && what == "me":
+	apiErr := func(what string, err error) int {
+		if status, _ := apiStatus(err); hqFailure(&f, err) {
+			return finish("")
+		} else if status == http.StatusForbidden && what == "me" {
 			f.Cred = onboard.CredNoRead
-			return finish(""), true
+			return finish("")
 		}
-		return fail("install: %s: %v", what, err), false
+		return fail("install: %s: %v", what, err)
 	}
 	me, err := hq.Me(ctx, repoKey)
 	if err != nil {
-		code, _ := apiErr("me", err)
+		code := apiErr("me", err)
 		return code
 	}
 	if !contains(me.Scopes, "rig.read") {
@@ -617,14 +629,8 @@ func installCmd(ctx context.Context, args []string, getenv func(string) string, 
 		}
 	}
 	f.Team = team
-	err = relayconf.UpdateSaved(cfgPath, "", func(s *relayconf.Saved) error {
-		r := s.Clones[cloneID]
+	err = updateClone(cfgPath, cloneID, func(r *relayconf.Clone) {
 		r.Remote, r.Team = remote, team
-		if s.Clones == nil {
-			s.Clones = map[string]relayconf.Clone{}
-		}
-		s.Clones[cloneID] = r
-		return nil
 	})
 	if err != nil {
 		return fail("install: %v", err)
@@ -647,18 +653,18 @@ func installCmd(ctx context.Context, args []string, getenv func(string) string, 
 		if doRegister {
 			f.RegistrationAttempted = true
 			if _, err := hq.Register(ctx, team, repoKey); err != nil {
-				code, _ := apiErr("register repo", err)
+				code := apiErr("register repo", err)
 				return code
 			}
 		}
 		if doJoin {
 			if _, err := hq.Join(ctx, team); err != nil {
-				code, _ := apiErr("join team", err)
+				code := apiErr("join team", err)
 				return code
 			}
 		}
 		if me, err = hq.Me(ctx, repoKey); err != nil {
-			code, _ := apiErr("me", err)
+			code := apiErr("me", err)
 			return code
 		}
 		f.Me = &me
@@ -691,7 +697,7 @@ func installCmd(ctx context.Context, args []string, getenv func(string) string, 
 			f.MintRefused = true
 			return finish("")
 		} else if err != nil {
-			code, _ := apiErr("service token", err)
+			code := apiErr("service token", err)
 			return code
 		}
 		b, _ := json.Marshal(credential{Kind: "bearer", Token: tok.Token, ID: tok.ID, ExpiresAt: tok.ExpiresAt})
@@ -702,12 +708,9 @@ func installCmd(ctx context.Context, args []string, getenv func(string) string, 
 			}
 			return fail("install: store service token: %s; the new token was revoked, rerun install", msg)
 		}
-		err = relayconf.UpdateSaved(cfgPath, "", func(s *relayconf.Saved) error {
-			r := s.Clones[cloneID]
+		err = updateClone(cfgPath, cloneID, func(r *relayconf.Clone) {
 			// The path and service id go with the token id, so uninstall can find it by path.
 			r.ServiceTokenID, r.Path, r.ServiceID = tok.ID, svc, install.ID(svc)
-			s.Clones[cloneID] = r
-			return nil
 		})
 		if err != nil {
 			return fail("install: record service token %s: %v", tok.ID, err)
@@ -752,11 +755,8 @@ func installCmd(ctx context.Context, args []string, getenv func(string) string, 
 	if err := plat.Install(ctx, spec, env); err != nil {
 		return fail("install: %v", err)
 	}
-	err = relayconf.UpdateSaved(cfgPath, "", func(s *relayconf.Saved) error {
-		r := s.Clones[cloneID]
+	err = updateClone(cfgPath, cloneID, func(r *relayconf.Clone) {
 		r.Path, r.ServiceID = svc, install.ID(svc)
-		s.Clones[cloneID] = r
-		return nil
 	})
 	if err != nil {
 		return fail("install: %v", err)
@@ -766,15 +766,7 @@ func installCmd(ctx context.Context, args []string, getenv func(string) string, 
 
 	// Step 8: check.
 	if me, err = hq.Me(ctx, repoKey); err != nil {
-		if refreshOutcome(&f, err) {
-			return finish("")
-		}
-		if errors.Is(err, onboard.ErrUnreachable) {
-			f.Unreachable = err
-			return finish("")
-		}
-		if status, _ := apiStatus(err); status == http.StatusUnauthorized {
-			f.Cred = onboard.CredRejected
+		if hqFailure(&f, err) {
 			return finish("")
 		}
 		return fail("install: me: %v", err)
@@ -801,11 +793,7 @@ func statusCmd(ctx context.Context, args []string, getenv func(string) string, s
 	rigBin := fs.String("rig", "", "path to the rig binary")
 	asJSON := fs.Bool("json", false, "print one JSON document")
 	if err := fs.Parse(args); err != nil {
-		stderr.Write(perr.Bytes())
-		if wantsJSON(args) {
-			errorReport(stdout, 2, strings.TrimSpace(strings.TrimPrefix(perr.String(), "rig-relay: ")))
-		}
-		return 2
+		return echoBuffered(stdout, stderr, &perr, 2, wantsJSON(args))
 	}
 	exit := func(code int, format string, a ...any) int {
 		msg := fmt.Sprintf("status: "+format, a...)
@@ -833,11 +821,7 @@ func statusCmd(ctx context.Context, args []string, getenv func(string) string, s
 	var lerr bytes.Buffer
 	cfg, code := loadConf(c, relayconf.Overrides{Rig: *rigBin}, getenv, &lerr)
 	if code != 0 {
-		stderr.Write(lerr.Bytes())
-		if *asJSON {
-			errorReport(stdout, code, strings.TrimSpace(strings.TrimPrefix(lerr.String(), "rig-relay: ")))
-		}
-		return code
+		return echoBuffered(stdout, stderr, &lerr, code, *asJSON)
 	}
 	st, err := openStore(cfg)
 	if err != nil {
@@ -909,24 +893,13 @@ func statusCmd(ctx context.Context, args []string, getenv func(string) string, s
 	}
 	hq := hqClient(cfg.Server, tokens.Token)
 	me, err := hq.Me(ctx, repoKey)
-	if flush != nil {
-		fctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if ferr := flush(fctx); ferr != nil {
-			log.Error("could not save refreshed tokens; next start may need rig-relay login", "err", ferr)
-		}
-	}
+	flushTokens(flush, log)
 	if err != nil {
-		switch status, _ := apiStatus(err); {
-		case refreshOutcome(&f, err):
-		case errors.Is(err, onboard.ErrUnreachable):
-			f.Unreachable = err
-		case status == http.StatusUnauthorized:
-			f.Cred = onboard.CredRejected
-		case status == http.StatusForbidden:
+		if status, _ := apiStatus(err); !hqFailure(&f, err) {
+			if status != http.StatusForbidden {
+				return fail("me: %v", err)
+			}
 			f.Cred = onboard.CredNoRead
-		default:
-			return fail("me: %v", err)
 		}
 		return out("")
 	}
@@ -1057,12 +1030,7 @@ func uninstallCmd(ctx context.Context, args []string, getenv func(string) string
 	var cause error
 	var cfg relayconf.Config
 	var st secret.Store
-	resolved := false
-	resolve := func() {
-		if resolved {
-			return
-		}
-		resolved = true
+	resolve := func() { // runs at most once
 		switch {
 		case perr != nil:
 			cause = fmt.Errorf("--config: %v", perr)
@@ -1144,12 +1112,7 @@ func uninstallCmd(ctx context.Context, args []string, getenv func(string) string
 		if tg.rec == "" || serr != nil {
 			return true
 		}
-		err := relayconf.UpdateSaved(cfgPath, "", func(s *relayconf.Saved) error {
-			r := s.Clones[tg.id]
-			r.ServiceTokenID = ""
-			s.Clones[tg.id] = r
-			return nil
-		})
+		err := updateClone(cfgPath, tg.id, func(r *relayconf.Clone) { r.ServiceTokenID = "" })
 		if err != nil {
 			fmt.Fprintf(stderr, "rig-relay: uninstall: %v\n", err)
 		}

@@ -142,13 +142,7 @@ func loadConf(c common, o relayconf.Overrides, getenv func(string) string, stder
 		fmt.Fprintf(stderr, "rig-relay: %v\n", err)
 		return relayconf.Config{}, 2
 	}
-	cfgPath := c.config
-	if cfgPath == "" {
-		if d, err := relayconf.DefaultPath(); err == nil {
-			cfgPath = d
-		}
-	}
-	cfgPath, err := canonicalPath(cfgPath)
+	cfgPath, err := configPath(c)
 	if err != nil {
 		return refuse(err)
 	}
@@ -506,14 +500,20 @@ func runRelay(ctx context.Context, p relayRun) int {
 	if retried && code == 0 {
 		code = 1
 	}
-	if p.flush != nil {
-		fctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := p.flush(fctx); err != nil {
-			log.Error("could not save refreshed tokens; next start may need rig-relay login", "err", err)
-		}
-	}
+	flushTokens(p.flush, log)
 	return code
+}
+
+// flushTokens saves refreshed tokens with a fresh 5s context; a nil flush is a no-op.
+func flushTokens(flush func(context.Context) error, log *slog.Logger) {
+	if flush == nil {
+		return
+	}
+	fctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := flush(fctx); err != nil {
+		log.Error("could not save refreshed tokens; next start may need rig-relay login", "err", err)
+	}
 }
 
 type scopeList []string
