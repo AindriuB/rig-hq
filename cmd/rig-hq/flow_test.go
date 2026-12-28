@@ -65,6 +65,17 @@ func TestFlowFinalStatesServed(t *testing.T) {
 		}
 	}
 	has("/v1/flow", `"totals":{"finished":2,"needsSomeone":0,"onTrack":0,"open":0,"stuck":0,"unassessed":0,"yours":0}`)
+	// The list agrees: a finished task has a null status.
+	items := getJSON(t, base+"/v1/tasks?with_status=true", read, 200)["items"].([]any)
+	if len(items) != 2 {
+		t.Fatalf("list items %v", items)
+	}
+	for _, raw := range items {
+		item := raw.(map[string]any)
+		if v, ok := item["status"]; !ok || v != nil {
+			t.Errorf("%v status %v %v, want null", item["id"], v, ok)
+		}
+	}
 	// T1 is still open to everything that reads final_states.
 	has("/v1/summary", `"blocked":{"count":1,`, `"T1"`)
 	has("/v1/metrics/flow", `"throughput":1,`)

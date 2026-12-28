@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/AindriuB/rig-hq/internal/httpx"
 	"github.com/AindriuB/rig-hq/internal/store/postgres"
 )
 
@@ -395,4 +396,45 @@ func TestFlowTimesJSONCannotCarry(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A last update outside the years JSON carries must still page through.
+func TestFlowListPagesPastTimesJSONCannotCarry(t *testing.T) {
+	e := newEnv(t)
+	normal := time.Date(2026, 1, 2, 3, 4, 5, 6000, time.Local)
+	for id, at := range map[string]time.Time{
+		"late2": time.Date(10000, 1, 3, 0, 0, 0, 0, time.UTC),
+		"late1": time.Date(10000, 1, 2, 0, 0, 0, 0, time.UTC),
+		"n":     normal,
+		"old":   normal.Add(-time.Hour),
+	} {
+		e.flowTask("repo-a", id, func(r *postgres.TaskRow) { r.Created, r.Updated = at, at })
+	}
+	var seen []string
+	var last *string
+	query := "/v1/tasks?with_status=true&limit=1"
+	for path := query; len(seen) < 6; path = query + "&cursor=" + url.QueryEscape(*last) {
+		p, _ := e.list("alice", path)
+		seen = append(seen, ids(p)...)
+		if len(seen) == 3 {
+			// An in-range cursor keeps its old bytes.
+			want := httpx.EncodeCursor(postgres.TaskCursor{Updated: normal, Repo: "repo-a", ID: "n"})
+			if p.Next == nil || *p.Next != want {
+				t.Errorf("in-range cursor %v, want %s", p.Next, want)
+			}
+		}
+		if last = p.Next; last == nil {
+			break
+		}
+		if *last == "" {
+			t.Fatalf("empty cursor after %v", seen)
+		}
+	}
+	if want := []string{"late2", "late1", "n", "old"}; !slices.Equal(seen, want) {
+		t.Errorf("paged %v, want %v", seen, want)
+	}
+	both := httpx.EncodeCursor(map[string]any{"u": normal, "um": 1, "r": "repo-a", "i": "n"})
+	code(t, e.get("alice", "/v1/tasks?cursor="+both), 400, "INVALID_CURSOR")
+	neither := httpx.EncodeCursor(map[string]any{"r": "repo-a", "i": "n"})
+	e.list("alice", "/v1/tasks?cursor="+neither)
 }
