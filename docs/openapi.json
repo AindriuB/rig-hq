@@ -3676,7 +3676,7 @@
       },
       "TaskReason": {
         "type": "object",
-        "description": "One reason an open task is stuck.",
+        "description": "A reason that applies to an open task, whatever its status.",
         "required": [
           "key",
           "kind",
@@ -3705,9 +3705,12 @@
             "description": "By kind: the subject, the action, `Retry limit reached`, `Open blocking findings` or `No activity for 5 days`."
           },
           "since": {
-            "type": "string",
+            "type": [
+              "string",
+              "null"
+            ],
             "format": "date-time",
-            "description": "Start of the reason, as named by `sinceBasis`."
+            "description": "Start of the reason, as named by `sinceBasis`. Null when HQ has no record of when the state was entered."
           },
           "sinceBasis": {
             "type": "string",
@@ -3992,7 +3995,7 @@
                   }
                 }
               ],
-              "description": "A reason over the stuck tasks; `since` is the earliest among them."
+              "description": "A reason over the stuck tasks; `since` is the earliest known among them, null when none is known."
             }
           },
           "yours": {
@@ -4035,7 +4038,7 @@
           },
           "reasons": {
             "type": "array",
-            "description": "Present only where `status` is.",
+            "description": "Present only where `status` is. An empty list when `status` is null (finished).",
             "items": {
               "$ref": "#/components/schemas/TaskReason"
             }

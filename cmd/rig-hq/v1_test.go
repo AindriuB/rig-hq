@@ -431,6 +431,8 @@ func TestOpenAPIDecisions(t *testing.T) {
 	reason := object(schemas["TaskReason"], "properties")
 	members(object(reason, "kind"), "enum", "blocking_findings human_action inactive limit_reached waiting_on")
 	members(object(reason, "sinceBasis"), "enum", "last_activity requested state_entered")
+	members(object(schemas["TaskReason"]), "required", "key kind since sinceBasis text")
+	members(object(reason, "since"), "type", "null string")
 	flow := object(schemas["TaskFlow"])
 	members(flow, "required", "asOf nextExpiry people reasons thresholds totals workflows yours")
 	members(object(flow, "properties", "thresholds"), "required", "finishedDays inactiveDays oldDays")
@@ -440,6 +442,13 @@ func TestOpenAPIDecisions(t *testing.T) {
 	members(object(workflow, "properties", "states", "items"), "required", "declared final finished name onTrack open stuck unassessed yours")
 	members(object(workflow, "properties", "edges", "items"), "required", "declared from to")
 	members(object(flow, "properties", "people", "items"), "required", "onTrack open stuck subject unassessed waitingFor waitingSince yours")
+	// allOf[1] adds to the referenced schema in allOf[0].
+	extra := func(name string) map[string]any {
+		t.Helper()
+		return object(object(flow, "properties", name, "items")["allOf"].([]any)[1])
+	}
+	members(extra("reasons"), "required", "count")
+	members(extra("yours"), "required", "reasons status")
 
 	var params []string
 	for _, p := range object(paths["/v1/tasks"], "get")["parameters"].([]any) {
