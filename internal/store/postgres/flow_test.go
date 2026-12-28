@@ -670,3 +670,17 @@ func TestFlowPerformance(t *testing.T) {
 		}
 	})
 }
+
+// A client shows the first reason, so the order is the contract's table order.
+func TestFlowReasonsFollowTheTableOrder(t *testing.T) {
+	x := newFlow(t)
+	k := flowTask{updated: 6 * day, entered: 6 * day, findings: []string{"P1"}, fail: []string{"review:budget", "parked:budget"}}
+	k.id, k.reviewer = "waiting", "ann"
+	x.add(k)
+	k.id, k.reviewer, k.who, k.action = "human", "", "human", "merge"
+	x.add(k)
+	x.want("", map[string]string{
+		"waiting": "stuck waiting_on:ann,limit_reached,blocking_findings,inactive",
+		"human":   "stuck human_action:merge,limit_reached,blocking_findings,inactive",
+	})
+}
