@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -270,6 +271,9 @@ func readSpec(t *testing.T) map[string]any {
 	return d
 }
 
+// Documented ahead of their handler. Remove an entry when its route is served.
+var pendingOperations = []string{"GET /v1/flow"}
+
 func TestOpenAPICoversRoutes(t *testing.T) {
 	d := readSpec(t)
 	if v, _ := d["openapi"].(string); !strings.HasPrefix(v, "3.1.") {
@@ -301,6 +305,17 @@ func TestOpenAPICoversRoutes(t *testing.T) {
 		}
 	}
 	sort.Strings(want)
+	for _, p := range pendingOperations {
+		if slices.Contains(want, p) {
+			t.Errorf("pending operation %s is served", p)
+		}
+		i := slices.Index(got, p)
+		if i < 0 {
+			t.Errorf("pending operation %s is not documented", p)
+			continue
+		}
+		got = slices.Delete(got, i, i+1)
+	}
 	if strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("operations\n got %v\nwant %v", got, want)
 	}
@@ -383,6 +398,62 @@ func TestOpenAPIDecisions(t *testing.T) {
 	if ref != "#/components/schemas/TaskEventsPage" {
 		t.Errorf("200 schema %v", ref)
 	}
+
+	object := func(v any, path ...string) map[string]any {
+		t.Helper()
+		m, _ := v.(map[string]any)
+		for _, k := range path {
+			m, _ = m[k].(map[string]any)
+		}
+		if m == nil {
+			t.Fatalf("no object at %v", path)
+		}
+		return m
+	}
+	members := func(o map[string]any, key, want string) {
+		t.Helper()
+		var got []string
+		vs, _ := o[key].([]any)
+		for _, v := range vs {
+			s, ok := v.(string)
+			if !ok {
+				s = "null"
+			}
+			got = append(got, s)
+		}
+		sort.Strings(got)
+		if strings.Join(got, " ") != want {
+			t.Errorf("%s %v, want %s", key, got, want)
+		}
+	}
+	summary := object(schemas["TaskSummary"], "properties")
+	members(object(summary, "status"), "enum", "null on_track stuck unassessed yours")
+	reason := object(schemas["TaskReason"], "properties")
+	members(object(reason, "kind"), "enum", "blocking_findings human_action inactive limit_reached waiting_on")
+	members(object(reason, "sinceBasis"), "enum", "last_activity requested state_entered")
+	flow := object(schemas["TaskFlow"])
+	members(flow, "required", "asOf nextExpiry people reasons thresholds totals workflows yours")
+	members(object(flow, "properties", "thresholds"), "required", "finishedDays inactiveDays oldDays")
+	members(object(flow, "properties", "totals"), "required", "finished needsSomeone onTrack open stuck unassessed yours")
+	workflow := object(flow, "properties", "workflows", "items")
+	members(workflow, "required", "basis edges initial name oldInitial states version")
+	members(object(workflow, "properties", "states", "items"), "required", "declared final finished name onTrack open stuck unassessed yours")
+	members(object(workflow, "properties", "edges", "items"), "required", "declared from to")
+	members(object(flow, "properties", "people", "items"), "required", "onTrack open stuck subject unassessed waitingFor waitingSince yours")
+
+	var params []string
+	for _, p := range object(paths["/v1/tasks"], "get")["parameters"].([]any) {
+		params = append(params, object(p)["name"].(string))
+	}
+	for _, p := range []string{"status", "reason", "waiting_on", "workflow", "with_status"} {
+		if !slices.Contains(params, p) {
+			t.Errorf("GET /v1/tasks lacks parameter %s", p)
+		}
+	}
+	if _, ok := summary["reasons"]; !ok {
+		t.Errorf("TaskSummary lacks reasons")
+	}
+	members(object(schemas["FeedPage"], "properties", "items", "items"), "required", "workflow")
 }
 
 func patterns(rs []api.Route) []string {
