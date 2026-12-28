@@ -51,7 +51,8 @@ Versioned under `/v1`, described by OpenAPI, served at `/openapi.json`.
 | `POST /v1/events` | Ingest a batch: `{source: repo key, clone id, workflow name+version; events[]}`. Realm and developer come from the token, never the body. Response: accepted and duplicate counts, per-task gaps. | `rig.events:write` |
 | `GET /v1/events` | Org feed; filters `since`, `kind`. | `rig.read` |
 | `GET /v1/events/stream` | SSE live feed. Cross-node fan-out via Postgres LISTEN/NOTIFY. | `rig.read` |
-| `GET /v1/tasks` | Paged; filters team, developer, repo, state, `external` (e.g. `jira:PROJ-123`), `updated_since`. | `rig.read` |
+| `GET /v1/tasks` | Paged; filters team, developer, repo, state, `external` (e.g. `jira:PROJ-123`), `updated_since`, `status`, `reason`, `waiting_on`, `workflow` (`<name> v<version>`); `with_status=true` adds `status` and `reasons` to each item. When any of those five is present, `repo` and `developer` repeat as any-of; otherwise only their first value counts. | `rig.read` |
+| `GET /v1/flow` | Status counts of visible tasks per workflow state, per person and per reason, and the caller's waiting tasks; filters team, repo, developer, state, `workflow`. | `rig.read` |
 | `GET /v1/tasks/{id}` | State, findings, notes, children, external link. | `rig.read` |
 | `GET /v1/tasks/{id}/events` | That task's event log. | `rig.read` |
 | `GET /v1/summary?team=` | Counts by state, in-flight per developer, blocked by open P1/P2 findings, stale, review rounds near the limit. | `rig.read` |
