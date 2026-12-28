@@ -222,6 +222,9 @@ func TestFlowListFilters(t *testing.T) {
 		"reason=waiting_on:alice":               "w",
 		"reason=waiting_on:zed":                 "",
 		"reason=inactive":                       "",
+		"reason=human_action":                   "",
+		"reason=human_action:merge":             "",
+		"reason=limit_reached":                  "",
 		"waiting_on=alice":                      "w",
 		"waiting_on=zed":                        "",
 		"workflow=" + url.QueryEscape("wf v2"):  "u",
@@ -437,4 +440,35 @@ func TestFlowListPagesPastTimesJSONCannotCarry(t *testing.T) {
 	code(t, e.get("alice", "/v1/tasks?cursor="+both), 400, "INVALID_CURSOR")
 	neither := httpx.EncodeCursor(map[string]any{"r": "repo-a", "i": "n"})
 	e.list("alice", "/v1/tasks?cursor="+neither)
+}
+
+// JSON checks the year in the time's own zone, so a server away from UTC must
+// still write a stored time at either end of the range.
+func TestFlowStateEnteredAtInServerZone(t *testing.T) {
+	old := time.Local
+	defer func() { time.Local = old }()
+	for name, c := range map[string]struct {
+		offset int
+		at     time.Time
+	}{
+		"end, east of UTC":   {5 * 3600, time.Date(9999, 12, 31, 23, 30, 0, 0, time.UTC)},
+		"start, west of UTC": {-5 * 3600, time.Date(0, 1, 1, 0, 30, 0, 0, time.UTC)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			time.Local = time.FixedZone("X", c.offset)
+			e := newEnv(t)
+			e.flowTask("repo-a", "x", func(r *postgres.TaskRow) {
+				flowDoc(r, "alice", "")
+				r.Transitions = []postgres.TransitionRow{{Seq: 2, EventID: "e2", From: "new", To: "doing", Time: c.at}}
+			})
+			want := c.at.Format(time.RFC3339)
+			if got := e.flow("alice", "").Yours; len(got) != 1 || got[0]["stateEnteredAt"] != want {
+				t.Errorf("yours %v, want %s", got, want)
+			}
+			p, _ := e.list("alice", "/v1/tasks?with_status=true")
+			if len(p.Items) != 1 || p.Items[0]["stateEnteredAt"] != want {
+				t.Errorf("page %v, want %s", p.Items, want)
+			}
+		})
+	}
 }

@@ -42,8 +42,11 @@ func (s *summary) addStatus(r postgres.TaskRow) {
 	if r.Status != "" {
 		s.flowStatus.Status = &r.Status
 	}
-	if s.StateEnteredAt != nil && !s.StateEnteredAt.Equal(jsonClamp(*s.StateEnteredAt)) {
+	if at := s.StateEnteredAt; at != nil {
 		s.StateEnteredAt = nil
+		if u := jsonClamp(*at); u.Equal(*at) {
+			s.StateEnteredAt = &u
+		}
 	}
 	s.Created, s.Updated, s.IngestedAt = jsonClamp(s.Created), jsonClamp(s.Updated), jsonClamp(s.IngestedAt)
 }
