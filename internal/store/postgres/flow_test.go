@@ -282,6 +282,10 @@ func TestFlowStatusRulesAndPrecedence(t *testing.T) {
 	if got.NextExpiry == nil || got.NextExpiry.Sub(got.AsOf) > 90*time.Second || got.NextExpiry.Before(got.AsOf) {
 		t.Fatalf("nextExpiry %v at %v", got.NextExpiry, got.AsOf)
 	}
+	// The viewer's own task is yours even with another reason.
+	x.add(flowTask{id: "both", reviewer: "ann", findings: []string{"P1"}})
+	x.want("ann", map[string]string{"both": "yours waiting_on:ann,blocking_findings"})
+	x.want("bob", map[string]string{"both": "stuck waiting_on:ann,blocking_findings"})
 }
 
 func TestFlowExpiredSupersededAndSkippedAreUnassessed(t *testing.T) {
