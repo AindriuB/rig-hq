@@ -82,9 +82,7 @@ func statusParams(w http.ResponseWriter, q map[string][]string, f *postgres.Task
 		}
 	}
 	for _, v := range q["reason"] {
-		switch kind, _, _ := strings.Cut(v, ":"); kind {
-		case "waiting_on", "human_action", "limit_reached", "blocking_findings", "inactive":
-		default:
+		if kind, _, _ := strings.Cut(v, ":"); !postgres.KnownReasonKind(kind) {
 			httpx.InvalidParam(w, "reason", "unknown reason kind")
 			return false
 		}

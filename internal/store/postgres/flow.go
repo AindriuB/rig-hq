@@ -30,6 +30,24 @@ const (
 	StatusOnTrack    = "on_track"
 )
 
+// The kinds of reason. flowOpenSQL emits them as literals and must match.
+const (
+	ReasonWaitingOn        = "waiting_on"
+	ReasonHumanAction      = "human_action"
+	ReasonLimitReached     = "limit_reached"
+	ReasonBlockingFindings = "blocking_findings"
+	ReasonInactive         = "inactive"
+)
+
+// KnownReasonKind reports whether kind is one of the reason kinds.
+func KnownReasonKind(kind string) bool {
+	switch kind {
+	case ReasonWaitingOn, ReasonHumanAction, ReasonLimitReached, ReasonBlockingFindings, ReasonInactive:
+		return true
+	}
+	return false
+}
+
 // TaskReason is one reason an open task is stuck.
 type TaskReason struct {
 	Key        string     `json:"key"`
@@ -235,13 +253,13 @@ func (t flowTask) reasons() []TaskReason {
 		kind, text, _ := strings.Cut(key, ":")
 		r := TaskReason{Key: key, Kind: kind, Text: text, Since: jsonTime(t.entered), SinceBasis: "state_entered"}
 		switch kind {
-		case "waiting_on":
+		case ReasonWaitingOn:
 			r.Since, r.SinceBasis = t.requested, "requested"
-		case "limit_reached":
+		case ReasonLimitReached:
 			r.Text = "Retry limit reached"
-		case "blocking_findings":
+		case ReasonBlockingFindings:
 			r.Text = "Open blocking findings"
-		case "inactive":
+		case ReasonInactive:
 			r.Text, r.Since, r.SinceBasis = fmt.Sprintf("No activity for %d days", FlowInactiveDays), jsonTime(&t.updated), "last_activity"
 		}
 		out = append(out, r)
@@ -584,7 +602,7 @@ func (s *Store) ReadFlow(ctx context.Context, realm int64, f FlowReadFilter) (Fl
 		case StatusStuck:
 			someone := false
 			for _, why := range t.reasons() {
-				someone = someone || why.Kind == "human_action"
+				someone = someone || why.Kind == ReasonHumanAction
 				if sum := reasons[why.Key]; sum != nil {
 					sum.Count++
 					sum.Since = earliest(sum.Since, why.Since)
