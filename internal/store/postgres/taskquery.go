@@ -5,10 +5,17 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
+	"github.com/AindriuB/rig-hq/internal/config"
 	"github.com/jackc/pgx/v5"
 )
+
+// pgxQuerier is the pool or a transaction.
+type pgxQuerier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
 
 // TaskCursor is the keyset position of the task list: the last row returned
 // in (updated desc, repo asc, id asc) order.
@@ -33,6 +40,15 @@ type TaskFilter struct {
 	UpdatedSince time.Time
 	After        *TaskCursor
 	Limit        int
+
+	// Setting any of the next seven leaves today's query behind.
+	Statuses, Reasons, WaitingOn []string
+	Workflow                     string
+	Repos, Developers            []string
+	WithStatus                   bool
+	// Viewer and FinalStates feed the classification.
+	Viewer      string
+	FinalStates config.FinalStates
 }
 
 const taskQueryCols = `t.repo_key, t.task_id, t.short, t.slug, t.title, t.state, t.previous, t.workflow_name,
@@ -116,7 +132,55 @@ func (s *Store) ListTasks(ctx context.Context, realm int64, f TaskFilter) ([]Tas
 	if limit <= 0 {
 		limit = 50
 	}
-	rows, err := s.pool.Query(ctx, `select `+taskQueryCols+taskQueryFrom+`
+	args := []any{realm, restrict, teams, f.Team, f.Developer, f.Repo, f.External, states, since,
+		afterU, afterR, afterI, limit, f.Environment, f.Address, f.WithChecks}
+	// Each new field adds a clause, so that without one the query is unchanged.
+	var extra string
+	add := func(clause string, values ...any) {
+		n := make([]any, len(values))
+		for i, v := range values {
+			args = append(args, v)
+			n[i] = len(args)
+		}
+		extra += fmt.Sprintf(clause, n...)
+	}
+	if f.Workflow != "" {
+		add(` and t.workflow_name||' v'||t.workflow_version = $%d`, f.Workflow)
+	}
+	if len(f.Repos) > 0 {
+		add(` and t.repo_key = any($%d::text[])`, f.Repos)
+	}
+	if len(f.Developers) > 0 {
+		add(` and t.developers && $%d::text[]`, f.Developers)
+	}
+
+	q := pgxQuerier(s.pool)
+	var classified map[[2]string]flowTask
+	if f.WithStatus || len(f.Statuses) > 0 || len(f.Reasons) > 0 || len(f.WaitingOn) > 0 {
+		r, err := s.beginFlow(ctx, realm, FlowReadFilter{Teams: f.Teams, Team: f.Team, Workflow: f.Workflow,
+			Repos: f.Repos, Developers: f.Developers, States: f.States, FinalStates: f.FinalStates})
+		if err != nil {
+			return nil, err
+		}
+		defer r.tx.Rollback(ctx)
+		tasks, err := r.open(ctx)
+		if err != nil {
+			return nil, err
+		}
+		classified = map[[2]string]flowTask{}
+		repos, ids := []string{}, []string{}
+		for _, t := range tasks {
+			classified[[2]string{t.repo, t.id}] = t
+			if f.selects(t) {
+				repos, ids = append(repos, t.repo), append(ids, t.id)
+			}
+		}
+		if len(f.Statuses) > 0 || len(f.Reasons) > 0 || len(f.WaitingOn) > 0 {
+			add(` and (t.repo_key, t.task_id) in (select * from unnest($%d::text[], $%d::text[]))`, repos, ids)
+		}
+		q = r.tx
+	}
+	rows, err := q.Query(ctx, `select `+taskQueryCols+taskQueryFrom+`
 		where t.realm_id = $1 and `+taskQueryVisible+`
 		  and ($4 = '' or exists (select 1 from team_repos tf
 		        where tf.realm_id = t.realm_id and tf.repo_key = t.repo_key and tf.team = $4))
@@ -135,14 +199,39 @@ func (s *Store) ListTasks(ctx context.Context, realm int64, f TaskFilter) ([]Tas
 		  and ($9::timestamptz is null or t.updated >= $9)
 		  and ($10::timestamptz is null or t.updated < $10
 		       or (t.updated = $10 and (t.repo_key, t.task_id) > ($11, $12)))
+`+extra+`
 		order by t.updated desc, t.repo_key, t.task_id
-		limit $13`,
-		realm, restrict, teams, f.Team, f.Developer, f.Repo, f.External, states, since,
-		afterU, afterR, afterI, limit, f.Environment, f.Address, f.WithChecks)
+		limit $13`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list tasks: %w", err)
 	}
-	return taskQueryScan(rows)
+	out, err := taskQueryScan(rows)
+	if err != nil || !f.WithStatus {
+		return out, err
+	}
+	for i := range out {
+		// A task with no classification is finished.
+		out[i].Reasons = []TaskReason{}
+		if t, ok := classified[[2]string{out[i].RepoKey, out[i].TaskID}]; ok {
+			out[i].Status, out[i].Reasons = t.status(f.Viewer), t.reasons()
+		}
+	}
+	return out, nil
+}
+
+// selects reports whether an open task passes the status, reason and waiting-on
+// filters. A reason is a key or a bare kind.
+func (f TaskFilter) selects(t flowTask) bool {
+	if len(f.Statuses) > 0 && !slices.Contains(f.Statuses, t.status(f.Viewer)) {
+		return false
+	}
+	if len(f.WaitingOn) > 0 && (t.subject == "" || !slices.Contains(f.WaitingOn, t.subject)) {
+		return false
+	}
+	return len(f.Reasons) == 0 || slices.ContainsFunc(t.keys, func(key string) bool {
+		kind, _, _ := strings.Cut(key, ":")
+		return slices.Contains(f.Reasons, key) || slices.Contains(f.Reasons, kind)
+	})
 }
 
 // TasksByID returns the visible tasks with id, optionally only in repo, by repo.
