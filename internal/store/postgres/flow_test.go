@@ -613,3 +613,60 @@ func TestFlowBlockingFindings(t *testing.T) {
 		t.Fatal(err, o.Groups)
 	}
 }
+
+func TestFlowPerformance(t *testing.T) {
+	x := newFlow(t)
+	for _, name := range []string{"w1", "w2"} {
+		x.def(name, 1, flowDef)
+	}
+	// 5,000 open then 20,000 finished tasks over kit, w1, w2 (declared) and
+	// free (observed), with about 8 KB of text that does not compress.
+	x.exec(`insert into tasks (realm_id,repo_key,task_id,state,workflow_name,workflow_version,developers,
+			open_findings,last_pos,created,updated,doc)
+		select 1,'r'||(n%10),'t'||n,
+		case when n>5000 then 'merged' else (array['planned','doing','review'])[1+n%3] end,
+		(array['kit','w1','w2','free'])[1+n%4],1,array['dev'||(n%20)],
+		case when n%5=0 then 1 else 0 end,n,now()-interval '40 days',now()-(n%10)*interval '1 day',
+		convert_to(jsonb_build_object(
+			'task',jsonb_build_object('id','t'||n,'claim',case when n%3=0 then jsonb_build_object('holder','h') end),
+			'findings',case when n%5=0 then jsonb_build_array(jsonb_build_object('severity','P'||(1+n%3),'status','open')) else '[]' end,
+			'review',case when n%11=0 then jsonb_build_object('subject','dev'||(n%7),'since',now()) end,
+			'notes',(select jsonb_agg(md5(n::text||':'||i)) from generate_series(1,230) i))::text,'UTF8')
+		from generate_series(1,25000) n`)
+	x.exec(`insert into task_transitions (realm_id,repo_key,task_id,seq,event_id,at,from_state,to_state,developer)
+		select 1,t.repo_key,t.task_id,s,'e'||s,now()-(6-s)*interval '1 hour'-(t.last_pos%30)*interval '1 day',
+		case when s=1 then '' else 'doing' end,case when s=1 then 'planned' when s=6 then t.state else 'doing' end,'dev'
+		from tasks t, generate_series(1,6) s`)
+	x.exec(`insert into workflow_checks (realm_id,repo_key,task_id,last_pos,observed_at,observation)
+		select 1,repo_key,task_id,last_pos,now()+interval '10 minutes',jsonb_build_object('task',task_id,'state',state,
+		'action','merge','who',case when last_pos%4=0 then 'human' else 'agent' end,
+		'failures',jsonb_build_array(jsonb_build_object('to','review','gate','budget'),
+			jsonb_build_object('to','parked','gate',case when last_pos%2=0 then 'budget' else 'evals' end)))
+		from tasks where last_pos<=5000`)
+	x.exec(`analyze`)
+
+	median := func(name string, read func()) {
+		var took []time.Duration
+		for range 3 {
+			start := time.Now()
+			read()
+			took = append(took, time.Since(start))
+		}
+		slices.Sort(took)
+		t.Logf("%s: %v", name, took)
+		if took[1] >= 2*time.Second {
+			t.Errorf("%s median %v", name, took[1])
+		}
+	}
+	median("ReadFlow", func() {
+		f := x.flow(postgres.FlowReadFilter{Viewer: "dev1"})
+		if f.Totals.Open != 5000 || f.Totals.Unassessed != 0 || f.Totals.Finished == 0 || len(f.Yours) == 0 || len(f.Reasons) == 0 {
+			t.Fatalf("%+v", f.Totals)
+		}
+	})
+	median("stuck page", func() {
+		if rows := x.list(postgres.TaskFilter{Viewer: "dev1", Statuses: []string{"stuck"}, WithStatus: true, Limit: 51}); len(rows) != 51 {
+			t.Fatal(len(rows))
+		}
+	})
+}
