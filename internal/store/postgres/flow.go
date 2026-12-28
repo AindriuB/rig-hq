@@ -165,7 +165,7 @@ const flowOpenSQL = flowVisible + `, docs as (
 ), facts as (
  select d.*,
  d.doc#>>'{review,subject}' as subject,
- (d.doc#>>'{review,since}')::timestamptz as requested,
+ d.doc#>>'{review,since}' as requested,
  case when coalesce(d.doc#>>'{task,skipped}','0')='0' then d.observation end as checks,
  coalesce(jsonb_typeof(d.doc#>'{task,claim}'),'null')<>'null' as claimed,
  d.open_findings>0 and exists(select 1 from jsonb_array_elements(
@@ -354,18 +354,47 @@ func (r *flowRead) open(ctx context.Context) ([]flowTask, error) {
 		return nil, fmt.Errorf("flow: classify: %w", err)
 	}
 	var t flowTask
+	var since *string
 	var out []flowTask
 	_, err = pgx.ForEachRow(rows, []any{&t.repo, &t.id, &t.wf.name, &t.wf.version, &t.state, &t.developers,
-		&t.created, &t.updated, &t.subject, &t.requested, &t.entered, &t.current, &t.observed, &t.keys}, func() error {
+		&t.created, &t.updated, &t.subject, &since, &t.entered, &t.current, &t.observed, &t.keys}, func() error {
+		t.requested = requestTime(since)
 		out = append(out, t)
 		// Scan into fresh slices, not the ones just stored.
-		t.developers, t.keys, t.requested, t.entered, t.observed = nil, nil, nil, nil, nil
+		t.developers, t.keys, since, t.entered, t.observed = nil, nil, nil, nil, nil
 		return nil
 	})
 	if err != nil {
 		return nil, fmt.Errorf("flow: classify: %w", err)
 	}
 	return out, nil
+}
+
+// requestTime reads a stored request time. It is parsed here because a cast in
+// SQL would fail the whole read on one bad value, which is unknown instead.
+func requestTime(since *string) *time.Time {
+	if since == nil {
+		return nil
+	}
+	t, err := time.Parse(time.RFC3339Nano, *since)
+	t = t.UTC()
+	if err != nil || t.Year() < 1 || t.Year() > 9999 { // JSON cannot carry other years
+		return nil
+	}
+	return &t
+}
+
+// compareWait orders request times, longest wait first and unknown ones last.
+func compareWait(a, b *time.Time) int {
+	switch {
+	case a != nil && b != nil:
+		return a.Compare(*b)
+	case a != nil:
+		return -1
+	case b != nil:
+		return 1
+	}
+	return 0
 }
 
 // flowGroups builds the workflow rows of one read.
@@ -598,9 +627,8 @@ func (s *Store) ReadFlow(ctx context.Context, realm int64, f FlowReadFilter) (Fl
 
 // rows reads the task rows of the viewer's tasks, longest wait first, capped.
 func (r *flowRead) rows(ctx context.Context, tasks []flowTask) ([]TaskRow, error) {
-	// A task is yours only through a request, so requested is set.
 	slices.SortFunc(tasks, func(a, b flowTask) int {
-		return cmp.Or(a.requested.Compare(*b.requested), cmp.Compare(a.repo, b.repo), cmp.Compare(a.id, b.id))
+		return cmp.Or(compareWait(a.requested, b.requested), cmp.Compare(a.repo, b.repo), cmp.Compare(a.id, b.id))
 	})
 	tasks = tasks[:min(len(tasks), flowYoursCap)]
 	repos, ids := make([]string, len(tasks)), make([]string, len(tasks))

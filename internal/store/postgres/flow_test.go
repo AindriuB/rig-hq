@@ -38,6 +38,7 @@ type flowTask struct {
 	skipped             int
 	reviewer            string
 	reviewAgo           time.Duration
+	since               string   // stored request time, verbatim, instead of reviewAgo
 	findings            []string // "severity" or "severity:status"
 	noCheck, staleEvent bool
 	checkAge            time.Duration
@@ -103,7 +104,11 @@ func (x *flowFix) add(k flowTask) {
 	}
 	doc := map[string]any{"task": task, "findings": findings, "notes": []any{}}
 	if k.reviewer != "" {
-		doc["review"] = map[string]any{"subject": k.reviewer, "since": now.Add(-k.reviewAgo)}
+		review := map[string]any{"subject": k.reviewer, "since": now.Add(-k.reviewAgo)}
+		if k.since != "" {
+			review["since"] = k.since
+		}
+		doc["review"] = review
 	}
 	raw, _ := json.Marshal(doc)
 	x.exec(`insert into tasks (realm_id,repo_key,task_id,state,workflow_name,workflow_version,developers,
@@ -139,6 +144,31 @@ func (x *flowFix) move(repo, id string, seq int, from, to string, ago time.Durat
 	x.t.Helper()
 	x.exec(`insert into task_transitions (realm_id,repo_key,task_id,seq,event_id,at,from_state,to_state,developer)
 		values (1,$1,$2,$3,$4,$5,$6,$7,'dev')`, repo, id, seq, fmt.Sprint("e", seq), time.Now().Add(-ago), from, to)
+}
+
+// born adds a task whose only history is its creation in state created.
+func (x *flowFix) born(k flowTask, created string) {
+	x.t.Helper()
+	k.noHistory = true
+	x.add(k)
+	repo := k.repo
+	if repo == "" {
+		repo = "r"
+	}
+	x.move(repo, k.id, 1, "", created, 0)
+}
+
+// team maps each repo to the team, creating it.
+func (x *flowFix) team(team string, repos ...string) {
+	x.t.Helper()
+	if err := x.s.CreateTeam(ctx, 1, team); err != nil {
+		x.t.Fatal(err)
+	}
+	for _, repo := range repos {
+		if err := x.s.MapRepo(ctx, 1, team, repo); err != nil {
+			x.t.Fatal(err)
+		}
+	}
 }
 
 func (x *flowFix) flow(f postgres.FlowReadFilter) postgres.Flow {
@@ -280,6 +310,100 @@ func TestFlowInactiveSkipsOnlyTheInitialState(t *testing.T) {
 	})
 }
 
+func TestFlowNextExpiryIsTheEarliest(t *testing.T) {
+	x := newFlow(t)
+	x.add(flowTask{id: "a", checkAge: 10 * time.Second})
+	x.add(flowTask{id: "b", checkAge: 60 * time.Second})
+	x.add(flowTask{id: "c", checkAge: 30 * time.Second})
+	f := x.flow(postgres.FlowReadFilter{})
+	if f.NextExpiry == nil || f.NextExpiry.Sub(f.AsOf) > 31*time.Second {
+		t.Fatalf("nextExpiry %v at %v", f.NextExpiry, f.AsOf)
+	}
+}
+
+func TestFlowOldInitialNeeds28Days(t *testing.T) {
+	x := newFlow(t)
+	for _, wf := range []string{"kit", "free"} {
+		x.add(flowTask{id: wf + "-old", wf: wf, state: "planned", created: 29 * day})
+		x.add(flowTask{id: wf + "-recent", wf: wf, state: "planned", created: 27 * day})
+	}
+	f := x.flow(postgres.FlowReadFilter{})
+	for _, wf := range []string{"kit", "free"} {
+		if g := flowGroup(t, f, wf, 1); g.OldInitial != 1 {
+			t.Fatalf("%s %+v", wf, g)
+		}
+	}
+}
+
+func TestFlowObservedInitialIsTheMostCommonCreatedState(t *testing.T) {
+	x := newFlow(t)
+	for i, created := range []string{"zeta", "alpha", "zeta"} {
+		x.born(flowTask{id: fmt.Sprint("common", i), wf: "common"}, created)
+	}
+	for i, created := range []string{"beta", "alpha"} {
+		x.born(flowTask{id: fmt.Sprint("tie", i), wf: "tie"}, created)
+	}
+	f := x.flow(postgres.FlowReadFilter{})
+	for wf, want := range map[string]string{"common": "zeta", "tie": "alpha"} {
+		if g := flowGroup(t, f, wf, 1); g.Initial == nil || *g.Initial != want {
+			t.Fatalf("%s initial %v want %s", wf, g.Initial, want)
+		}
+	}
+}
+
+func TestFlowYoursIsLongestWaitFirstAndCapped(t *testing.T) {
+	x := newFlow(t)
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	add := func(repo, id string, since time.Time) {
+		x.add(flowTask{repo: repo, id: id, reviewer: "ann", since: since.Format(time.RFC3339), noHistory: true, noCheck: true})
+	}
+	// Three equal waits, the longest, fall back to repo then id.
+	add("b", "a", base.Add(-500*time.Minute))
+	add("a", "z", base.Add(-500*time.Minute))
+	add("a", "y", base.Add(-500*time.Minute))
+	want := []string{"a/y", "a/z", "b/a"}
+	for i := range 198 {
+		add("r", fmt.Sprintf("t%03d", i), base.Add(-time.Duration(i)*time.Minute))
+	}
+	for i := 197; i > 0; i-- { // t000, the shortest wait, is over the cap
+		want = append(want, fmt.Sprintf("r/t%03d", i))
+	}
+	f := x.flow(postgres.FlowReadFilter{Viewer: "ann"})
+	var got []string
+	for _, r := range f.Yours {
+		got = append(got, r.RepoKey+"/"+r.TaskID)
+	}
+	if f.Totals.Yours != 201 || !slices.Equal(got, want) {
+		t.Fatalf("yours %d, rows %d: %v", f.Totals.Yours, len(got), got)
+	}
+}
+
+func TestFlowRepoAndDeveloperFilters(t *testing.T) {
+	x := newFlow(t)
+	x.add(flowTask{repo: "r1", id: "a", devs: []string{"ann"}})
+	x.add(flowTask{repo: "r2", id: "b", devs: []string{"bob"}})
+	x.add(flowTask{repo: "r3", id: "c", devs: []string{"cat"}})
+	for _, c := range []struct {
+		repos, devs, want []string
+	}{
+		{repos: []string{"r2"}, want: []string{"b"}},
+		{repos: []string{"r1", "r2"}, want: []string{"a", "b"}},
+		{devs: []string{"bob"}, want: []string{"b"}},
+		{devs: []string{"ann", "cat"}, want: []string{"a", "c"}},
+	} {
+		if n := x.flow(postgres.FlowReadFilter{Repos: c.repos, Developers: c.devs}).Totals.Open; n != len(c.want) {
+			t.Errorf("flow %v %v: open %d", c.repos, c.devs, n)
+		}
+		for _, with := range []bool{false, true} {
+			got := tqIDs(x.list(postgres.TaskFilter{Repos: c.repos, Developers: c.devs, WithStatus: with}))
+			slices.Sort(got)
+			if !slices.Equal(got, c.want) {
+				t.Errorf("list %v %v with_status=%v: %v", c.repos, c.devs, with, got)
+			}
+		}
+	}
+}
+
 func TestFlowVersionsUseTheirOwnDefinition(t *testing.T) {
 	x := newFlow(t)
 	x.def("kit", 2, `{"initial":"doing","final":["review"],"transitions":[{"from":["doing"],"to":"review"}]}`)
@@ -400,8 +524,12 @@ func TestFlowAgreesWithListFilters(t *testing.T) {
 			t.Fatalf("%s: %v want %d", r.Key, tqIDs(got), r.Count)
 		}
 	}
-	if f.Reasons[0].Key != "human_action:merge" && f.Reasons[0].Count < f.Reasons[len(f.Reasons)-1].Count {
-		t.Fatalf("order %+v", f.Reasons)
+	var order []string
+	for _, r := range f.Reasons {
+		order = append(order, fmt.Sprint(r.Key, " ", r.Count))
+	}
+	if !slices.Equal(order, []string{"human_action:merge 2", "inactive 2", "waiting_on:cat 2", "blocking_findings 1", "human_action:sign off 1"}) {
+		t.Fatalf("order %v", order)
 	}
 	// A bare kind selects every key of it, whatever the status.
 	if got := x.list(postgres.TaskFilter{Viewer: "ann", Reasons: []string{"waiting_on"}}); len(got) != 3 {
@@ -423,8 +551,12 @@ func TestFlowAgreesWithListFilters(t *testing.T) {
 	if cat.Open != 0 || cat.WaitingFor != 2 || cat.WaitingSince == nil || time.Since(*cat.WaitingSince) < 2*time.Hour {
 		t.Fatalf("cat %+v", cat)
 	}
-	if f.People[0].Open < f.People[len(f.People)-1].Open {
-		t.Fatalf("order %+v", f.People)
+	var subjects []string
+	for _, p := range f.People {
+		subjects = append(subjects, p.Subject)
+	}
+	if !slices.Equal(subjects, []string{"ann", "bob", "dev", "cat"}) {
+		t.Fatalf("order %v", subjects)
 	}
 	// The five filters narrow both reads alike.
 	for _, c := range []struct {
@@ -521,6 +653,31 @@ func TestFlowTeamVisibility(t *testing.T) {
 	}
 }
 
+// A repo two teams share passes the caller's scope under either team's name.
+func TestFlowRefusesATeamOutsideTheScope(t *testing.T) {
+	x := newFlow(t)
+	x.team("a", "r")
+	x.team("b", "r")
+	x.add(flowTask{id: "shared"})
+	if got := x.flow(postgres.FlowReadFilter{Teams: []string{"a"}, Team: "b"}); got.Totals.Open != 0 || len(got.Workflows) != 0 {
+		t.Fatalf("%+v", got)
+	}
+}
+
+func TestFlowObservedInitialIgnoresHiddenTasks(t *testing.T) {
+	x := newFlow(t)
+	x.team("a", "r-a")
+	x.team("b", "r-b")
+	x.born(flowTask{repo: "r-a", id: "mine", wf: "free", state: "planned", who: "human"}, "planned")
+	for _, id := range []string{"theirs1", "theirs2"} {
+		x.born(flowTask{repo: "r-b", id: id, wf: "free", state: "secret"}, "secret")
+	}
+	f := x.flow(postgres.FlowReadFilter{Teams: []string{"a"}})
+	if g := flowGroup(t, f, "free", 1); g.Initial == nil || *g.Initial != "planned" || f.Totals.OnTrack != 1 {
+		t.Fatalf("%+v %+v", f.Totals, g)
+	}
+}
+
 func TestFlowStatusPagingReturnsEveryMatchOnce(t *testing.T) {
 	x := newFlow(t)
 	var want []string
@@ -567,6 +724,11 @@ func TestFlowLimitReachedNeedsEveryDeclaredMove(t *testing.T) {
 		"all": "stuck limit_reached", "one": "on_track", "other-gate": "on_track",
 		"undeclared": "stuck limit_reached", "no-moves": "on_track",
 	})
+	// A move from a state to itself is not a way out of it.
+	x.def("loop", 1, `{"initial":"planned","final":["merged"],"transitions":[
+	 {"from":["planned"],"to":"doing"},{"from":["doing"],"to":"doing"},{"from":["doing"],"to":"merged"}]}`)
+	x.add(flowTask{id: "self", wf: "loop", fail: []string{"merged:budget"}})
+	x.want("", map[string]string{"self": "stuck limit_reached"})
 }
 
 func TestFlowHumanAction(t *testing.T) {
@@ -683,4 +845,34 @@ func TestFlowReasonsFollowTheTableOrder(t *testing.T) {
 		"waiting": "stuck waiting_on:ann,limit_reached,blocking_findings,inactive",
 		"human":   "stuck human_action:merge,limit_reached,blocking_findings,inactive",
 	})
+}
+
+// Ingest does not bound an event's time, so a stored one may not cast in Postgres.
+func TestFlowUnreadableRequestTimeIsUnknown(t *testing.T) {
+	x := newFlow(t)
+	x.add(flowTask{id: "fine", reviewer: "ann", reviewAgo: time.Hour})
+	x.add(flowTask{id: "offset", reviewer: "ann", since: "2020-01-01T00:00:00+23:00"})
+	x.add(flowTask{id: "year0", reviewer: "ann", since: "0000-01-01T00:00:00Z"})
+	x.add(flowTask{id: "junk", reviewer: "bob", since: "soon"})
+	f := x.flow(postgres.FlowReadFilter{Viewer: "ann"})
+	// Go can read a 23 hour offset; unknown times sort after every known wait.
+	var ids []string
+	for _, r := range f.Yours {
+		ids = append(ids, r.TaskID)
+	}
+	if !slices.Equal(ids, []string{"offset", "fine", "year0"}) || f.Yours[0].Reasons[0].Since == nil || f.Yours[2].Reasons[0].Since != nil {
+		t.Fatalf("yours %v %+v", ids, f.Yours)
+	}
+	if len(f.Reasons) != 1 || f.Reasons[0].Key != "waiting_on:bob" || f.Reasons[0].Since != nil {
+		t.Fatalf("reasons %+v", f.Reasons)
+	}
+	for _, p := range f.People {
+		if p.Subject == "bob" && (p.WaitingFor != 1 || p.WaitingSince != nil) {
+			t.Fatalf("bob %+v", p)
+		}
+	}
+	if _, err := json.Marshal([]any{f.People, f.Reasons, f.Yours[0].Reasons}); err != nil {
+		t.Fatal(err)
+	}
+	x.want("", map[string]string{"junk": "stuck waiting_on:bob", "year0": "stuck waiting_on:ann"})
 }
