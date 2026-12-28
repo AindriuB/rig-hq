@@ -15,6 +15,7 @@
 | GitHub release (draft: 10 binaries, SHA256SUMS, SHA256SUMS.sigstore.json) | tag push | `release.yml` (`release` job) | none (`GITHUB_TOKEN`, OIDC) |
 | ghcr.io/aindriub/rig-hq:`<version>`, `:<major>.<minor>`, `:latest` (cosign-signed) | tag push | `release.yml` (`image` job) | none (`GITHUB_TOKEN`, OIDC) |
 | GitHub release published | Andrew, by hand | — | — |
+| [rig-skill](https://github.com/AindriuB/rig-skill) updated, on every release | by hand once the GitHub release is published: its README "Maintain" steps, by PR; done when `KNOWN_HQ` in `skills/rig/scripts/lib.sh` on its `main` is `<version>` | — | — |
 
 ## Verify the published state
 - Release: `gh release view v<version> --json isDraft,assets` lists 13 assets; after Andrew publishes, `isDraft` is false.
