@@ -203,7 +203,7 @@ func serve(ctx context.Context, args []string, getenv func(string) string, stder
 	listener := st.Listen(lctx, log)
 	var routes []api.Route
 	routes = append(routes, ingest.Routes(ingest.Deps{Store: st, Log: log, Fold: projection.Folder(cfg.FinalStates)})...)
-	routes = append(routes, tasksapi.Routes(tasksapi.Deps{Store: st, Log: log})...)
+	routes = append(routes, tasksapi.Routes(tasksapi.Deps{Store: st, Log: log, FinalStates: cfg.FinalStates})...)
 	routes = append(routes, orgapi.Routes(orgapi.Deps{Store: st, Log: log, Now: time.Now, FinalStates: cfg.FinalStates})...)
 	routes = append(routes, metricsapi.Routes(metricsapi.Deps{Store: st, Log: log, Now: time.Now, FinalStates: cfg.FinalStates})...)
 	routes = append(routes, workflowapi.Routes(workflowapi.Deps{Store: st, Log: log, FinalStates: cfg.FinalStates})...)
