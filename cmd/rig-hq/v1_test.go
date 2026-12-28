@@ -272,7 +272,7 @@ func readSpec(t *testing.T) map[string]any {
 }
 
 // Documented ahead of their handler. Remove an entry when its route is served.
-var pendingOperations = []string{"GET /v1/flow"}
+var pendingOperations = []string{}
 
 func TestOpenAPICoversRoutes(t *testing.T) {
 	d := readSpec(t)
