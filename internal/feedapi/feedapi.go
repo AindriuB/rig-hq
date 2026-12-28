@@ -48,6 +48,12 @@ type head struct {
 	Developer  string    `json:"developer"`
 	Clone      string    `json:"clone"`
 	ReceivedAt time.Time `json:"receivedAt"`
+	Workflow   *workflow `json:"workflow"`
+}
+
+type workflow struct {
+	Name    string `json:"name"`
+	Version int    `json:"version"`
 }
 
 // appendItem writes one feed item, the event spliced in raw.
@@ -56,7 +62,11 @@ func appendItem(buf *bytes.Buffer, it postgres.FeedItem) error {
 	if it.TaskID != "" {
 		task = &it.TaskID
 	}
-	h, err := json.Marshal(head{it.RepoKey, task, it.Developer, it.CloneID, it.ReceivedAt})
+	var wf *workflow
+	if it.WorkflowName != "" {
+		wf = &workflow{it.WorkflowName, it.WorkflowVersion}
+	}
+	h, err := json.Marshal(head{it.RepoKey, task, it.Developer, it.CloneID, it.ReceivedAt, wf})
 	if err != nil {
 		return err
 	}

@@ -424,3 +424,25 @@ func TestStreamHead(t *testing.T) {
 		t.Fatalf("HEAD subscribed to wake %d times; handler must return before streaming", n)
 	}
 }
+
+func TestStreamWorkflowMatchesPage(t *testing.T) {
+	e := streamSetup(t, func(d *feedapi.StreamDeps) { d.Poll = 20 * time.Millisecond })
+	feedWorkflowAppend(t, e.s.Store,
+		rec("r", "t1", "01A", "created", feedWorkflowRaw("01A", `{"name":"wf","version":4}`)),
+		rec("r", "", "01B", "note", ""),
+	)
+	feedWorkflowRefresh(t, e.s.Store, "r", "t1")
+	feedSettle(t, e.s.Store, 2)
+	items, _ := feedItems(t, e, 2)
+	c := e.open(t, "admin", "/v1/events/stream", nil)
+	for i, want := range []string{`{"name":"wf","version":4}`, `null`} {
+		m := c.next(t)
+		var it feedWorkflowItem
+		if err := json.Unmarshal([]byte(m.data), &it); err != nil {
+			t.Fatal(err)
+		}
+		if m.data != items[i] || string(it.Workflow) != want {
+			t.Fatalf("frame %d: %q page %q want workflow %s", i, m.data, items[i], want)
+		}
+	}
+}

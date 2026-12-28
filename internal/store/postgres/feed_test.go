@@ -274,3 +274,34 @@ func TestFeedHeadNoLoss(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 }
+
+func TestFeedWorkflowOtherRealmIgnored(t *testing.T) {
+	dsn := pgtest.DSN(t)
+	s := pgtest.Open(t, dsn)
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	c, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close(ctx)
+	if _, err := c.Exec(ctx, `insert into realms (id, name) values (2, 'other')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Exec(ctx, `insert into tasks (realm_id,repo_key,task_id,workflow_name,workflow_version,created,updated,doc)
+		values (1,'r','t1','mine',1,now(),now(),''), (2,'r','t1','theirs',2,now(),now(),'')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.AppendEvents(ctx, 1, []postgres.EventRecord{feedRec("r", "01A", "note")}); err != nil {
+		t.Fatal(err)
+	}
+	feedSettle(t, s, 1)
+	items, err := s.Feed(ctx, 1, postgres.FeedFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 1 || items[0].WorkflowName != "mine" || items[0].WorkflowVersion != 1 {
+		t.Fatalf("%+v", items)
+	}
+}

@@ -3,6 +3,7 @@ package feedapi_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +14,7 @@ import (
 	"github.com/AindriuB/rig-eventlog"
 	"github.com/AindriuB/rig-hq/internal/auth"
 	"github.com/AindriuB/rig-hq/internal/feedapi"
+	"github.com/AindriuB/rig-hq/internal/projection"
 	"github.com/AindriuB/rig-hq/internal/store/postgres"
 	"github.com/AindriuB/rig-hq/internal/store/postgres/pgtest"
 )
@@ -222,4 +224,144 @@ func TestFeedEmptyParams(t *testing.T) {
 	if w := get(h, "admin", "/v1/events"); w.Code != 200 {
 		t.Fatalf("bare feed: %d %s", w.Code, w.Body)
 	}
+}
+
+// feedWorkflowRaw is a created event naming a workflow; wf is the JSON of
+// data.workflow, or empty for none. The odd spacing catches re-encoding.
+func feedWorkflowRaw(id, wf string) string {
+	data := `{"short":"t","slug":"s","state":"new"}`
+	if wf != "" {
+		data = `{"short":"t","slug":"s","state":"new","workflow":` + wf + `}`
+	}
+	return fmt.Sprintf(`{"v":1,"id":%q,"seq":1,"time":"2026-11-28T10:00:00Z","actor":"a","kind":"created",  "data":%s}`, id, data)
+}
+
+func feedWorkflowAppend(t *testing.T, s *postgres.Store, recs ...postgres.EventRecord) {
+	t.Helper()
+	if _, _, err := s.AppendEvents(ctx, 1, recs); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func feedWorkflowRefresh(t *testing.T, s *postgres.Store, repo, task string) {
+	t.Helper()
+	if err := s.RefreshTask(ctx, 1, repo, task, projection.Fold); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type feedWorkflowItem struct {
+	Repo     string          `json:"repo"`
+	Workflow json.RawMessage `json:"workflow"`
+	Event    json.RawMessage `json:"event"`
+}
+
+// feedWorkflowPage returns one page, each item as "repo/eventID workflow".
+func feedWorkflowPage(t *testing.T, h http.Handler, tok, target string) (items []feedWorkflowItem, got []string, next string) {
+	t.Helper()
+	w := get(h, tok, target)
+	var b struct {
+		Items []feedWorkflowItem `json:"items"`
+		Next  string             `json:"next"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &b); w.Code != 200 || err != nil {
+		t.Fatalf("%s: %d %s", target, w.Code, w.Body)
+	}
+	for _, it := range b.Items {
+		var e struct{ ID string }
+		if err := json.Unmarshal(it.Event, &e); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, it.Repo+"/"+e.ID+" "+string(it.Workflow))
+	}
+	return b.Items, got, b.Next
+}
+
+func feedWorkflowEq(t *testing.T, got []string, want ...string) {
+	t.Helper()
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("got %q want %q", got, want)
+	}
+}
+
+func TestFeedWorkflowNamed(t *testing.T) {
+	s, h := setup(t)
+	raw := feedWorkflowRaw("01A", `{"name":"kit-loop","version":7}`)
+	feedWorkflowAppend(t, s, rec("r", "t1", "01A", "created", raw))
+	feedWorkflowRefresh(t, s, "r", "t1")
+	feedSettle(t, s, 1)
+	items, got, _ := feedWorkflowPage(t, h, "admin", "/v1/events")
+	feedWorkflowEq(t, got, `r/01A {"name":"kit-loop","version":7}`)
+	if string(items[0].Event) != raw {
+		t.Fatalf("event not byte-for-byte: %s", items[0].Event)
+	}
+}
+
+func TestFeedWorkflowNull(t *testing.T) {
+	s, h := setup(t)
+	feedWorkflowAppend(t, s,
+		rec("r", "", "01A", "note", ""),
+		rec("r", "t1", "01B", "created", feedWorkflowRaw("01B", `{"name":"wf","version":2}`)),
+		rec("r", "t2", "01C", "created", feedWorkflowRaw("01C", "")),
+	)
+	feedWorkflowRefresh(t, s, "r", "t2")
+	feedSettle(t, s, 3)
+	_, got, _ := feedWorkflowPage(t, h, "admin", "/v1/events")
+	feedWorkflowEq(t, got, "r/01A null", "r/01B null", "r/01C null")
+	feedWorkflowRefresh(t, s, "r", "t1")
+	_, got, _ = feedWorkflowPage(t, h, "admin", "/v1/events")
+	feedWorkflowEq(t, got, "r/01A null", `r/01B {"name":"wf","version":2}`, "r/01C null")
+}
+
+func TestFeedWorkflowVersions(t *testing.T) {
+	s, h := setup(t)
+	feedWorkflowAppend(t, s,
+		rec("r", "t1", "01A", "created", feedWorkflowRaw("01A", `{"name":"wf","version":1}`)),
+		rec("r", "t2", "01B", "created", feedWorkflowRaw("01B", `{"name":"wf","version":2}`)),
+		rec("r", "t3", "01C", "created", feedWorkflowRaw("01C", `{"name":"wf"}`)),
+	)
+	for _, task := range []string{"t1", "t2", "t3"} {
+		feedWorkflowRefresh(t, s, "r", task)
+	}
+	feedSettle(t, s, 3)
+	_, got, _ := feedWorkflowPage(t, h, "admin", "/v1/events")
+	feedWorkflowEq(t, got, `r/01A {"name":"wf","version":1}`, `r/01B {"name":"wf","version":2}`,
+		`r/01C {"name":"wf","version":0}`)
+}
+
+func TestFeedWorkflowScopeAndPaging(t *testing.T) {
+	s, h := setup(t)
+	for _, err := range []error{
+		s.CreateTeam(ctx, 1, "a"), s.AddMember(ctx, 1, "a", "ann"), s.MapRepo(ctx, 1, "a", "ra"),
+	} {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	feedWorkflowAppend(t, s,
+		rec("ra", "t1", "01A", "created", feedWorkflowRaw("01A", `{"name":"alpha","version":1}`)),
+		rec("rb", "t1", "01B", "created", feedWorkflowRaw("01B", `{"name":"beta","version":2}`)),
+		rec("ra", "t1", "01C", "note", ""),
+		rec("rb", "t1", "01D", "note", ""),
+	)
+	feedWorkflowRefresh(t, s, "ra", "t1")
+	feedWorkflowRefresh(t, s, "rb", "t1")
+	feedSettle(t, s, 4)
+	walk := func(tok string) (all []string) {
+		t.Helper()
+		target := "/v1/events?limit=1"
+		for range 10 {
+			_, got, next := feedWorkflowPage(t, h, tok, target)
+			if len(got) == 0 {
+				return all
+			}
+			all = append(all, got...)
+			target = "/v1/events?limit=1&since=" + next
+		}
+		t.Fatalf("paging does not end: %q", all)
+		return nil
+	}
+	const alpha, beta = ` {"name":"alpha","version":1}`, ` {"name":"beta","version":2}`
+	feedWorkflowEq(t, walk("admin"), "ra/01A"+alpha, "rb/01B"+beta, "ra/01C"+alpha, "rb/01D"+beta)
+	feedWorkflowEq(t, walk("ann"), "ra/01A"+alpha, "ra/01C"+alpha)
 }

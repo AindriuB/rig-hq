@@ -29,15 +29,19 @@ type FeedFilter struct {
 type FeedItem struct {
 	RepoKey, TaskID, Developer, CloneID string
 	ReceivedAt                          time.Time
-	Raw                                 json.RawMessage
-	Cursor                              FeedCursor
+	// The task's workflow as read now; the name is empty when there is none.
+	WorkflowName    string
+	WorkflowVersion int
+	Raw             json.RawMessage
+	Cursor          FeedCursor
 }
 
 const feedDefaultLimit = 100
 
 const feedQuery = `select e.repo_key, e.task_id, e.developer, e.clone_id, e.received_at, e.raw,
-		e.xact::text, e.pos
+		e.xact::text, e.pos, coalesce(t.workflow_name, ''), coalesce(t.workflow_version, 0)
 	from events e
+	left join tasks t on t.realm_id = e.realm_id and t.repo_key = e.repo_key and t.task_id = e.task_id
 	where e.realm_id = $1
 	  and (e.xact, e.pos) > ($2::text::xid8, $3::bigint)
 	  and e.xact < pg_snapshot_xmin(pg_current_snapshot())
@@ -71,7 +75,8 @@ func (s *Store) Feed(ctx context.Context, realm int64, f FeedFilter) ([]FeedItem
 		var it FeedItem
 		var raw []byte
 		var xact string
-		if err := rows.Scan(&it.RepoKey, &it.TaskID, &it.Developer, &it.CloneID, &it.ReceivedAt, &raw, &xact, &it.Cursor.Pos); err != nil {
+		if err := rows.Scan(&it.RepoKey, &it.TaskID, &it.Developer, &it.CloneID, &it.ReceivedAt, &raw, &xact, &it.Cursor.Pos,
+			&it.WorkflowName, &it.WorkflowVersion); err != nil {
 			return nil, fmt.Errorf("feed: %w", err)
 		}
 		if it.Cursor.Xact, err = strconv.ParseUint(xact, 10, 64); err != nil {
