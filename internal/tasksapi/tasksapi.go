@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -16,6 +17,7 @@ import (
 	"github.com/AindriuB/rig-hq/internal/access"
 	"github.com/AindriuB/rig-hq/internal/api"
 	"github.com/AindriuB/rig-hq/internal/auth"
+	"github.com/AindriuB/rig-hq/internal/config"
 	"github.com/AindriuB/rig-hq/internal/httpx"
 	"github.com/AindriuB/rig-hq/internal/projection"
 	"github.com/AindriuB/rig-hq/internal/reviewhead"
@@ -27,6 +29,7 @@ import (
 type Store interface {
 	TeamsOf(ctx context.Context, realm int64, subject string) ([]string, error)
 	ReadOverview(context.Context, int64, postgres.OverviewFilter) (postgres.Overview, error)
+	ReadFlow(context.Context, int64, postgres.FlowReadFilter) (postgres.Flow, error)
 	ListTasks(ctx context.Context, realm int64, f postgres.TaskFilter) ([]postgres.TaskRow, error)
 	TasksByID(ctx context.Context, realm int64, teams []string, id, repo string) ([]postgres.TaskRow, error)
 	ChildTasks(ctx context.Context, realm int64, teams []string, repo, parent string) ([]postgres.TaskRow, error)
@@ -35,8 +38,9 @@ type Store interface {
 
 // Deps are the handlers' dependencies.
 type Deps struct {
-	Store Store
-	Log   *slog.Logger
+	Store       Store
+	Log         *slog.Logger
+	FinalStates config.FinalStates
 }
 
 // Routes returns the task read routes.
@@ -44,6 +48,7 @@ func Routes(d Deps) []api.Route {
 	h := &handler{d}
 	wrap := func(f http.HandlerFunc) http.Handler { return auth.RequireScope(auth.ScopeRead, f) }
 	return []api.Route{
+		{Pattern: "GET /v1/flow", Handler: wrap(h.flow)},
 		{Pattern: "GET /v1/overview", Handler: wrap(h.overview)},
 		{Pattern: "GET /v1/tasks", Handler: wrap(h.list)},
 		{Pattern: "GET /v1/tasks/{id}", Handler: wrap(h.detail)},
@@ -104,6 +109,7 @@ type summary struct {
 	Updated        time.Time               `json:"updated"`
 	IngestedAt     time.Time               `json:"ingestedAt"`
 	Href           string                  `json:"href"`
+	*flowStatus
 }
 
 func taskHref(id, repo string) string {
@@ -167,6 +173,9 @@ func summaryAt(r postgres.TaskRow, viewer string, at time.Time) summary {
 	if r.PR != 0 {
 		s.PR = &r.PR
 	}
+	if r.Reasons != nil {
+		s.addStatus(r)
+	}
 	return s
 }
 
@@ -205,7 +214,8 @@ func noEmpty(w http.ResponseWriter, q url.Values) bool {
 }
 
 func (h *handler) list(w http.ResponseWriter, r *http.Request) {
-	q, ok := httpx.Query(w, r, "team", "developer", "environment", "address", "repo", "state", "external", "updated_since", "limit", "cursor", "with_checks")
+	q, ok := httpx.Query(w, r, "team", "developer", "environment", "address", "repo", "state", "external", "updated_since", "limit", "cursor", "with_checks",
+		"status", "reason", "waiting_on", "workflow", "with_status")
 	if !ok || !noEmpty(w, q) {
 		return
 	}
@@ -216,6 +226,13 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 	f := postgres.TaskFilter{
 		Team: q.Get("team"), Developer: q.Get("developer"), Repo: q.Get("repo"),
 		External: q.Get("external"), States: q["state"], Environment: q.Get("environment"),
+		Workflow: q.Get("workflow"), FinalStates: h.d.FinalStates,
+	}
+	if multiValue(q) {
+		f.Repo, f.Developer, f.Repos, f.Developers = "", "", q["repo"], q["developer"]
+	}
+	if !statusParams(w, q, &f) {
+		return
 	}
 	if q.Has("address") {
 		a := q.Get("address")
@@ -241,8 +258,8 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 		f.UpdatedSince = t
 	}
 	if q.Has("cursor") {
-		var c postgres.TaskCursor
-		if err := httpx.DecodeCursor(q.Get("cursor"), &c); err != nil {
+		c, err := decodeListCursor(q.Get("cursor"))
+		if err != nil {
 			invalidCursor(w)
 			return
 		}
@@ -252,7 +269,7 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	f.Teams = teams
+	f.Teams, f.Viewer = teams, p.Subject
 	f.Limit = limit + 1
 	rows, err := h.d.Store.ListTasks(r.Context(), p.RealmID, f)
 	if err != nil {
@@ -263,7 +280,7 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 	if len(rows) > limit {
 		rows = rows[:limit]
 		last := rows[limit-1]
-		c := httpx.EncodeCursor(postgres.TaskCursor{Updated: last.Updated, Repo: last.RepoKey, ID: last.TaskID})
+		c := encodeListCursor(postgres.TaskCursor{Updated: last.Updated, Repo: last.RepoKey, ID: last.TaskID})
 		next = c
 		httpx.SetNextLink(w, r, "cursor", c)
 	}
@@ -272,6 +289,45 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 		items[i] = toSummary(row, p.Subject)
 	}
 	httpx.JSON(w, http.StatusOK, map[string]any{"items": items, "next": next})
+}
+
+// listCursor is postgres.TaskCursor on the wire. A time JSON cannot carry
+// travels as Unix microseconds in "um" instead of "u".
+type listCursor struct {
+	Updated *time.Time `json:"u,omitempty"`
+	Repo    string     `json:"r"`
+	ID      string     `json:"i"`
+	Micros  *int64     `json:"um,omitempty"`
+}
+
+func encodeListCursor(c postgres.TaskCursor) string {
+	out := listCursor{Repo: c.Repo, ID: c.ID}
+	// JSON refuses the year in the time's own zone, so check that and UTC.
+	outside := func(y int) bool { return y < 0 || y > 9999 }
+	if outside(c.Updated.Year()) || outside(c.Updated.UTC().Year()) {
+		us := c.Updated.UnixMicro()
+		out.Micros = &us
+	} else {
+		out.Updated = &c.Updated
+	}
+	return httpx.EncodeCursor(out)
+}
+
+func decodeListCursor(s string) (postgres.TaskCursor, error) {
+	var in listCursor
+	if err := httpx.DecodeCursor(s, &in); err != nil {
+		return postgres.TaskCursor{}, err
+	}
+	c := postgres.TaskCursor{Repo: in.Repo, ID: in.ID}
+	switch {
+	case in.Updated != nil && in.Micros != nil:
+		return c, errors.New("cursor has two times")
+	case in.Updated != nil:
+		c.Updated = *in.Updated
+	case in.Micros != nil:
+		c.Updated = time.UnixMicro(*in.Micros)
+	}
+	return c, nil
 }
 
 // find resolves {id} to one visible task, answering 404 or 300 itself.

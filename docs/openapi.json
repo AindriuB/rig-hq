@@ -3836,7 +3836,7 @@
                     "declared",
                     "observed"
                   ],
-                  "description": "`declared` when HQ holds a definition that parses for this exact version: `edges` are the declared ones, all `declared` true, and `states` are the declared states plus any a counted task holds. `observed` otherwise: states and edges come from transitions of this version's visible tasks, all `declared` false."
+                  "description": "`declared` when HQ holds a definition that parses for this exact version: `edges` are the declared ones, all `declared` true, and `states` are the declared states plus any a counted task holds. `observed` otherwise: states and edges come from transitions of this version's visible tasks, all `declared` false; `states` also include any a counted task holds, and `edges` leave out the created row."
                 },
                 "initial": {
                   "type": [
@@ -3927,7 +3927,7 @@
           },
           "people": {
             "type": "array",
-            "description": "Every contributor (`developers`) of an open task and every person waited on; people overlap. Ordered by `open` descending, then `subject`.",
+            "description": "Every contributor (`developers`) of an open task and every person waited on; people overlap. `open` and its status counts cover contributed tasks only. Ordered by `open` descending, then `subject`.",
             "items": {
               "type": "object",
               "required": [

@@ -131,6 +131,7 @@ are `application/problem+json` with a stable `code`.
 | `GET /v1/events/stream` | `rig.read` |
 | `GET /v1/tasks`, `/v1/tasks/{id}`, `/v1/tasks/{id}/events` | `rig.read` |
 | `GET /v1/summary` | `rig.read` |
+| `GET /v1/flow` | `rig.read` |
 | `GET /v1/metrics/flow`, `/v1/metrics/flow/states` | `rig.read` |
 | `GET /v1/workflows` | `rig.read` |
 | `GET /v1/teams`, `/v1/developers`, `/v1/repos` | `rig.read` |
@@ -147,6 +148,26 @@ are `application/problem+json` with a stable `code`.
 Reads are limited to the caller's teams; a task outside them answers 404. A
 query parameter that is present but empty is a 400 `INVALID_PARAMETER`. A
 JSON `null` task in an ingest item is a 422 `INVALID_EVENTS`.
+
+**Flow and task status.** `GET /v1/flow` counts open tasks by workflow state,
+person and reason, with the tasks that finished in the last 7 days and the
+caller's own waiting tasks. It filters on `team`, `repo`, `developer`, `state`
+and `workflow` (`<name> v<version>`). `GET /v1/tasks` also takes `status`
+(`yours`, `stuck`, `unassessed`, `on_track`), `reason` (a key, or a bare kind),
+`waiting_on`, `workflow` and `with_status=true`, which adds `status` and
+`reasons` to each item. When any of those five is present, `repo` and
+`developer` may repeat and match any of the values.
+
+The statuses depend on workflow assessments, so enable
+`rig-relay run --workflow-checks` on the clones sending task events. Without a
+current assessment an open task is `unassessed`, unless another rule puts it in
+`yours` or `stuck`.
+
+`/v1/flow` takes a workflow's final states from its stored definition, while
+flow metrics use `final_states`; a workflow with no definition uses
+`final_states` in both. The `blocking_findings` reason counts open findings of
+severity `P1`, `P2` or `blocking`, while a task's `openBlocking` counts only
+`P1` and `P2`.
 
 **Task coordinates.** Each task carries `coordinates`, where it is now: the
 `developer` of its latest stored event and the `environment` label of that
@@ -198,6 +219,8 @@ and the `edges` with transition counts.
 Without a stored definition the graph is what was observed: only states and
 edges that tasks have been in or taken appear, and `final` comes from the
 `final_states` configuration.
+
+`/v1/flow` also takes final states from the definition; see "API".
 
 With a stored definition, chosen by the reported version, the response adds
 `initial` and the graph is the declared one:

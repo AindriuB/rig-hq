@@ -233,7 +233,7 @@ func (t flowTask) reasons() []TaskReason {
 	out := []TaskReason{}
 	for _, key := range t.keys {
 		kind, text, _ := strings.Cut(key, ":")
-		r := TaskReason{Key: key, Kind: kind, Text: text, Since: t.entered, SinceBasis: "state_entered"}
+		r := TaskReason{Key: key, Kind: kind, Text: text, Since: jsonTime(t.entered), SinceBasis: "state_entered"}
 		switch kind {
 		case "waiting_on":
 			r.Since, r.SinceBasis = t.requested, "requested"
@@ -242,8 +242,7 @@ func (t flowTask) reasons() []TaskReason {
 		case "blocking_findings":
 			r.Text = "Open blocking findings"
 		case "inactive":
-			updated := t.updated
-			r.Text, r.Since, r.SinceBasis = fmt.Sprintf("No activity for %d days", FlowInactiveDays), &updated, "last_activity"
+			r.Text, r.Since, r.SinceBasis = fmt.Sprintf("No activity for %d days", FlowInactiveDays), jsonTime(&t.updated), "last_activity"
 		}
 		out = append(out, r)
 	}
@@ -377,11 +376,24 @@ func requestTime(since *string) *time.Time {
 		return nil
 	}
 	t, err := time.Parse(time.RFC3339Nano, *since)
-	t = t.UTC()
-	if err != nil || t.Year() < 1 || t.Year() > 9999 { // JSON cannot carry other years
+	// Year 0 would encode, but no request was made then: it is unknown too.
+	if err != nil || t.UTC().Year() == 0 {
 		return nil
 	}
-	return &t
+	return jsonTime(&t)
+}
+
+// jsonTime is t in UTC, or nil when it is outside years 0 to 9999, which JSON
+// cannot carry.
+func jsonTime(t *time.Time) *time.Time {
+	if t == nil {
+		return nil
+	}
+	u := t.UTC()
+	if u.Year() < 0 || u.Year() > 9999 {
+		return nil
+	}
+	return &u
 }
 
 // compareWait orders request times, longest wait first and unknown ones last.
