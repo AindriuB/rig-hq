@@ -36,6 +36,9 @@ type TaskRow struct {
 	CoordEnvironment *string
 	Environments     []string
 	Counters         map[string]int
+	// Set only on request: the status ("" once finished) and why it is stuck.
+	Status  string
+	Reasons []TaskReason
 }
 
 // TransitionRow is one accepted created or transition event of a task. Time
