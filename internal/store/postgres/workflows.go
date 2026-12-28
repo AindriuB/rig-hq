@@ -7,22 +7,24 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// WorkflowState is how many visible tasks of a workflow are now in a state.
+// WorkflowState is how many visible tasks of a workflow version are now in a state.
 type WorkflowState struct {
 	Workflow string
+	Version  int64
 	State    string
 	Count    int64
 }
 
-// WorkflowEdge counts the visible transition rows of a workflow between two
+// WorkflowEdge counts the visible transition rows of a workflow version between two
 // states. From is ” for the created row.
 type WorkflowEdge struct {
 	Workflow string
+	Version  int64
 	From, To string
 	Count    int64
 }
 
-// WorkflowVersion is the highest version a visible task of a workflow recorded.
+// WorkflowVersion is one workflow version visible tasks recorded; 0 is none.
 type WorkflowVersion struct {
 	Workflow string
 	Version  int64
@@ -38,13 +40,16 @@ type WorkflowDefinition struct {
 
 // WorkflowObservations is what the visible tasks show of their workflows.
 // Definitions holds the realm's stored definition, if any, for each visible
-// workflow's reported version.
+// workflow version.
 type WorkflowObservations struct {
 	Versions    []WorkflowVersion
 	Definitions []WorkflowDefinition
 	States      []WorkflowState
 	Edges       []WorkflowEdge
 }
+
+// workflowTaskVersion folds every version below 1 into the one reported as null.
+const workflowTaskVersion = `greatest(t.workflow_version, 0)::bigint`
 
 // WorkflowObservations reads, on one snapshot, the workflows of the tasks
 // visible to teams (nil: all), their current state counts and their
@@ -59,9 +64,8 @@ func (s *Store) WorkflowObservations(ctx context.Context, realm int64, teams []s
 	args := []any{realm, restrict, tm}
 	var out WorkflowObservations
 
-	rows, err := tx.Query(ctx, `select t.workflow_name, max(t.workflow_version)::bigint from tasks t
-		where t.realm_id = $1 and t.workflow_name <> '' and `+taskQueryVisible+`
-		group by t.workflow_name order by t.workflow_name`, args...)
+	rows, err := tx.Query(ctx, `select distinct t.workflow_name, `+workflowTaskVersion+` from tasks t
+		where t.realm_id = $1 and t.workflow_name <> '' and `+taskQueryVisible, args...)
 	if err != nil {
 		return out, fmt.Errorf("workflows: %w", err)
 	}
@@ -111,15 +115,15 @@ func (s *Store) WorkflowObservations(ctx context.Context, realm int64, teams []s
 		}
 	}
 
-	rows, err = tx.Query(ctx, `select t.workflow_name, t.state, count(*) from tasks t
+	rows, err = tx.Query(ctx, `select t.workflow_name, `+workflowTaskVersion+`, t.state, count(*) from tasks t
 		where t.realm_id = $1 and t.workflow_name <> '' and t.state <> '' and `+taskQueryVisible+`
-		group by t.workflow_name, t.state`, args...)
+		group by 1, 2, 3`, args...)
 	if err != nil {
 		return out, fmt.Errorf("workflows: %w", err)
 	}
 	for rows.Next() {
 		var v WorkflowState
-		if err := rows.Scan(&v.Workflow, &v.State, &v.Count); err != nil {
+		if err := rows.Scan(&v.Workflow, &v.Version, &v.State, &v.Count); err != nil {
 			rows.Close()
 			return out, fmt.Errorf("workflows: %w", err)
 		}
@@ -130,17 +134,17 @@ func (s *Store) WorkflowObservations(ctx context.Context, realm int64, teams []s
 		return out, fmt.Errorf("workflows: %w", err)
 	}
 
-	rows, err = tx.Query(ctx, `select t.workflow_name, x.from_state, x.to_state, count(*)
+	rows, err = tx.Query(ctx, `select t.workflow_name, `+workflowTaskVersion+`, x.from_state, x.to_state, count(*)
 		from task_transitions x
 		join tasks t on t.realm_id = x.realm_id and t.repo_key = x.repo_key and t.task_id = x.task_id
 		where t.realm_id = $1 and t.workflow_name <> '' and `+taskQueryVisible+`
-		group by t.workflow_name, x.from_state, x.to_state`, args...)
+		group by 1, 2, 3, 4`, args...)
 	if err != nil {
 		return out, fmt.Errorf("workflows: %w", err)
 	}
 	for rows.Next() {
 		var v WorkflowEdge
-		if err := rows.Scan(&v.Workflow, &v.From, &v.To, &v.Count); err != nil {
+		if err := rows.Scan(&v.Workflow, &v.Version, &v.From, &v.To, &v.Count); err != nil {
 			rows.Close()
 			return out, fmt.Errorf("workflows: %w", err)
 		}

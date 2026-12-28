@@ -172,10 +172,15 @@ func TestDeclaredUsesReportedVersion(t *testing.T) {
 		d.Initial = "v2"
 		d.Final = []string{"implementing"}
 	}))
-	g := decode(t, do(h, "admin", "/v1/workflows")).Items[0]
+	got := decode(t, do(h, "admin", "/v1/workflows"))
+	if len(got.Items) != 2 {
+		t.Fatalf("%+v", got)
+	}
+	g, old := got.Items[0], got.Items[1]
 	em := edgeMap(g)
-	if g.Initial != "v2" || em["implementing>reviewed"] != 1 || em["planned>implementing"] != 2 || len(em) != 2 {
-		t.Fatalf("%+v", g)
+	if g.Initial != "v2" || em["planned>implementing"] != 1 || len(em) != 1 ||
+		old.Initial != "v1" || edgeMap(old)["implementing>reviewed"] != 1 {
+		t.Fatalf("%+v", got)
 	}
 }
 
@@ -242,5 +247,77 @@ func TestDeclaredOtherRealmIgnored(t *testing.T) {
 	g := decode(t, do(h, "admin", "/v1/workflows")).Items[0]
 	if g.Initial != "" || len(g.States) != 2 || len(g.Edges) != 1 {
 		t.Fatalf("%+v", g)
+	}
+}
+
+// twoStepDef stores a definition whose only rule is from -> to, final at to.
+func twoStepDef(t *testing.T, s *postgres.Store, v int, from, to string) {
+	t.Helper()
+	putDef(t, s, 1, "w", v, kitDef(t, func(d *workflowdef.Definition) {
+		d.Initial, d.Final = from, []string{to}
+		d.Transitions = []workflowdef.Transition{{From: []string{from}, To: to}}
+	}))
+}
+
+func TestWorkflowVersionsOwnDefinition(t *testing.T) {
+	fs := config.FinalStates{}
+	s, h := server(t, fs)
+	addTask(t, s, fs, "r", "A", "w", 1, "a")
+	addTask(t, s, fs, "r", "B", "w", 2, "c")
+	twoStepDef(t, s, 1, "a", "b")
+	twoStepDef(t, s, 2, "c", "d")
+	got := decode(t, do(h, "admin", "/v1/workflows"))
+	item := func(v int64, from, to string) workflowapi.Graph {
+		return workflowapi.Graph{Name: "w", Version: ver(v), Initial: from,
+			States: []workflowapi.State{{from, false, 1}, {to, true, 0}},
+			Edges:  []workflowapi.Edge{{from, to, 0}}}
+	}
+	want := workflowapi.List{Items: []workflowapi.Graph{item(2, "c", "d"), item(1, "a", "b")}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("%+v", got)
+	}
+}
+
+func TestWorkflowVersionsMissingOrBadDefinition(t *testing.T) {
+	fs := config.FinalStates{}
+	s, h := server(t, fs)
+	addTask(t, s, fs, "r", "A", "w", 1, "a")
+	addTask(t, s, fs, "r", "B", "w", 2, "x", "y")
+	addTask(t, s, fs, "r", "C", "w", 3, "p", "q")
+	twoStepDef(t, s, 1, "a", "b")
+	putDef(t, s, 1, "w", 3, []byte("not json"))
+	got := decode(t, do(h, "admin", "/v1/workflows"))
+	observed := func(v int64, from, to string) workflowapi.Graph {
+		return workflowapi.Graph{Name: "w", Version: ver(v),
+			States: []workflowapi.State{{from, false, 0}, {to, false, 1}},
+			Edges:  []workflowapi.Edge{{from, to, 1}}}
+	}
+	want := workflowapi.List{Items: []workflowapi.Graph{observed(3, "p", "q"), observed(2, "x", "y"), {
+		Name: "w", Version: ver(1), Initial: "a",
+		States: []workflowapi.State{{"a", false, 1}, {"b", true, 0}},
+		Edges:  []workflowapi.Edge{{"a", "b", 0}}}}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("%+v", got)
+	}
+}
+
+func TestWorkflowVersionsZeroIsItsOwnObservedItem(t *testing.T) {
+	fs := config.FinalStates{}
+	s, h := server(t, fs)
+	addTask(t, s, fs, "r", "A", "w", 1, "a")
+	addTask(t, s, fs, "r", "B", "w", 0, "x", "y")
+	// A negative recorded version is reported as null too, so it shares the item.
+	addTask(t, s, fs, "r", "C", "w", -1, "x", "y")
+	twoStepDef(t, s, 1, "a", "b")
+	got := decode(t, do(h, "admin", "/v1/workflows"))
+	want := workflowapi.List{Items: []workflowapi.Graph{{
+		Name: "w", Version: ver(1), Initial: "a",
+		States: []workflowapi.State{{"a", false, 1}, {"b", true, 0}},
+		Edges:  []workflowapi.Edge{{"a", "b", 0}}}, {
+		Name:   "w",
+		States: []workflowapi.State{{"x", false, 0}, {"y", false, 2}},
+		Edges:  []workflowapi.Edge{{"x", "y", 2}}}}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("%+v", got)
 	}
 }
