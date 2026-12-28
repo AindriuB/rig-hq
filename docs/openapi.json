@@ -3843,11 +3843,11 @@
                     "string",
                     "null"
                   ],
-                  "description": "Initial state. When `basis` is `observed`, the most common created state, ties by name."
+                  "description": "Initial state. When `basis` is `observed`, the most common created state, ties by name. Null when no created state is known."
                 },
                 "oldInitial": {
                   "type": "integer",
-                  "description": "Open tasks in `initial` created more than `thresholds.oldDays` ago."
+                  "description": "Open tasks in `initial` created more than `thresholds.oldDays` ago. 0 when `initial` is null."
                 },
                 "states": {
                   "type": "array",

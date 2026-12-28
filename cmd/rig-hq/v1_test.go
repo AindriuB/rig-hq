@@ -449,6 +449,19 @@ func TestOpenAPIDecisions(t *testing.T) {
 	}
 	members(extra("reasons"), "required", "count")
 	members(extra("yours"), "required", "reasons status")
+	for _, r := range []struct {
+		name string
+		got  any
+		want string
+	}{
+		{"GET /v1/flow 200", object(resp("/v1/flow", "get", "200"), "content", "application/json", "schema")["$ref"], "TaskFlow"},
+		{"TaskFlow.reasons items", object(object(flow, "properties", "reasons", "items")["allOf"].([]any)[0])["$ref"], "TaskReason"},
+		{"TaskFlow.yours items", object(object(flow, "properties", "yours", "items")["allOf"].([]any)[0])["$ref"], "TaskSummary"},
+	} {
+		if r.got != "#/components/schemas/"+r.want {
+			t.Errorf("%s schema %v", r.name, r.got)
+		}
+	}
 
 	var params []string
 	for _, p := range object(paths["/v1/tasks"], "get")["parameters"].([]any) {
