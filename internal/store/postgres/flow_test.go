@@ -960,3 +960,48 @@ func TestFlowUnreadableRequestTimeIsUnknown(t *testing.T) {
 	}
 	x.want("", map[string]string{"junk": "stuck waiting_on:bob", "year0": "stuck waiting_on:ann"})
 }
+
+func TestFlowStateEntryNeedsTheLatestMoveToMatch(t *testing.T) {
+	x := newFlow(t)
+	x.add(flowTask{id: "open", who: "human", action: "merge", entered: day})
+	x.add(flowTask{id: "closed", state: "merged", entered: day})
+	// The latest transition row names another state than the task holds.
+	x.move("r", "open", 3, "doing", "review", 0)
+	x.move("r", "closed", 3, "merged", "doing", 0)
+	f := x.flow(postgres.FlowReadFilter{})
+	if len(f.Reasons) != 1 || f.Reasons[0].Since != nil || f.Totals.Finished != 0 {
+		t.Fatalf("%+v %+v", f.Totals, f.Reasons)
+	}
+}
+
+func TestFlowIgnoresOtherRealms(t *testing.T) {
+	x := newFlow(t)
+	x.add(flowTask{id: "mine", wf: "free", state: "doing"})
+	x.exec(`insert into realms (id,name) values (2,'other')`)
+	if err := x.s.PutWorkflowDefinition(ctx, 2, "free", 1, []byte(flowDef), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	x.exec(`insert into tasks (realm_id,repo_key,task_id,state,workflow_name,workflow_version,developers,created,updated,doc)
+		values (2,'r','theirs','doing','free',1,array['zed'],now(),now(),'{}'::bytea)`)
+	f := x.flow(postgres.FlowReadFilter{})
+	if g := flowGroup(t, f, "free", 1); f.Totals.Open != 1 || g.Basis != "observed" {
+		t.Fatalf("%+v %+v", f.Totals, g)
+	}
+}
+
+// The longest wait is neither the first nor the last read.
+func TestFlowPersonWaitsSinceTheEarliestRequest(t *testing.T) {
+	x := newFlow(t)
+	for i, ago := range []time.Duration{time.Hour, 3 * time.Hour, 2 * time.Hour} {
+		x.add(flowTask{id: fmt.Sprint("w", i), reviewer: "cat", reviewAgo: ago})
+	}
+	for _, p := range x.flow(postgres.FlowReadFilter{}).People {
+		if p.Subject == "cat" {
+			if p.WaitingSince == nil || time.Since(*p.WaitingSince) < 3*time.Hour {
+				t.Fatalf("cat %+v", p)
+			}
+			return
+		}
+	}
+	t.Fatal("cat is missing")
+}
