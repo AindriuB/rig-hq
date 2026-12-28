@@ -274,6 +274,11 @@ func TestFlowStatusRulesAndPrecedence(t *testing.T) {
 	if !reflect.DeepEqual(texts, wantTexts) {
 		t.Fatalf("reasons %v", texts)
 	}
+	for _, r := range got.Reasons { // idle was updated 6 days ago and entered its state 7 days ago
+		if r.Key == "inactive" && (r.Since == nil || time.Since(*r.Since) < 6*day || time.Since(*r.Since) > 6*day+time.Hour) {
+			t.Fatalf("inactive since %v", r.Since)
+		}
+	}
 	if got.NextExpiry == nil || got.NextExpiry.Sub(got.AsOf) > 90*time.Second || got.NextExpiry.Before(got.AsOf) {
 		t.Fatalf("nextExpiry %v at %v", got.NextExpiry, got.AsOf)
 	}
@@ -326,6 +331,7 @@ func TestFlowOldInitialNeeds28Days(t *testing.T) {
 	for _, wf := range []string{"kit", "free"} {
 		x.add(flowTask{id: wf + "-old", wf: wf, state: "planned", created: 29 * day})
 		x.add(flowTask{id: wf + "-recent", wf: wf, state: "planned", created: 27 * day})
+		x.add(flowTask{id: wf + "-moved", wf: wf, state: "doing", created: 29 * day})
 	}
 	f := x.flow(postgres.FlowReadFilter{})
 	for _, wf := range []string{"kit", "free"} {
@@ -409,6 +415,7 @@ func TestFlowVersionsUseTheirOwnDefinition(t *testing.T) {
 	x.def("kit", 2, `{"initial":"doing","final":["review"],"transitions":[{"from":["doing"],"to":"review"}]}`)
 	x.add(flowTask{id: "v1", state: "review"})
 	x.add(flowTask{id: "v2", state: "review", version: 2})
+	x.add(flowTask{id: "stray", state: "odd"})
 	f := x.flow(postgres.FlowReadFilter{})
 	one, two := flowGroup(t, f, "kit", 1), flowGroup(t, f, "kit", 2)
 	if s := flowStateOf(t, one, "review"); s.Final || s.Open != 1 || s.Finished != 0 || *one.Initial != "planned" || one.Basis != "declared" {
@@ -416,6 +423,9 @@ func TestFlowVersionsUseTheirOwnDefinition(t *testing.T) {
 	}
 	if s := flowStateOf(t, two, "review"); !s.Final || s.Open != 0 || s.Finished != 1 || *two.Initial != "doing" {
 		t.Fatalf("v2 %+v", two)
+	}
+	if !flowStateOf(t, one, "review").Declared || flowStateOf(t, one, "odd").Declared {
+		t.Fatalf("declared %+v", one.States)
 	}
 	if !slices.Contains(one.Edges, postgres.FlowEdge{From: "*", To: "dropped", Declared: true}) || len(two.Edges) != 1 {
 		t.Fatalf("edges %+v %+v", one.Edges, two.Edges)
@@ -485,13 +495,82 @@ func TestFlowObservedGroup(t *testing.T) {
 	}
 }
 
+func TestFlowOrdersWorkflowsAndEdges(t *testing.T) {
+	x := newFlow(t)
+	x.add(flowTask{id: "k"})
+	x.add(flowTask{id: "f2", wf: "free", version: 2})
+	x.add(flowTask{id: "f1", wf: "free"})
+	f := x.flow(postgres.FlowReadFilter{})
+	var order []string
+	for _, g := range f.Workflows {
+		order = append(order, fmt.Sprint(g.Name, " v", g.Version))
+	}
+	if !slices.Equal(order, []string{"free v1", "free v2", "kit v1"}) {
+		t.Fatalf("workflows %v", order)
+	}
+	var edges []string
+	for _, e := range flowGroup(t, f, "kit", 1).Edges {
+		edges = append(edges, e.From+">"+e.To)
+	}
+	want := []string{"*>dropped", "doing>parked", "doing>review", "planned>doing", "review>doing", "review>merged"}
+	if !slices.Equal(edges, want) {
+		t.Fatalf("edges %v", edges)
+	}
+}
+
+// Workflows with no definition take their final states from the setting.
+func TestFlowConfiguredFinalStates(t *testing.T) {
+	x := newFlow(t)
+	states := []string{"closed", "done", "shipped"}
+	for _, wf := range []string{"free", "other"} {
+		for _, state := range states {
+			x.add(flowTask{id: wf + "-" + state, wf: wf, state: state})
+		}
+	}
+	for name, c := range map[string]struct {
+		setting config.FinalStates
+		final   map[string]string // workflow to its one final state
+	}{
+		"default": {config.FinalStates{Default: []string{"closed"}},
+			map[string]string{"free": "closed", "other": "closed"}},
+		"per workflow": {config.FinalStates{Default: []string{"closed"}, Workflows: map[string][]string{"free": {"shipped"}}},
+			map[string]string{"free": "shipped", "other": "closed"}},
+	} {
+		f := x.flow(postgres.FlowReadFilter{FinalStates: c.setting})
+		if f.Totals.Open != 4 || f.Totals.Finished != 2 {
+			t.Errorf("%s totals %+v", name, f.Totals)
+		}
+		var open []string
+		for _, wf := range []string{"free", "other"} {
+			g := flowGroup(t, f, wf, 1)
+			for _, state := range states {
+				final, n := state == c.final[wf], 1
+				if final {
+					n = 0
+				} else {
+					open = append(open, wf+"-"+state)
+				}
+				if s := flowStateOf(t, g, state); s.Final != final || s.Open != n || s.Finished != 1-n {
+					t.Errorf("%s %s %+v", name, wf, s)
+				}
+			}
+		}
+		got := tqIDs(x.list(postgres.TaskFilter{FinalStates: c.setting, Statuses: []string{"on_track"}}))
+		slices.Sort(got)
+		if !slices.Equal(got, open) {
+			t.Errorf("%s list %v want %v", name, got, open)
+		}
+	}
+}
+
 func flowMixed(t *testing.T) *flowFix {
 	x := newFlow(t)
 	x.add(flowTask{id: "ok", devs: []string{"ann", "bob"}})
 	x.add(flowTask{id: "none", devs: []string{"bob"}, noCheck: true})
 	x.add(flowTask{id: "w1", devs: []string{"ann"}, reviewer: "ann", reviewAgo: 2 * time.Hour})
-	x.add(flowTask{id: "w2", devs: []string{"bob"}, reviewer: "cat", reviewAgo: time.Hour})
-	x.add(flowTask{id: "w3", devs: []string{"ann"}, reviewer: "cat", reviewAgo: 3 * time.Hour, updated: 6 * day})
+	// cat's longest wait is first by id and by insertion.
+	x.add(flowTask{id: "w2", devs: []string{"bob"}, reviewer: "cat", reviewAgo: 3 * time.Hour})
+	x.add(flowTask{id: "w3", devs: []string{"ann"}, reviewer: "cat", reviewAgo: time.Hour, updated: 6 * day})
 	x.add(flowTask{id: "h1", state: "review", who: "human", action: "merge", findings: []string{"blocking"}})
 	x.add(flowTask{id: "h2", state: "review", who: "human", action: "merge", updated: 9 * day})
 	x.add(flowTask{id: "h3", wf: "free", who: "human", action: "sign off", entered: 2 * day})
@@ -503,7 +582,8 @@ func TestFlowAgreesWithListFilters(t *testing.T) {
 	x := flowMixed(t)
 	f := x.flow(postgres.FlowReadFilter{Viewer: "ann"})
 	sum := func(c postgres.FlowCounts) int { return c.Yours + c.Stuck + c.OnTrack + c.Unassessed }
-	if f.Totals.Open != 8 || sum(f.Totals.FlowCounts) != 8 {
+	// h1 and h2 have a later reason after human_action.
+	if f.Totals.Open != 8 || sum(f.Totals.FlowCounts) != 8 || f.Totals.NeedsSomeone != 3 {
 		t.Fatalf("totals %+v", f.Totals)
 	}
 	for _, g := range f.Workflows {
