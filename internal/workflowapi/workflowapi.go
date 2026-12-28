@@ -1,5 +1,5 @@
-// Package workflowapi serves the observed workflow graphs: per workflow its
-// states with current task counts and final flags, and its edges with
+// Package workflowapi serves the observed workflow graphs: per workflow version
+// its states with current task counts and final flags, and its edges with
 // transition counts, scoped to the caller's teams unless it holds org-wide read.
 package workflowapi
 
@@ -54,7 +54,7 @@ type Edge struct {
 	Count int64  `json:"count"`
 }
 
-// Graph is one workflow; Version is null when no task recorded one.
+// Graph is one workflow version; Version is null for tasks that recorded none.
 type Graph struct {
 	Name    string `json:"name"`
 	Version *int64 `json:"version"`
@@ -88,7 +88,8 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 }
 
 func build(obs postgres.WorkflowObservations, fs config.FinalStates, log *slog.Logger) List {
-	defs := map[string]workflowdef.Definition{}
+	type key = postgres.WorkflowVersion
+	defs := map[key]workflowdef.Definition{}
 	for _, d := range obs.Definitions {
 		def, err := workflowdef.Parse(d.Raw)
 		if err != nil {
@@ -97,10 +98,10 @@ func build(obs postgres.WorkflowObservations, fs config.FinalStates, log *slog.L
 			}
 			continue
 		}
-		defs[d.Workflow] = def
+		defs[key{Workflow: d.Workflow, Version: d.Version}] = def
 	}
-	byName := map[string]*Graph{}
-	counts := map[string]map[string]int64{}
+	graphs := map[key]*Graph{}
+	counts := map[key]map[string]int64{}
 	out := List{Items: []Graph{}}
 	for _, v := range obs.Versions {
 		g := &Graph{Name: v.Workflow, States: []State{}, Edges: []Edge{}}
@@ -108,17 +109,19 @@ func build(obs postgres.WorkflowObservations, fs config.FinalStates, log *slog.L
 			ver := v.Version
 			g.Version = &ver
 		}
-		byName[v.Workflow] = g
-		counts[v.Workflow] = map[string]int64{}
+		graphs[v] = g
+		counts[v] = map[string]int64{}
 	}
 	for _, s := range obs.States {
-		if _, ok := counts[s.Workflow]; ok {
-			counts[s.Workflow][s.State] += s.Count
+		k := key{Workflow: s.Workflow, Version: s.Version}
+		if _, ok := counts[k]; ok {
+			counts[k][s.State] += s.Count
 		}
 	}
-	edgeSum := map[string]map[[2]string]int64{}
+	edgeSum := map[key]map[[2]string]int64{}
 	for _, e := range obs.Edges {
-		c, ok := counts[e.Workflow]
+		v := key{Workflow: e.Workflow, Version: e.Version}
+		c, ok := counts[v]
 		if !ok {
 			continue
 		}
@@ -128,49 +131,49 @@ func build(obs postgres.WorkflowObservations, fs config.FinalStates, log *slog.L
 			}
 		}
 		if e.From != "" {
-			g := byName[e.Workflow]
+			g := graphs[v]
 			from := e.From
-			if d, has := defs[e.Workflow]; has {
+			if d, has := defs[v]; has {
 				from, _ = d.EdgeFrom(e.From, e.To)
-				if edgeSum[e.Workflow] == nil {
-					edgeSum[e.Workflow] = map[[2]string]int64{}
+				if edgeSum[v] == nil {
+					edgeSum[v] = map[[2]string]int64{}
 				}
-				edgeSum[e.Workflow][[2]string{from, e.To}] += e.Count
+				edgeSum[v][[2]string{from, e.To}] += e.Count
 				continue
 			}
 			g.Edges = append(g.Edges, Edge{From: from, To: e.To, Count: e.Count})
 		}
 	}
-	for name, g := range byName {
-		if d, has := defs[name]; has {
+	for v, g := range graphs {
+		if d, has := defs[v]; has {
 			g.Initial = d.Initial
 			for _, st := range d.States() {
-				if _, seen := counts[name][st]; !seen {
-					counts[name][st] = 0
+				if _, seen := counts[v][st]; !seen {
+					counts[v][st] = 0
 				}
 			}
 			for _, de := range d.Edges() {
 				k := [2]string{de[0], de[1]}
-				if _, seen := edgeSum[name][k]; !seen {
-					if edgeSum[name] == nil {
-						edgeSum[name] = map[[2]string]int64{}
+				if _, seen := edgeSum[v][k]; !seen {
+					if edgeSum[v] == nil {
+						edgeSum[v] = map[[2]string]int64{}
 					}
-					edgeSum[name][k] = 0
+					edgeSum[v][k] = 0
 				}
 			}
-			for k, n := range edgeSum[name] {
+			for k, n := range edgeSum[v] {
 				g.Edges = append(g.Edges, Edge{From: k[0], To: k[1], Count: n})
 			}
 			final := map[string]bool{}
 			for _, f := range d.Final {
 				final[f] = true
 			}
-			for st, n := range counts[name] {
+			for st, n := range counts[v] {
 				g.States = append(g.States, State{Name: st, Final: final[st], Count: n})
 			}
 		} else {
-			for st, n := range counts[name] {
-				g.States = append(g.States, State{Name: st, Final: fs.IsFinal(name, st), Count: n})
+			for st, n := range counts[v] {
+				g.States = append(g.States, State{Name: st, Final: fs.IsFinal(v.Workflow, st), Count: n})
 			}
 		}
 		sort.Slice(g.States, func(i, j int) bool { return g.States[i].Name < g.States[j].Name })
@@ -182,6 +185,18 @@ func build(obs postgres.WorkflowObservations, fs config.FinalStates, log *slog.L
 		})
 		out.Items = append(out.Items, *g)
 	}
-	sort.Slice(out.Items, func(i, j int) bool { return out.Items[i].Name < out.Items[j].Name })
+	// By name, then version descending; null has no number and goes last.
+	num := func(g Graph) int64 {
+		if g.Version == nil {
+			return 0
+		}
+		return *g.Version
+	}
+	sort.Slice(out.Items, func(i, j int) bool {
+		if out.Items[i].Name != out.Items[j].Name {
+			return out.Items[i].Name < out.Items[j].Name
+		}
+		return num(out.Items[i]) > num(out.Items[j])
+	})
 	return out
 }

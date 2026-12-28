@@ -211,10 +211,12 @@ stream ends after at most 15 minutes and on server shutdown.
 
 ## Workflows
 
-`GET /v1/workflows` needs `rig.read` and is scoped to the caller's teams. For
-each workflow name it returns the reported `version` (null when no task
-recorded one), the `states` with their current task counts and `final` flags,
-and the `edges` with transition counts.
+`GET /v1/workflows` needs `rig.read` and is scoped to the caller's teams. It
+returns one item per workflow name and `version` (null for tasks that recorded
+none), with the `states` with their current task counts and `final` flags, and
+the `edges` with transition counts. Counts and definition are those of that
+version only. Items are sorted by name, then version descending as a number,
+with null last.
 
 Without a stored definition the graph is what was observed: only states and
 edges that tasks have been in or taken appear, and `final` comes from the
@@ -222,7 +224,7 @@ edges that tasks have been in or taken appear, and `final` comes from the
 
 `/v1/flow` also takes final states from the definition; see "API".
 
-With a stored definition, chosen by the reported version, the response adds
+With a stored definition for the item's version, the response adds
 `initial` and the graph is the declared one:
 
 - A transition that only a wildcard rule allows is reported with `from` `*`,

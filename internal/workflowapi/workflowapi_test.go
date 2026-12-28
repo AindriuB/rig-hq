@@ -155,8 +155,9 @@ func TestSortVersionAndEmptyName(t *testing.T) {
 	addTask(t, s, fs, "r", "A3", "a", 3, "planned")
 	addTask(t, s, fs, "r", "N", "", 0, "planned")
 	got := decode(t, do(h, "admin", "/v1/workflows"))
-	if len(got.Items) != 2 || got.Items[0].Name != "a" || got.Items[1].Name != "b" ||
-		got.Items[0].Version == nil || *got.Items[0].Version != 3 || got.Items[1].Version != nil {
+	if len(got.Items) != 3 || got.Items[0].Name != "a" || got.Items[1].Name != "a" || got.Items[2].Name != "b" ||
+		got.Items[0].Version == nil || *got.Items[0].Version != 3 ||
+		got.Items[1].Version == nil || *got.Items[1].Version != 1 || got.Items[2].Version != nil {
 		t.Fatalf("%+v", got)
 	}
 	rec := do(h, "admin", "/v1/workflows")
@@ -264,5 +265,75 @@ func TestETagChangesWithData(t *testing.T) {
 	addTask(t, s, config.FinalStates{}, "r", "A", "w", 1, "planned")
 	if after := do(h, "admin", "/v1/workflows").Header().Get("ETag"); after == before {
 		t.Fatal("etag unchanged")
+	}
+}
+
+func TestWorkflowVersionsCountSeparately(t *testing.T) {
+	fs := config.FinalStates{}
+	s, h := server(t, fs)
+	addTask(t, s, fs, "r", "A", "w", 1, "planned", "implementing")
+	addTask(t, s, fs, "r", "B", "w", 2, "planned", "implementing")
+	addTask(t, s, fs, "r", "C", "w", 2, "planned", "implementing")
+	got := decode(t, do(h, "admin", "/v1/workflows"))
+	item := func(v, n int64) workflowapi.Graph {
+		return workflowapi.Graph{Name: "w", Version: ver(v),
+			States: []workflowapi.State{{"implementing", false, n}, {"planned", false, 0}},
+			Edges:  []workflowapi.Edge{{"planned", "implementing", n}}}
+	}
+	want := workflowapi.List{Items: []workflowapi.Graph{item(2, 2), item(1, 1)}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("%+v", got)
+	}
+}
+
+func TestWorkflowVersionsOrder(t *testing.T) {
+	fs := config.FinalStates{}
+	s, h := server(t, fs)
+	addTask(t, s, fs, "r", "B", "b", 1, "planned")
+	for _, v := range []int{9, 0, 10} {
+		addTask(t, s, fs, "r", fmt.Sprint("A", v), "a", v, "planned")
+	}
+	var got []string
+	for _, g := range decode(t, do(h, "admin", "/v1/workflows")).Items {
+		v := "null"
+		if g.Version != nil {
+			v = fmt.Sprint(*g.Version)
+		}
+		got = append(got, g.Name+" "+v)
+	}
+	if want := []string{"a 10", "a 9", "a null", "b 1"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("%q", got)
+	}
+}
+
+func TestWorkflowVersionsTeamScope(t *testing.T) {
+	fs := config.FinalStates{}
+	s, h := server(t, fs)
+	for _, tr := range [][2]string{{"t1", "r1"}, {"t2", "r2"}} {
+		if err := s.CreateTeam(ctx, 1, tr[0]); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.MapRepo(ctx, 1, tr[0], tr[1]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.AddMember(ctx, 1, "t1", "tess"); err != nil {
+		t.Fatal(err)
+	}
+	addTask(t, s, fs, "r1", "A", "w", 1, "planned", "implementing")
+	addTask(t, s, fs, "r2", "B", "w", 1, "planned", "implementing")
+	addTask(t, s, fs, "r2", "C", "w", 2, "planned", "implementing")
+	putDef(t, s, 1, "w", 2, kitDef(t, nil))
+
+	got := decode(t, do(h, "t1", "/v1/workflows"))
+	want := workflowapi.List{Items: []workflowapi.Graph{{Name: "w", Version: ver(1),
+		States: []workflowapi.State{{"implementing", false, 1}, {"planned", false, 0}},
+		Edges:  []workflowapi.Edge{{"planned", "implementing", 1}}}}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("t1 %+v", got)
+	}
+	all := decode(t, do(h, "org", "/v1/workflows"))
+	if len(all.Items) != 2 || *all.Items[0].Version != 2 || *all.Items[1].Version != 1 || edgeMap(all.Items[1])["planned>implementing"] != 2 {
+		t.Fatalf("org %+v", all)
 	}
 }
