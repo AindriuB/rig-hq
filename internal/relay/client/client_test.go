@@ -624,3 +624,30 @@ func TestSharedLoginServerCannotEchoToken(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+// waitingSource gets no token before the context ends, as one waiting for a
+// renewal lock does.
+type waitingSource struct {
+	why       error
+	refreshes int
+}
+
+func (w *waitingSource) Token(ctx context.Context) (string, error) {
+	<-ctx.Done()
+	return "", w.why
+}
+
+func (w *waitingSource) Refresh(ctx context.Context) error {
+	w.refreshes++
+	return ctx.Err()
+}
+
+func TestSharedLoginEndedContextKeepsTheFirstCause(t *testing.T) {
+	src := &waitingSource{why: errors.New("waiting for another process")}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	_, err := newClient("http://127.0.0.1:0", src).Post(ctx, client.Source{}, nil)
+	if !errors.Is(err, src.why) || src.refreshes != 0 {
+		t.Fatalf("err %v, cause %v, refreshes %d", err, errors.Unwrap(err), src.refreshes)
+	}
+}

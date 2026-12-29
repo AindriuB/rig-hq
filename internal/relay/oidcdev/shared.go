@@ -35,8 +35,8 @@ func or(d, def time.Duration) time.Duration {
 	return def
 }
 
-func (s *Source) valid() bool {
-	return s.t.Access != "" && (s.t.Expiry.IsZero() || time.Until(s.t.Expiry) > refreshWindow)
+func (t Tokens) valid() bool {
+	return t.Access != "" && (t.Expiry.IsZero() || time.Until(t.Expiry) > refreshWindow)
 }
 
 func same(a, b Tokens) bool { return a.Access == b.Access && a.Refresh == b.Refresh }
@@ -85,7 +85,7 @@ func (s *Source) renewLocked(ctx context.Context) error {
 		return err
 	case err == nil && s.newer(stored):
 		s.adopt(stored)
-		if s.valid() {
+		if s.t.valid() {
 			return nil
 		}
 	}
@@ -97,7 +97,7 @@ func (s *Source) renewLocked(ctx context.Context) error {
 		return err
 	}
 	s.adopt(stored)
-	if s.valid() {
+	if s.t.valid() {
 		return nil
 	}
 	return s.refreshLocked(ctx)

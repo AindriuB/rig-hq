@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -250,6 +251,11 @@ type Source struct {
 	release    func()
 	stopRetry  chan struct{}
 	unlockable bool
+
+	// held is the login to hand out while the background save runs, which
+	// keeps sem for as long as the store takes. mu guards it.
+	mu   sync.Mutex
+	held Tokens
 }
 
 // NewSource wraps t. persist receives every refreshed token set before it is used.
@@ -267,16 +273,36 @@ func (s *Source) lock(ctx context.Context) error {
 	}
 }
 
-func (s *Source) unlock() { <-s.sem }
+func (s *Source) unlock() {
+	s.mu.Lock()
+	s.held = Tokens{}
+	if s.stopRetry != nil {
+		s.held = s.t
+	}
+	s.mu.Unlock()
+	<-s.sem
+}
+
+// unsaved returns the held login's access token, while it is valid.
+func (s *Source) unsaved() (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.held.Access, s.held.valid()
+}
 
 // Token returns the access token, refreshing first when under 30 s remain.
 func (s *Source) Token(ctx context.Context) (string, error) {
+	if tok, ok := s.unsaved(); ok {
+		return tok, nil
+	}
 	if err := s.lock(ctx); err != nil {
 		return "", err
 	}
 	defer s.unlock()
-	if s.valid() {
-		_ = s.saveLocked(ctx) // a replaced login stops the next renewal
+	if s.t.valid() {
+		if s.stopRetry == nil {
+			_ = s.saveLocked(ctx) // a replaced login stops the next renewal
+		}
 		return s.t.Access, nil
 	}
 	if err := s.renewLocked(ctx); err != nil {

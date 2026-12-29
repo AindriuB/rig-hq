@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,6 +22,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/AindriuB/rig-hq/internal/relay/client"
+	"github.com/AindriuB/rig-hq/internal/relay/oidcdev"
 	"github.com/AindriuB/rig-hq/internal/relay/secret"
 )
 
@@ -406,6 +410,60 @@ func TestSharedLoginKeychainTwoProcesses(t *testing.T) { // AC2
 	}
 	if n, refused := is.counts(); n != 1 || refused != 0 {
 		t.Fatalf("%d renewals, %d refused", n, refused)
+	}
+}
+
+// sourceThenStored builds the source of an expiring login, then saves next over
+// it, as rig-relay login does.
+func sourceThenStored(t *testing.T, is *shared, next credential) (client.TokenSource, secret.Store) {
+	t.Helper()
+	st := secret.File(filepath.Join(t.TempDir(), "rig-relay", "credentials"))
+	putCred(t, st, keychainAccount, is.cred(0, time.Second))
+	src, flush, err := tokenSource(st, keychainAccount, getCred(t, st, keychainAccount), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = flush(context.Background()) })
+	putCred(t, st, keychainAccount, next)
+	return src, st
+}
+
+func TestSharedLoginOtherCredentialIsNotUsed(t *testing.T) { // AC5
+	for name, change := range map[string]func(*credential){
+		"kind":   func(c *credential) { c.Kind, c.Token = "bearer", patSentinel },
+		"issuer": func(c *credential) { c.Issuer = "https://other.example" },
+		"client": func(c *credential) { c.ClientID = "other" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			is := newShared(t, 3600)
+			next := is.cred(7, time.Hour)
+			change(&next)
+			src, st := sourceThenStored(t, is, next)
+			if tok, err := src.Token(context.Background()); !errors.Is(err, oidcdev.ErrLoginReplaced) {
+				t.Fatalf("Token = %q, %v", tok, err)
+			}
+			if n, refused := is.counts(); n+refused != 0 {
+				t.Fatalf("%d token requests", n+refused)
+			}
+			if c := getCred(t, st, keychainAccount); c.Kind != next.Kind || c.Issuer != next.Issuer ||
+				c.ClientID != next.ClientID || c.Refresh != next.Refresh {
+				t.Fatalf("stored %+v", c)
+			}
+		})
+	}
+}
+
+func TestSharedLoginRenewalKeepsTheStoredScopes(t *testing.T) { // AC5
+	is := newShared(t, 3600)
+	next := is.cred(0, time.Second)
+	next.Access, next.Scopes = "access-of-new-login", []string{"openid", "extra"}
+	src, st := sourceThenStored(t, is, next)
+	if _, err := src.Token(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	c := getCred(t, st, keychainAccount)
+	if c.Refresh != refreshSentinel+"-1" || !slices.Equal(c.Scopes, next.Scopes) {
+		t.Fatalf("stored %+v", c)
 	}
 }
 

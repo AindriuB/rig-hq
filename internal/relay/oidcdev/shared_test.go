@@ -20,6 +20,9 @@ type login struct {
 	saveErr error
 	saves   int
 	sem     chan struct{}
+	// hung, when set, blocks loads and saves; each sends on stuck first.
+	hung  chan struct{}
+	stuck chan struct{}
 }
 
 func newLogin(t Tokens) *login { return &login{t: t, sem: make(chan struct{}, 1)} }
@@ -50,9 +53,40 @@ func (l *login) free() bool {
 	}
 }
 
+// hang blocks every later load and save until its context ends or unhang is
+// called. stuck receives when one blocks.
+func (l *login) hang() (stuck <-chan struct{}, unhang func()) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	h := make(chan struct{})
+	l.hung, l.stuck = h, make(chan struct{}, 1)
+	return l.stuck, func() { close(h) }
+}
+
+// enter fails as a real store does once ctx has ended, and blocks while hung.
+func (l *login) enter(ctx context.Context) error {
+	l.mu.Lock()
+	hung, stuck := l.hung, l.stuck
+	l.mu.Unlock()
+	if hung != nil {
+		select {
+		case stuck <- struct{}{}:
+		default:
+		}
+		select {
+		case <-hung:
+		case <-ctx.Done():
+		}
+	}
+	return ctx.Err()
+}
+
 // source returns a source that read the saved login as it is now.
 func (l *login) source(f *fake) *Source {
-	s := NewSource(f.cfg(), l.get(), func(_ context.Context, t Tokens) error {
+	s := NewSource(f.cfg(), l.get(), func(ctx context.Context, t Tokens) error {
+		if err := l.enter(ctx); err != nil {
+			return err
+		}
 		l.mu.Lock()
 		defer l.mu.Unlock()
 		if l.saveErr != nil {
@@ -62,7 +96,10 @@ func (l *login) source(f *fake) *Source {
 		l.t = t
 		return nil
 	})
-	s.Load = func(context.Context) (Tokens, error) {
+	s.Load = func(ctx context.Context) (Tokens, error) {
+		if err := l.enter(ctx); err != nil {
+			return Tokens{}, err
+		}
 		l.mu.Lock()
 		defer l.mu.Unlock()
 		return l.t, l.loadErr
@@ -343,6 +380,27 @@ func TestSharedLoginDropsRenewedForNewerStored(t *testing.T) {
 	}
 }
 
+// Another kind of credential written during the token request is kept.
+func TestSharedLoginReplacedDuringRenewalIsNotOverwritten(t *testing.T) {
+	f := newFake(t)
+	l := newLogin(stale("old"))
+	requests := 0
+	f.refreshFn = func(map[string][]string) (int, map[string]any) {
+		requests++
+		l.set(valid("other"))
+		l.failLoads(ErrLoginReplaced)
+		return 200, map[string]any{"access_token": "access-new", "refresh_token": "refresh-new", "expires_in": 3600}
+	}
+	s := l.source(f)
+	if _, err := s.Token(context.Background()); !errors.Is(err, ErrLoginReplaced) {
+		t.Fatalf("Token = %v", err)
+	}
+	wantStored(t, l, "other")
+	if requests != 1 || l.saves != 0 || !l.free() {
+		t.Fatalf("requests %d, saves %d, free %v", requests, l.saves, l.free())
+	}
+}
+
 func TestSharedLoginUnsavedKeepsLockAndSavesInBackground(t *testing.T) {
 	f := newFake(t)
 	var sent []string
@@ -368,6 +426,30 @@ func TestSharedLoginUnsavedKeepsLockAndSavesInBackground(t *testing.T) {
 	wantStored(t, l, "new")
 	wantToken(t, other, "access-new")
 	wantSent(t, sent, "refresh-old")
+}
+
+func TestSharedLoginHungStoreStillHandsOutTheRenewedToken(t *testing.T) {
+	f := newFake(t)
+	var sent []string
+	issue(f, &sent)
+	l := newLogin(stale("old"))
+	s := l.source(f)
+	s.RetryEvery = 20 * time.Millisecond
+	l.failSaves(errors.New("keychain locked"))
+	wantToken(t, s, "access-new")
+	stuck, unhang := l.hang()
+	defer func() {
+		unhang()
+		_ = s.Flush(context.Background())
+	}()
+	<-stuck // the background save is blocked in the store
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	start := time.Now()
+	got, err := s.Token(ctx)
+	if d := time.Since(start); err != nil || got != "access-new" || d > 500*time.Millisecond {
+		t.Fatalf("Token = %q, %v after %v", got, err, d)
+	}
 }
 
 // The holder renews its unsaved login again from memory.

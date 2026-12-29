@@ -184,7 +184,8 @@ func (c *Client) post(ctx context.Context, src Source, items []Item, refreshed *
 			a.Duplicates += b.Duplicates
 			a.Gaps = append(a.Gaps, b.Gaps...)
 			return a, nil
-		case e.Class == Unauthorized && !*refreshed:
+		// An ended context keeps the first failure: a refresh could only lose its cause.
+		case e.Class == Unauthorized && !*refreshed && ctx.Err() == nil:
 			r, ok := c.Tokens.(Refresher)
 			if !ok {
 				return Result{}, e
