@@ -289,12 +289,15 @@ the same second of data.
 
 There are no cost endpoints in 0.2.0. What exists is the groundwork:
 
-- rig is to record usage as `count` events named `usage.<source>.<metric>`
-  (for example `usage.claude-code.tokens.input`) and the model as a `field`
-  event. Money, if ever recorded, is `cost.<currency>.<source>` in integer
-  minor units. The prefixes `usage.` and `cost.` are reserved. No new event
-  kind is involved, and producing these events is rig's job, not this
-  repository's.
+- Token usage arrives as `usage` events, an event kind of its own since
+  rig-eventlog v0.6.0 (Andrew's decision of 2026-12-28).
+  `GET /v1/tasks/{id}` returns the folded records as `task.usage`. Totals and
+  prices come later: nothing here sums or prices them. Recording usage is rig's
+  job, not this repository's. Upgrade in this order: deploy `rig-hq`, run
+  `rig-hq admin reproject`, and only then let any rig record usage (see
+  "Upgrading the task projection to rig-eventlog v0.6.0").
+- The counter prefixes `usage.` and `cost.` stay reserved, since stored logs may
+  hold such counters.
 - Every task's counters are projected into `task_counters` (migration 0006),
   one row per counter name. Nothing reads the table yet, and the flow metrics
   never include usage counters.
@@ -527,6 +530,36 @@ can now include `evals` (including superseded results) and the current
 present. Previously skipped, valid eval and claim events can advance
 `updated` and affect stale-task counts. A recorded verdict alone does
 not establish that a check passes at the current branch head.
+
+## Upgrading the task projection to rig-eventlog v0.6.0
+
+Upgrade in this order:
+
+1. Deploy the new `rig-hq` on every instance that writes projections.
+2. Run `rig-hq admin reproject` once, with the server's database and
+   final-state configuration.
+3. Only then let any rig record usage.
+
+An older `rig-hq` counts `usage` events as skipped, which hides both workflow
+checks and review requests for that task.
+
+The reproject works as in the v0.3.0 upgrade above: it rebuilds tasks from the
+stored events, resets `ingestedAt`, and needs no schema migration or relay
+replay. `GET /v1/tasks/{id}` can then include:
+
+| Field | Present when |
+|---|---|
+| `task.usage` | the log has a valid usage event |
+| `task.external.seenParents` | a tracker sync showed the linked issue under a parent |
+| `findings[].resolution` (`sha`, `reason`, `actor`, `at`, `amended`) | a finding was closed with a commit or a reason |
+
+Two values can also change for a log that already holds newer events:
+
+- A `finding-status` event with `amends` no longer changes the status, so a
+  finding's `status` and `updated`, `openFindings` and `openBlocking` can differ.
+- A valid usage event no longer adds to `task.skipped`, and it moves `updated`.
+  An invalid one still counts as skipped, and so still hides workflow checks
+  and review requests.
 
 ## Review requests in the task queue
 

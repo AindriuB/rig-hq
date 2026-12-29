@@ -119,7 +119,7 @@ The projection changes with `final_states` or a release, so `rig-hq admin reproj
 
 ## Cost (aspirational, not v1)
 
-The model must leave room for it. rig is LLM- and harness-agnostic, so cost is a generic `usage` event attached to a task. As built in 0.2.0, usage is not a new event kind: rig records `count` events named `usage.<source>.<metric>` (for example `usage.claude-code.tokens.input`), the model as a `field` event, and money, if ever, as integer minor units named `cost.<currency>.<source>`. The prefixes are reserved. Each task's counters are projected into `task_counters` (migration 0006), and `internal/pricing` defines the pricing file (`currency` and, per model and metric, `amount_minor` per `per` units). **There are no usage or cost endpoints yet**, nothing reads `task_counters`, and no setting loads the pricing file. The aspirational shape below stays the guide:
+The model must leave room for it. rig is LLM- and harness-agnostic, so cost is a generic `usage` event attached to a task. Since rig-eventlog v0.6.0 token usage is an event kind of its own, `usage` (Andrew's decision of 2026-12-28). Each event carries the running total for one source, session, agent and model, and a later one replaces the record, so a total can be sent twice without counting twice, which `count` events cannot. `GET /v1/tasks/{id}` returns the records as `task.usage`; totals and prices come later. Upgrade in this order: deploy rig-hq, run `rig-hq admin reproject`, and only then let any rig record usage. Money, if ever, is integer minor units named `cost.<currency>.<source>`. The counter prefixes `usage.` and `cost.` stay reserved, since stored logs may hold such counters. Each task's counters are projected into `task_counters` (migration 0006), and `internal/pricing` defines the pricing file (`currency` and, per model and metric, `amount_minor` per `per` units). **There are no usage or cost endpoints yet**, nothing reads `task_counters`, and no setting loads the pricing file. The aspirational shape below stays the guide for totals and cost:
 
 - source (for example `claude-code`, `codex`, `human`)
 - metric (`tokens.input`, `tokens.output`, `time.active`, and so on)
@@ -156,7 +156,7 @@ Token spend and developer time are the same shape from different sources. Pricin
 
 ## Later (not v1)
 
-- Usage and cost endpoints (the counters, the reserved names, the pricing file shape and the `rig.cost:read` scope exist; see "Cost").
+- Usage totals, prices and cost endpoints (`usage` events, the reserved names, the pricing file shape and the `rig.cost:read` scope exist; see "Cost").
 - Realms.
 - OIDC groups claim.
 - The dashboard UI, as a separate project.

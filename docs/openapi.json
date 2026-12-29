@@ -4334,6 +4334,71 @@
                   "skipped": {
                     "type": "integer"
                   },
+                  "external": {
+                    "type": "object",
+                    "description": "The task's link to a tracker issue.",
+                    "properties": {
+                      "seenParents": {
+                        "type": "array",
+                        "description": "Keys of every parent the tracker showed for the linked issue, in the order first seen.",
+                        "items": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  },
+                  "usage": {
+                    "type": "array",
+                    "description": "Token usage, the latest record per source, session, agent and model, in the order first seen. A left-out count means \"not reported\". input excludes cached tokens, reasoning is part of output, and a total is the sum of the other six counts.",
+                    "items": {
+                      "type": "object",
+                      "required": ["source", "model", "session", "tokens"],
+                      "properties": {
+                        "source": {
+                          "type": "string"
+                        },
+                        "model": {
+                          "type": "string"
+                        },
+                        "session": {
+                          "type": "string"
+                        },
+                        "agent": {
+                          "type": "string"
+                        },
+                        "agentType": {
+                          "type": "string"
+                        },
+                        "tokens": {
+                          "type": "object",
+                          "required": ["input", "output"],
+                          "properties": {
+                            "input": {
+                              "type": "integer"
+                            },
+                            "cacheRead": {
+                              "type": "integer"
+                            },
+                            "cacheWrite": {
+                              "type": "integer"
+                            },
+                            "cacheWrite5m": {
+                              "type": "integer"
+                            },
+                            "cacheWrite1h": {
+                              "type": "integer"
+                            },
+                            "output": {
+                              "type": "integer"
+                            },
+                            "reasoning": {
+                              "type": "integer"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  },
                   "evals": {
                     "type": "array",
                     "items": {
@@ -4421,7 +4486,43 @@
               },
               "findings": {
                 "type": "array",
-                "items": {}
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "resolution": {
+                      "type": "object",
+                      "description": "How the finding was closed, present when it was closed with a commit or a reason. actor and at are the closer's.",
+                      "properties": {
+                        "sha": {
+                          "type": "string"
+                        },
+                        "reason": {
+                          "type": "string"
+                        },
+                        "actor": {
+                          "type": "string"
+                        },
+                        "at": {
+                          "type": "string",
+                          "format": "date-time"
+                        },
+                        "amended": {
+                          "type": "object",
+                          "description": "Who last added to the resolution, and when.",
+                          "properties": {
+                            "actor": {
+                              "type": "string"
+                            },
+                            "at": {
+                              "type": "string",
+                              "format": "date-time"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
               },
               "notes": {
                 "type": "array",
