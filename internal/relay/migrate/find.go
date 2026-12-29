@@ -146,7 +146,7 @@ func describe(ctx context.Context, goos string, env install.Env, e entry) (Servi
 			s.Pairs = append(s.Pairs, p)
 		}
 	}
-	s.Partial = partial || len(runs) == 0
+	s.Partial = partial
 	return s, true
 }
 

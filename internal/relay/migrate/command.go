@@ -63,7 +63,8 @@ func command(argv []string, wd string) (runs []invocation, partial, ok bool) {
 }
 
 var (
-	redirect = regexp.MustCompile(`[0-9&]*>>?(&[0-9-]|[ \t]*("[^"]*"|'[^']*'|[^ \t;&|<>()"']+))`)
+	// redirect is dropped with its file, which is not run.
+	redirect = regexp.MustCompile(`[0-9&]*(>>?|<)(&[0-9-]|[ \t]*("[^"]*"|'[^']*'|[^ \t;&|<>()"']+))`)
 	// leads may stand before a command without changing what it sends.
 	leads = []string{"exec", "nohup", "env", "command", "nice", "time", "do", "then", "else", "while", "until", "if", "{", "!"}
 	// harmless commands start no relay and change nothing it reads.
@@ -154,14 +155,12 @@ var (
 )
 
 // programs finds what argv runs: the command lines given to a shell, and the
-// text of each script. It opens a file only when the file is run: argv[0], the
+// text of each script. It opens a file only when the file is run: the
 // operand of a shell or interpreter, a command in a shell's command line, and
 // any executable. Another argument may be a login file, so it is never opened.
 func programs(argv []string, wd string) (texts, scripts []string) {
-	seen := map[string]bool{}
 	open := func(path string, needBang bool) {
-		if text, ok := scriptText(path, wd, needBang); ok && !seen[path] {
-			seen[path] = true
+		if text, ok := scriptText(path, wd, needBang); ok {
 			scripts = append(scripts, text)
 		}
 	}
@@ -206,10 +205,8 @@ func programs(argv []string, wd string) (texts, scripts []string) {
 						seg = seg[1:]
 					}
 					// A bare name is looked up in PATH, not in the working folder.
-					if len(seg) > 0 && strings.Contains(seg[0], "/") && filepath.Base(seg[0]) != binary {
-						if !slices.Contains(shells, filepath.Base(seg[0])) {
-							open(seg[0], false)
-						}
+					if len(seg) > 0 && strings.Contains(seg[0], "/") {
+						open(seg[0], false)
 					}
 					executables(seg)
 					operands(seg)
@@ -218,7 +215,6 @@ func programs(argv []string, wd string) (texts, scripts []string) {
 			return
 		}
 	}
-	open(argv[0], true)
 	executables(argv)
 	operands(argv)
 	return texts, scripts
