@@ -419,3 +419,36 @@ func TestChangeStampsFollowTheNamedPaths(t *testing.T) {
 	step("config.json", filepath.Join(home, ".rig/config.json"), false, false, true)
 	step("git config", filepath.Join(c, "config"), false, false, true)
 }
+
+func TestChangeStampIsTakenBeforeACheckAndAWorkflowRead(t *testing.T) {
+	c := newChangeRig()
+	c.withChecks()
+	reads := 0
+	c.loop.ReadWorkflow = func(context.Context) (Workflow, error) {
+		if reads++; reads == 1 {
+			c.st.Settings = "s2" // written while the read runs
+		}
+		return Workflow{Name: "w", Version: 1}, nil
+	}
+	c.onRun = func() {
+		if c.checks == 1 {
+			c.st.Heads = "h2" // moved while the check runs
+		}
+	}
+	c.run(t, 4, 2*time.Second, nil)
+	if reads != 2 || c.checks != 2 {
+		t.Fatalf("%d workflow reads, %d checks", reads, c.checks)
+	}
+}
+
+func TestChangeHeadsAndChecksCountCostApart(t *testing.T) {
+	c := newChangeRig()
+	c.withChecks()
+	c.cpu = time.Minute
+	runs := 0
+	c.loop.ReviewHeads = func(context.Context) ([]reviewhead.Observation, error) { runs++; return nil, nil }
+	c.run(t, 3, 2*time.Second, func(i int) { c.st.Heads = time.Duration(i).String() })
+	if c.checks != 1 || runs != 3 {
+		t.Fatalf("%d checks, %d head reads", c.checks, runs)
+	}
+}

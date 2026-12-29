@@ -112,9 +112,10 @@ func (l *Loop) readWorkflow(ctx context.Context, st Stamps) {
 	l.wfRead, l.wfFailed, l.wfStale, l.wfStamp = true, false, false, st.Settings
 }
 
-// scanDue reports whether this cycle runs rig events.
+// scanDue reports whether this cycle runs rig events. The first cycle, so also
+// --once and --from-start, has not scanned yet.
 func (l *Loop) scanDue(st Stamps) bool {
-	if l.Stamps == nil || l.Once || !l.scanned || st.Log != l.log || l.since(l.scanAt) >= fullEvery {
+	if l.Stamps == nil || !l.scanned || st.Log != l.log || l.since(l.scanAt) >= fullEvery {
 		return true
 	}
 	s, ok := l.State.(interface{ Saved() bool })
