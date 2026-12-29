@@ -64,11 +64,15 @@ type Loop struct {
 	Interval        time.Duration
 	Once            bool
 	FromStart       bool // discard the committed cursor before the first cycle
+	Stamps          func() Stamps
+	ReadWorkflow    func(context.Context) (Workflow, error)
+	Clock           func() (wall time.Time, mono time.Duration)
 	Log             *slog.Logger
 	// Wait sleeps for d or until ctx ends, returning ctx.Err() in that case.
 	// Nil means a real timer.
 	Wait func(ctx context.Context, d time.Duration) error
 
+	watch
 	gaps map[gapKey]bool
 }
 
@@ -115,7 +119,13 @@ func (l *Loop) Run(ctx context.Context) int {
 	}
 	backoff := minBackoff
 	for {
-		switch l.cycle(ctx) {
+		st := l.begin(ctx)
+		out := committed
+		if l.scanDue(st) {
+			out = l.cycle(ctx)
+			l.scanDone(st, out == committed)
+		}
+		switch out {
 		case fatal:
 			return 1
 		case stopped:
@@ -129,8 +139,7 @@ func (l *Loop) Run(ctx context.Context) int {
 			}
 			continue
 		case committed:
-			l.reportHeads(ctx)
-			l.reportWorkflow(ctx)
+			l.report(ctx, st)
 			backoff = minBackoff
 		}
 		if l.Once {
@@ -327,6 +336,10 @@ func (l *Loop) reportHeads(ctx context.Context) {
 		l.Log.Warn("review head scan failed")
 		return
 	}
+	l.sendHeads(ctx, heads)
+}
+
+func (l *Loop) sendHeads(ctx context.Context, heads []reviewhead.Observation) {
 	src := l.Source
 	src.Definition = nil
 	for len(heads) > 0 {
@@ -356,6 +369,10 @@ func (l *Loop) reportWorkflow(ctx context.Context) {
 		l.Log.Warn("workflow check failed")
 		return
 	}
+	l.sendChecks(ctx, checks)
+}
+
+func (l *Loop) sendChecks(ctx context.Context, checks []workflowcheck.Observation) {
 	src := l.Source
 	src.Definition = nil
 	for len(checks) > 0 {

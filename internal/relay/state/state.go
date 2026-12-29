@@ -97,6 +97,12 @@ func (d *Dir) CloneID() (string, error) {
 	return "", fmt.Errorf("relay state: cannot create clone id: %s is empty; delete it and retry", p)
 }
 
+// Saved reports whether a committed cursor exists. It writes nothing.
+func (d *Dir) Saved() bool {
+	_, err := os.Stat(d.cursor())
+	return err == nil
+}
+
 func (d *Dir) cursor() string { return filepath.Join(d.dir, "cursor") }
 func (d *Dir) next() string   { return filepath.Join(d.dir, "cursor.next") }
 
