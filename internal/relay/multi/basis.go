@@ -167,7 +167,7 @@ func (e *gateError) Unwrap() error { return e.err }
 // or waited, since the request's own question is by then old.
 type askedTokens struct {
 	client.TokenSource
-	gate func(context.Context) (string, error)
+	gate   func(context.Context) (string, error)
 	last   string
 	failed error // why the last fetch gave nothing, when the gate was why
 }

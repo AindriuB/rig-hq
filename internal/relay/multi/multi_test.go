@@ -2475,4 +2475,11 @@ func TestServeAGateFailureIsNotARefusedLogin(t *testing.T) {
 	if _, ok := state.NewReader(common, s.url()).LastFail(); ok || o.refused == nil {
 		t.Fatalf("a failure was recorded: %v; the loop ends: %v", ok, o.refused)
 	}
+	// A later refusal by the server is met by a refresh again.
+	_, err = c.Tokens.Token(context.Background())
+	must(t, err)
+	must(t, c.Tokens.(client.Refresher).Refresh(context.Background()))
+	if src.refreshed != 1 {
+		t.Fatalf("%d refreshes", src.refreshed)
+	}
 }
