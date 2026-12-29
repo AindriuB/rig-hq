@@ -88,6 +88,7 @@ func TestReposListFollowsTheFileTable(t *testing.T) {
 	home := scratch(t)
 	good := filepath.Join(initRepo(t, filepath.Join(home, "good")), ".git")
 	gone := filepath.Join(home, "unmounted", ".git")
+	newer := filepath.Join(initRepo(t, filepath.Join(home, "newer")), ".git")
 	dir := filepath.Join(home, "files")
 	now := time.Now()
 	old := now.Add(-61 * time.Second)
@@ -112,6 +113,7 @@ func TestReposListFollowsTheFileTable(t *testing.T) {
 		file("5555555555555555", content(t, 1, good)),
 		file(fileName(gone), content(t, 1, gone)),
 		file("6666666666666666", `["not an object"]`),
+		file(fileName(newer), content(t, 2, newer)), // only its version is wrong
 	}
 	folder := filepath.Join(dir, "7777777777777777")
 	must(t, os.Mkdir(folder, 0o700))
