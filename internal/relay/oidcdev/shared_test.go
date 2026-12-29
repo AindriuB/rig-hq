@@ -1,0 +1,421 @@
+package oidcdev
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"log/slog"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// login is a saved login shared by sources: a lock and a value.
+type login struct {
+	mu      sync.Mutex
+	t       Tokens
+	loadErr error
+	saveErr error
+	saves   int
+	sem     chan struct{}
+}
+
+func newLogin(t Tokens) *login { return &login{t: t, sem: make(chan struct{}, 1)} }
+
+func (l *login) set(t Tokens) { l.mu.Lock(); defer l.mu.Unlock(); l.t = t }
+func (l *login) get() Tokens  { l.mu.Lock(); defer l.mu.Unlock(); return l.t }
+
+func (l *login) failSaves(err error) { l.mu.Lock(); defer l.mu.Unlock(); l.saveErr = err }
+func (l *login) failLoads(err error) { l.mu.Lock(); defer l.mu.Unlock(); l.loadErr = err }
+
+func (l *login) lock(ctx context.Context) (func(), error) {
+	select {
+	case l.sem <- struct{}{}:
+		return func() { <-l.sem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// free reports whether nothing holds the lock.
+func (l *login) free() bool {
+	select {
+	case l.sem <- struct{}{}:
+		<-l.sem
+		return true
+	default:
+		return false
+	}
+}
+
+// source returns a source that read the saved login as it is now.
+func (l *login) source(f *fake) *Source {
+	s := NewSource(f.cfg(), l.get(), func(_ context.Context, t Tokens) error {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		if l.saveErr != nil {
+			return l.saveErr
+		}
+		l.saves++
+		l.t = t
+		return nil
+	})
+	s.Load = func(context.Context) (Tokens, error) {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		return l.t, l.loadErr
+	}
+	s.RenewLock = l.lock
+	s.RefusedWait = 200 * time.Millisecond
+	return s
+}
+
+func stale(n string) Tokens {
+	return Tokens{Access: "access-" + n, Refresh: "refresh-" + n, Expiry: time.Now().Add(time.Second)}
+}
+
+func valid(n string) Tokens {
+	return Tokens{Access: "access-" + n, Refresh: "refresh-" + n, Expiry: time.Now().Add(time.Hour)}
+}
+
+// issue answers refresh n with login "n2", and records the refresh tokens sent.
+func issue(f *fake, sent *[]string, refuse ...string) {
+	var mu sync.Mutex
+	f.refreshFn = func(form map[string][]string) (int, map[string]any) {
+		mu.Lock()
+		defer mu.Unlock()
+		rt := form["refresh_token"][0]
+		*sent = append(*sent, rt)
+		for _, r := range refuse {
+			if r == rt {
+				return 400, map[string]any{"error": "invalid_grant"}
+			}
+		}
+		return 200, map[string]any{"access_token": "access-new", "refresh_token": "refresh-new", "expires_in": 3600}
+	}
+}
+
+func wantToken(t *testing.T, s *Source, want string) {
+	t.Helper()
+	got, err := s.Token(context.Background())
+	if err != nil || got != want {
+		t.Fatalf("Token = %q, %v, want %q", got, err, want)
+	}
+}
+
+func wantSent(t *testing.T, sent []string, want ...string) {
+	t.Helper()
+	if strings.Join(sent, ",") != strings.Join(want, ",") {
+		t.Fatalf("token requests %q, want %q", sent, want)
+	}
+}
+
+func wantStored(t *testing.T, l *login, n string) {
+	t.Helper()
+	if got := l.get(); got.Access != "access-"+n || got.Refresh != "refresh-"+n {
+		t.Fatalf("stored %+v, want login %s", got, n)
+	}
+}
+
+func TestSharedLoginWaitForLockEndsWithContext(t *testing.T) {
+	f := newFake(t)
+	var sent []string
+	issue(f, &sent)
+	l := newLogin(stale("old"))
+	s := l.source(f)
+	release, _ := l.lock(context.Background())
+	defer release()
+	for name, call := range map[string]func(context.Context) error{
+		"Token":   func(c context.Context) error { _, err := s.Token(c); return err },
+		"Refresh": s.Refresh,
+	} {
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		start := time.Now()
+		err := call(ctx)
+		cancel()
+		if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "waiting for another process") {
+			t.Errorf("%s = %v", name, err)
+		}
+		if d := time.Since(start); d > time.Second {
+			t.Errorf("%s took %v", name, d)
+		}
+	}
+	wantSent(t, sent)
+}
+
+func TestSharedLoginWaitLimit(t *testing.T) {
+	f := newFake(t)
+	l := newLogin(stale("old"))
+	s := l.source(f)
+	s.LockWait = 100 * time.Millisecond
+	release, _ := l.lock(context.Background())
+	defer release()
+	_, err := s.Token(context.Background())
+	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "gave up") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestSharedLoginWarnsOncePerLongWait(t *testing.T) {
+	f := newFake(t)
+	var sent []string
+	issue(f, &sent)
+	l := newLogin(stale("old"))
+	s := l.source(f)
+	s.WarnAfter = 50 * time.Millisecond
+	var buf bytes.Buffer
+	s.Log = slog.New(slog.NewTextHandler(&buf, nil))
+	release, _ := l.lock(context.Background())
+	time.AfterFunc(250*time.Millisecond, release)
+	wantToken(t, s, "access-new")
+	if n := strings.Count(buf.String(), "waiting for another process"); n != 1 {
+		t.Fatalf("%d warnings: %s", n, buf.String())
+	}
+}
+
+func TestSharedLoginRenewsWithoutALockItCannotTake(t *testing.T) {
+	f := newFake(t)
+	var sent []string
+	issue(f, &sent)
+	l := newLogin(stale("old"))
+	s := l.source(f)
+	s.RenewLock = func(context.Context) (func(), error) { return nil, errors.New("read-only file system") }
+	var buf bytes.Buffer
+	s.Log = slog.New(slog.NewTextHandler(&buf, nil))
+	wantToken(t, s, "access-new")
+	if err := s.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	wantSent(t, sent, "refresh-old", "refresh-new")
+	wantStored(t, l, "new")
+	if n := strings.Count(buf.String(), "renewing without it"); n != 1 {
+		t.Fatalf("%d warnings: %s", n, buf.String())
+	}
+}
+
+func TestSharedLoginUsesNewerValidStored(t *testing.T) {
+	for name, call := range map[string]func(*Source) error{
+		"expiring": func(s *Source) error { _, err := s.Token(context.Background()); return err },
+		"401":      func(s *Source) error { return s.Refresh(context.Background()) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFake(t)
+			var sent []string
+			issue(f, &sent)
+			l := newLogin(stale("old"))
+			s := l.source(f)
+			// A new login can be shorter than the one in memory.
+			l.set(Tokens{Access: "access-other", Refresh: "refresh-other", Expiry: time.Now().Add(time.Minute)})
+			if err := call(s); err != nil {
+				t.Fatal(err)
+			}
+			wantToken(t, s, "access-other")
+			wantSent(t, sent)
+			wantStored(t, l, "other")
+			if !l.free() {
+				t.Error("lock still held")
+			}
+		})
+	}
+}
+
+func TestSharedLoginRenewsNewerExpiredStored(t *testing.T) {
+	f := newFake(t)
+	var sent []string
+	issue(f, &sent)
+	l := newLogin(stale("old"))
+	s := l.source(f)
+	l.set(stale("other"))
+	wantToken(t, s, "access-new")
+	wantSent(t, sent, "refresh-other")
+	wantStored(t, l, "new")
+}
+
+func TestSharedLoginRenewsFromMemory(t *testing.T) {
+	for name, loadErr := range map[string]error{"not newer": nil, "missing or unreadable": errors.New("secret not found")} {
+		t.Run(name, func(t *testing.T) {
+			f := newFake(t)
+			var sent []string
+			issue(f, &sent)
+			l := newLogin(stale("old"))
+			s := l.source(f)
+			l.failLoads(loadErr)
+			wantToken(t, s, "access-new")
+			wantSent(t, sent, "refresh-old")
+			wantStored(t, l, "new")
+			if !l.free() {
+				t.Error("lock still held")
+			}
+		})
+	}
+}
+
+func TestSharedLoginReplacedIsNeitherRenewedNorOverwritten(t *testing.T) {
+	f := newFake(t)
+	var sent []string
+	issue(f, &sent)
+	l := newLogin(stale("old"))
+	s := l.source(f)
+	l.failLoads(ErrLoginReplaced)
+	if _, err := s.Token(context.Background()); !errors.Is(err, ErrLoginReplaced) {
+		t.Fatalf("Token = %v", err)
+	}
+	if err := s.Refresh(context.Background()); !errors.Is(err, ErrLoginReplaced) {
+		t.Fatalf("Refresh = %v", err)
+	}
+	wantSent(t, sent)
+	wantStored(t, l, "old")
+}
+
+// An older relay takes no lock and saves only after the issuer has answered.
+func TestSharedLoginRefusedThenNewerStored(t *testing.T) {
+	for name, c := range map[string]struct {
+		stored Tokens
+		sent   []string
+		want   string
+	}{
+		"valid":   {valid("other"), []string{"refresh-old"}, "other"},
+		"expired": {stale("other"), []string{"refresh-old", "refresh-other"}, "new"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFake(t)
+			var sent []string
+			issue(f, &sent, "refresh-old")
+			l := newLogin(stale("old"))
+			s := l.source(f)
+			s.RefusedWait = 3 * time.Second
+			time.AfterFunc(400*time.Millisecond, func() { l.set(c.stored) })
+			wantToken(t, s, "access-"+c.want)
+			wantSent(t, sent, c.sent...)
+			wantStored(t, l, c.want)
+		})
+	}
+}
+
+func TestSharedLoginRefusedStaysRefused(t *testing.T) {
+	for name, c := range map[string]struct {
+		newer bool
+		sent  []string
+	}{
+		"not newer":     {false, []string{"refresh-old"}},
+		"refused again": {true, []string{"refresh-old", "refresh-other"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFake(t)
+			var sent []string
+			issue(f, &sent, "refresh-old", "refresh-other")
+			l := newLogin(stale("old"))
+			s := l.source(f)
+			if c.newer {
+				time.AfterFunc(50*time.Millisecond, func() { l.set(stale("other")) })
+			}
+			if _, err := s.Token(context.Background()); !errors.Is(err, ErrRefreshRejected) {
+				t.Fatalf("err = %v", err)
+			}
+			wantSent(t, sent, c.sent...)
+			want := "old"
+			if c.newer {
+				want = "other"
+			}
+			wantStored(t, l, want)
+			if !l.free() {
+				t.Error("lock still held")
+			}
+		})
+	}
+}
+
+// A login written without the lock between the token request and the save wins.
+func TestSharedLoginDropsRenewedForNewerStored(t *testing.T) {
+	f := newFake(t)
+	l := newLogin(stale("old"))
+	f.refreshFn = func(map[string][]string) (int, map[string]any) {
+		l.set(valid("other"))
+		return 200, map[string]any{"access_token": "access-new", "refresh_token": "refresh-new", "expires_in": 3600}
+	}
+	s := l.source(f)
+	wantToken(t, s, "access-other")
+	wantStored(t, l, "other")
+	if l.saves != 0 || !l.free() {
+		t.Fatalf("saves %d, free %v", l.saves, l.free())
+	}
+}
+
+func TestSharedLoginUnsavedKeepsLockAndSavesInBackground(t *testing.T) {
+	f := newFake(t)
+	var sent []string
+	issue(f, &sent)
+	l := newLogin(stale("old"))
+	holder, other := l.source(f), l.source(f)
+	holder.RetryEvery = 20 * time.Millisecond
+	l.failSaves(errors.New("keychain locked"))
+	wantToken(t, holder, "access-new")
+	wantToken(t, holder, "access-new")
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	if _, err := other.Token(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("other = %v, want to wait", err)
+	}
+	wantSent(t, sent, "refresh-old")
+
+	l.failSaves(nil) // no further call to holder
+	deadline := time.Now().Add(2 * time.Second)
+	for !l.free() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	wantStored(t, l, "new")
+	wantToken(t, other, "access-new")
+	wantSent(t, sent, "refresh-old")
+}
+
+// The holder renews its unsaved login again from memory.
+func TestSharedLoginUnsavedHolderRenewsAgain(t *testing.T) {
+	f := newFake(t)
+	var sent []string
+	issue(f, &sent)
+	l := newLogin(stale("old"))
+	s := l.source(f)
+	l.failSaves(errors.New("keychain locked"))
+	wantToken(t, s, "access-new")
+	if err := s.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	wantSent(t, sent, "refresh-old", "refresh-new")
+	if l.free() {
+		t.Error("lock released with an unsaved login")
+	}
+	if err := s.Flush(context.Background()); err == nil || !strings.Contains(err.Error(), "keychain locked") {
+		t.Fatalf("Flush = %v", err)
+	}
+	if !l.free() {
+		t.Error("lock held after Flush")
+	}
+}
+
+func TestSharedLoginCancelDuringTokenRequestStillSaves(t *testing.T) {
+	f := newFake(t)
+	l := newLogin(stale("old"))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f.refreshFn = func(map[string][]string) (int, map[string]any) {
+		cancel()
+		time.Sleep(100 * time.Millisecond)
+		return 200, map[string]any{"access_token": "access-new", "refresh_token": "refresh-new", "expires_in": 3600}
+	}
+	s := l.source(f)
+	_, _ = s.Token(ctx)
+	wantStored(t, l, "new")
+}
+
+func TestSharedLoginErrorsHideTokens(t *testing.T) {
+	f := newFake(t)
+	l := newLogin(stale("old"))
+	f.refreshFn = func(map[string][]string) (int, map[string]any) {
+		return 400, map[string]any{"error": "bad refresh-old access-old"}
+	}
+	err := l.source(f).Refresh(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "refresh failed") || strings.Contains(err.Error(), "-old") {
+		t.Fatalf("err = %v", err)
+	}
+}
