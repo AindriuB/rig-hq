@@ -36,7 +36,9 @@ for a in "$@"; do
   case "$prev" in --repo) REPO="$a";; --cursor-file) CF="$a";; esac
   prev="$a"
 done
+[ -d "$REPO" ] || exit 2
 D="$REPO/.git/fake"
+if [ -f "$REPO/.git" ]; then G=$(sed 's/^gitdir: //' "$REPO/.git"); D="${G%/worktrees/*}/fake"; fi
 if [ -f "$S/slow" ]; then
   mkdir -p "$S/running"
   : > "$S/running/$$"
@@ -52,7 +54,7 @@ events)
   skip=0; [ -s "$CF" ] && skip=$(cat "$CF")
   total=$(wc -l < "$D/events")
   tail -n +$((skip+1)) "$D/events"
-  echo $((total)) > "$CF";;
+  echo $((total)) > "$CF" || exit 2;;
 next) echo '{"items":[{"task":"t-1","state":"implementing","action":"review","who":"agent","transitions":[]}]}';;
 task) if [ -f "$D/tasks" ]; then cat "$D/tasks"; else echo '[]'; fi;;
 esac

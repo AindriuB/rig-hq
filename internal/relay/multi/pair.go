@@ -267,6 +267,13 @@ func (p *pair) attempt(ctx context.Context) (locked bool) {
 		fail(err)
 		return
 	}
+	// A chosen remote is never replaced by another.
+	if shown := name[strings.LastIndex(name, "@")+1:]; rec.Remote != "" &&
+		!slices.ContainsFunc(remotes, func(r source.Remote) bool { return r.Name == shown }) {
+		p.set(Held, fmt.Sprintf("remote %q, chosen for this repo, is gone; add it again with git remote add, or remove \"remote\" from the repo's entry in %s",
+			shown, s.cfg.MachinePath))
+		return
+	}
 	d, err := f.Decide(common, p.server, machineRemotes(remotes))
 	if err != nil {
 		fail(err)
@@ -341,7 +348,7 @@ func (p *pair) attempt(ctx context.Context) (locked bool) {
 	account := rec.Account
 	renamed := rec.Repo != "" && rec.Repo != key
 	if account == "" || renamed {
-		if account, ok = p.join(ctx, joining{common: common, path: path, remote: name, key: key, cloneID: cloneID, store: store,
+		if account, ok = p.join(ctx, joining{common: common, path: path, key: key, cloneID: cloneID, store: store,
 			runner: runner, gate: ask, account: rec.Account, renamed: renamed, login: signIn()}); !ok {
 			return
 		}
@@ -383,10 +390,14 @@ func (p *pair) attempt(ctx context.Context) (locked bool) {
 		if d == loop.Interval {
 			d = spread(d)
 		}
+		sleep := s.cfg.sleep
+		if sleep == nil {
+			sleep = time.After
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(d):
+		case <-sleep(d):
 			return nil
 		}
 	}
@@ -441,11 +452,11 @@ func (p *pair) stopped(ctx context.Context, err error, account, path string) {
 
 // joining is what the join of one attempt uses.
 type joining struct {
-	common, path, remote, key, cloneID, account, login string
-	store                                              secret.Store
-	runner                                             source.Runner
-	gate                                               func(context.Context) (string, error)
-	renamed                                            bool
+	common, path, key, cloneID, account, login string
+	store                                      secret.Store
+	runner                                     source.Runner
+	gate                                       func(context.Context) (string, error)
+	renamed                                    bool
 }
 
 // join registers the repo, gets its token and records it. ok is false when the
@@ -526,7 +537,7 @@ func (p *pair) team(ctx context.Context, j joining, key string) (string, error) 
 	if j.renamed {
 		f.Repos = slices.Clone(f.Repos)
 		for i := range f.Repos {
-			if f.Repos[i].Server == p.server && f.Repos[i].CommonDir == j.common {
+			if isRecordOf(f.Repos[i], j.common, p.server) {
 				f.Repos[i].Team = ""
 			}
 		}
@@ -554,7 +565,8 @@ func (p *pair) record(j joining, res join.Result) error {
 			i = len(f.Repos) - 1
 		}
 		r := &f.Repos[i]
-		r.Repo, r.Path, r.Remote, r.Team, r.Account = j.key, j.path, j.remote, res.Team, res.Account
+		// Remote is left as it is: only a chosen one is recorded.
+		r.Repo, r.Path, r.Team, r.Account = j.key, j.path, res.Team, res.Account
 		return nil
 	})
 	p.describe(func(st *Pair) { st.Team = res.Team })
@@ -574,25 +586,30 @@ func (p *pair) noteKey(common, key string) error {
 // spread is d and up to a fifth more, at random.
 func spread(d time.Duration) time.Duration { return d + rand.N(d/5+1) }
 
+// delivered makes the next wait after a stop the shortest one.
+func (p *pair) delivered() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.healthy = true
+}
+
 // observed follows what a loop does, for the status.
 type observed struct {
 	p    *pair
 	stop context.CancelFunc
 
-	committed, scanFailed, postFailed, posted bool
-	refused                                   error
+	committed, postFailed, posted bool
+	refused                       error
 }
 
 // waiting is called between cycles: after one with no failure, the pair is
 // delivering.
 func (o *observed) waiting() {
-	if !o.committed || o.scanFailed || o.postFailed {
+	if !o.committed || o.postFailed {
 		return
 	}
 	if o.posted {
-		o.p.mu.Lock()
-		o.p.healthy = true
-		o.p.mu.Unlock()
+		o.p.delivered()
 	}
 	o.p.set(Delivering, "")
 }
@@ -604,9 +621,15 @@ type observedScanner struct {
 
 func (s observedScanner) Scan(ctx context.Context, cursor string, fromStart bool, fn func(source.Item) error) error {
 	err := s.Scanner.Scan(ctx, cursor, fromStart, fn)
-	s.o.scanFailed = err != nil
 	if err != nil && ctx.Err() == nil {
-		s.o.p.set(Retrying, "scan failed: "+err.Error())
+		p := s.o.p
+		p.w.s.cfg.Log.Warn("scan failed; the pair starts again", "repo", p.common, "server", p.server, "err", err)
+		p.set(Retrying, "scan failed: "+err.Error())
+		if s.o.committed { // it had worked: try again soon
+			p.delivered()
+		}
+		// The next attempt looks for the repo and takes its lock again.
+		s.o.stop()
 	}
 	return err
 }
@@ -629,9 +652,12 @@ func (s observedPoster) Post(ctx context.Context, src client.Source, items []cli
 	}
 	switch ce.Class {
 	case client.Unauthorized:
-		// A check or head send only warns of this: end the loop.
-		s.o.refused = err
-		s.o.stop()
+		// A check or head send only warns of this: end the loop. A refused
+		// batch ends it anyway, after the loop has recorded the failure.
+		if len(items) == 0 {
+			s.o.refused = err
+			s.o.stop()
+		}
 	case client.Retryable:
 		s.o.p.set(Retrying, ce.Error())
 	case client.Rejected:

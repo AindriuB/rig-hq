@@ -46,6 +46,8 @@ type Config struct {
 	Tune func(*relay.Loop)
 
 	home string // where ~/.rig is, for tests; "" means the user's home
+	// sleep times a loop's waits, for tests; nil means time.After.
+	sleep func(time.Duration) <-chan time.Time
 }
 
 const (

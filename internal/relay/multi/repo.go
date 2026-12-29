@@ -122,11 +122,16 @@ func runnerFor(cfg Config, path, remote string, slots *source.Slots) source.Runn
 	return source.Runner{Bin: cfg.Rig, Repo: path, Remote: remote, Stderr: cfg.Stderr, Slots: slots}
 }
 
+// isRecordOf compares as Decide does.
+func isRecordOf(r machine.Repo, common, server string) bool {
+	return r.Server == server && filepath.Clean(r.CommonDir) == filepath.Clean(common)
+}
+
 // recordAt is the index of the record of common and server, or -1. The last
 // one counts, as Decide reads them.
 func recordAt(f machine.File, common, server string) int {
 	for i := len(f.Repos) - 1; i >= 0; i-- {
-		if r := f.Repos[i]; r.Server == server && filepath.Clean(r.CommonDir) == filepath.Clean(common) {
+		if isRecordOf(f.Repos[i], common, server) {
 			return i
 		}
 	}
@@ -154,7 +159,18 @@ func remoteName(ctx context.Context, path string, rec machine.Repo) (string, err
 	if rec.Remote != "" {
 		return rec.Remote, nil
 	}
-	return source.ResolveRemote(ctx, path, "")
+	name, err := source.ResolveRemote(ctx, path, "")
+	// It calls one remote of another name ambiguous too.
+	if errors.Is(err, source.ErrAmbiguousRemote) {
+		remotes, rerr := source.Runner{Repo: path}.Remotes(ctx)
+		if rerr != nil {
+			return "", rerr
+		}
+		if len(remotes) == 1 {
+			return remotes[0].Name, nil
+		}
+	}
+	return name, err
 }
 
 // view is what one read of the repo gave.
@@ -212,7 +228,8 @@ func (w *worker) evaluate(ctx context.Context) {
 		}
 	}
 	// A temporary repo with no record is skipped, whether or not it can be read.
-	if temporary && len(records) == 0 && w.idle() {
+	// A running pair is kept only while nothing can be read.
+	if temporary && len(records) == 0 && (err == nil || w.idle()) {
 		w.apply(ctx, v, nil, nil)
 		return
 	}
@@ -381,7 +398,7 @@ func (w *worker) apply(ctx context.Context, v view, static []Pair, run map[strin
 	for server, sig := range run {
 		rec, has := recordOf(v.file, v.common, server)
 		// Not what the pair writes itself, so its own join does not wake it.
-		watched, _ := json.Marshal([]any{v.file.Rules, v.file.Stores[server], !has || rec.On, rec.Move == "old", rec.ReviewHeads, rec.Environment, v.remotes})
+		watched, _ := json.Marshal([]any{v.file.Rules, v.file.Stores[server], !has || rec.On, rec.Move == "old", rec.Remote, rec.ReviewHeads, rec.Environment, v.remotes})
 		if p := w.pairs[server]; p != nil {
 			p.update(sig, string(watched))
 			continue
