@@ -186,12 +186,24 @@ func TestSharedLoginWaitLimit(t *testing.T) {
 	f := newFake(t)
 	l := newLogin(stale("old"))
 	s := l.source(f)
-	s.LockWait = 100 * time.Millisecond
 	release, _ := l.lock(context.Background())
 	defer release()
-	_, err := s.Token(context.Background())
-	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "gave up") {
-		t.Fatalf("err = %v", err)
+	// The limit holds both below the warning time and past it.
+	for _, c := range []struct{ warn, limit time.Duration }{
+		{10 * time.Second, 100 * time.Millisecond},
+		{50 * time.Millisecond, 200 * time.Millisecond},
+	} {
+		s.WarnAfter, s.LockWait = c.warn, c.limit
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		start := time.Now()
+		_, err := s.Token(ctx)
+		cancel()
+		if d := time.Since(start); d > time.Second {
+			t.Errorf("warn %v, limit %v: took %v", c.warn, c.limit, d)
+		}
+		if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "gave up after") {
+			t.Errorf("warn %v, limit %v: err = %v", c.warn, c.limit, err)
+		}
 	}
 }
 
