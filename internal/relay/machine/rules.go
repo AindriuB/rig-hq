@@ -1,6 +1,7 @@
 package machine
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -44,8 +45,10 @@ const (
 // Decision says whether a repo may be sent to one server.
 type Decision struct {
 	Allowed bool
-	Team    string
-	Why     Why
+	// Teams is the team of each matched key, set when allowed. Ask for the team
+	// of the key that is sent: two keys may belong to two teams.
+	Teams map[string]string
+	Why   Why
 	// Remote and Key name what held the repo, where one did.
 	Remote, Key string
 }
@@ -68,8 +71,11 @@ func (d Decision) Reason() string {
 	return ""
 }
 
-// Allowance is one server that allows a repo.
-type Allowance struct{ Server, Team string }
+// Allowance is one server that allows a repo, with the team of each key.
+type Allowance struct {
+	Server string
+	Teams  map[string]string
+}
 
 // Pattern is a parsed rule match: host/owner/…/name or host/owner/…/*.
 type Pattern struct {
@@ -164,7 +170,7 @@ func (f File) Decide(commonDir, server string, remotes []Remote) (Decision, erro
 		return Decision{Why: NoRemote}, nil
 	}
 	var allows, denies []Pattern
-	var teams []string // of allows
+	var ruleTeams []string // of allows
 	for _, r := range f.Rules {
 		p, err := ParsePattern(r.Match)
 		if err != nil {
@@ -174,7 +180,7 @@ func (f File) Decide(commonDir, server string, remotes []Remote) (Decision, erro
 		case r.Action == ActionDeny:
 			denies = append(denies, p)
 		case r.Server == server:
-			allows, teams = append(allows, p), append(teams, r.Team)
+			allows, ruleTeams = append(allows, p), append(ruleTeams, r.Team)
 		}
 	}
 	for _, r := range remotes {
@@ -199,37 +205,28 @@ func (f File) Decide(commonDir, server string, remotes []Remote) (Decision, erro
 		}
 		recordTeam = rec.Team
 	}
-	exact, owner := -1, -1 // the first rule, in file order, that gives the team
+	teams := map[string]string{}
 	for _, r := range remotes {
 		for _, key := range r.Keys {
-			covered := false
+			covered, exact, owner := false, "", "" // the first rule of each kind
 			for i, p := range allows {
 				if !p.allows(key) {
 					continue
 				}
 				covered = true
-				best := &exact
 				if p.owner {
-					best = &owner
-				}
-				if *best < 0 || i < *best {
-					*best = i
+					owner = cmp.Or(owner, ruleTeams[i])
+				} else {
+					exact = cmp.Or(exact, ruleTeams[i])
 				}
 			}
 			if !covered {
 				return Decision{Why: NoRule, Remote: r.Name, Key: key}, nil
 			}
+			teams[key] = cmp.Or(recordTeam, exact, owner)
 		}
 	}
-	d := Decision{Allowed: true, Team: recordTeam}
-	switch {
-	case d.Team != "":
-	case exact >= 0:
-		d.Team = teams[exact]
-	default:
-		d.Team = teams[owner]
-	}
-	return d, nil
+	return Decision{Allowed: true, Teams: teams}, nil
 }
 
 // Servers lists every server that allows the repo, in the order of the rules.
@@ -249,7 +246,7 @@ func (f File) Servers(commonDir string, remotes []Remote) ([]Allowance, error) {
 			return nil, err
 		}
 		if d.Allowed {
-			out = append(out, Allowance{r.Server, d.Team})
+			out = append(out, Allowance{r.Server, d.Teams})
 		}
 	}
 	return out, nil

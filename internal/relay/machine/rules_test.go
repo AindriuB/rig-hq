@@ -33,7 +33,7 @@ func decide(t *testing.T, f File, server string, remotes ...Remote) Decision {
 
 func TestRulesEveryKeyOfEveryRemoteMustBeAllowed(t *testing.T) {
 	f := File{V: 1, Rules: []Rule{allow("github.com/me/*", home, "T"), allow("github.com/client/app", work, "W")}}
-	if d := decide(t, f, home, rem("origin", "github.com/me/a", "github.com/me/b")); !d.Allowed || d.Team != "T" {
+	if d := decide(t, f, home, rem("origin", "github.com/me/a", "github.com/me/b")); !d.Allowed || d.Teams["github.com/me/a"] != "T" || d.Teams["github.com/me/b"] != "T" {
 		t.Fatalf("covered repo: %+v", d)
 	}
 	for name, remotes := range map[string][]Remote{
@@ -110,12 +110,78 @@ func TestRulesTwoServersEachWithItsTeam(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := []Allowance{{home, "exact-team"}, {work, "work-team"}}; !reflect.DeepEqual(got, want) {
+	if want := []Allowance{
+		{home, map[string]string{"github.com/me/a": "exact-team"}},
+		{work, map[string]string{"github.com/me/a": "work-team"}},
+	}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %+v, want %+v", got, want)
 	}
 	f.Repos = []Repo{{CommonDir: dir, Server: home, On: true, Team: "record-team"}}
-	if d := decide(t, f, home, rem("origin", "github.com/me/a")); d.Team != "record-team" {
+	if d := decide(t, f, home, rem("origin", "github.com/me/a")); d.Teams["github.com/me/a"] != "record-team" {
 		t.Errorf("record team: %+v", d)
+	}
+}
+
+func TestRulesEachKeyHasTheTeamOfItsOwnRule(t *testing.T) {
+	mine, theirs := allow("github.com/me/*", home, "mine"), allow("github.com/them/*", home, "theirs")
+	exact := allow("github.com/them/app", home, "app")
+	remotes := []Remote{rem("origin", "github.com/me/a"), rem("upstream", "github.com/them/app")}
+	for _, c := range []struct {
+		rules    []Rule
+		upstream string
+	}{
+		{[]Rule{mine, exact}, "app"},
+		{[]Rule{exact, mine}, "app"},
+		{[]Rule{mine, theirs}, "theirs"},
+		{[]Rule{theirs, mine}, "theirs"},
+	} {
+		d := decide(t, File{V: 1, Rules: c.rules}, home, remotes...)
+		want := map[string]string{"github.com/me/a": "mine", "github.com/them/app": c.upstream}
+		if !d.Allowed || !reflect.DeepEqual(d.Teams, want) {
+			t.Errorf("%+v: %+v, want %v", c.rules, d, want)
+		}
+	}
+}
+
+func TestRulesOnlyTheRecordOfThisRepoAndServerApplies(t *testing.T) {
+	f := File{V: 1, Rules: []Rule{allow("github.com/me/*", home, "T")}, Repos: []Repo{
+		{CommonDir: "/repos/y/.git", Repo: "github.com/me/b", Server: home, Team: "other-repo"},
+		{CommonDir: dir, Repo: "github.com/me/a", Server: work, Team: "other-server"},
+	}}
+	d := decide(t, f, home, rem("origin", "github.com/me/a"))
+	if !d.Allowed || d.Teams["github.com/me/a"] != "T" {
+		t.Fatalf("another record applied: %+v", d)
+	}
+}
+
+func TestRulesAllowTurnsOnOnlyItsOwnRepo(t *testing.T) {
+	f := File{V: 1, Repos: []Repo{
+		{CommonDir: dir, Repo: "github.com/me/a", Server: home},
+		{CommonDir: "/repos/y/.git", Repo: "github.com/me/b", Server: home},
+		{CommonDir: dir, Repo: "github.com/me/a", Server: work},
+	}}
+	if err := f.Allow("github.com/me/a", home, "T"); err != nil {
+		t.Fatal(err)
+	}
+	if got := []bool{f.Repos[0].On, f.Repos[1].On, f.Repos[2].On}; !reflect.DeepEqual(got, []bool{true, false, false}) {
+		t.Fatalf("on: %v", got)
+	}
+}
+
+func TestRulesAllowAndRemoveTellServersApart(t *testing.T) {
+	f := File{V: 1}
+	for _, r := range []Rule{allow("github.com/me/*", home, "T"), allow("github.com/me/*", work, "W")} {
+		if err := f.Allow(r.Match, r.Server, r.Team); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := []Rule{allow("github.com/me/*", home, "T"), allow("github.com/me/*", work, "W")}
+	if !reflect.DeepEqual(f.Rules, want) {
+		t.Fatalf("allow: %+v", f.Rules)
+	}
+	found, err := f.Remove(ActionAllow, "github.com/me/*", work)
+	if err != nil || !found || !reflect.DeepEqual(f.Rules, want[:1]) {
+		t.Fatalf("remove: %v %v %+v", found, err, f.Rules)
 	}
 }
 
