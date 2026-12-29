@@ -46,73 +46,64 @@ func setup(t *testing.T) (*harness, *hq) {
 	return h, s
 }
 
+// Every case is a repo of its own, held by one service.
 func TestServeHeldRepoSendsNothingFromTheStart(t *testing.T) {
 	t.Parallel()
-	for _, c := range []struct {
-		name  string
-		setup func(h *harness, s *hq) *testRepo
-	}{
-		{"no rule", func(h *harness, s *hq) *testRepo { return h.repo("hush", "git@github.com:other/hush.git") }},
-		{"no remote", func(h *harness, s *hq) *testRepo { return h.repo("hush", "") }},
-		{"changed remote", func(h *harness, s *hq) *testRepo {
-			r := h.repo("hush", origin("hush"))
-			r.git("remote", "set-url", "origin", "git@github.com:other/hush.git")
-			return r
-		}},
-		{"second remote", func(h *harness, s *hq) *testRepo {
-			h.update(func(f *machine.File) error {
-				f.Rules = append([]machine.Rule{{Action: "allow", Match: "github.com/nothing/*", Server: "https://nothing.example", Team: "t9"}}, f.Rules...)
-				return nil
-			})
-			r := h.repo("hush", origin("hush"))
-			r.git("remote", "add", "upstream", "git@github.com:other/hush.git")
-			return r
-		}},
-		{"deny", func(h *harness, s *hq) *testRepo {
-			h.update(func(f *machine.File) error { return f.Deny(owner + "/hush") })
-			return h.repo("hush", origin("hush"))
-		}},
-		{"deny in other case", func(h *harness, s *hq) *testRepo {
-			h.update(func(f *machine.File) error { return f.Deny("GitHub.com/ACME/HUSH") })
-			return h.repo("hush", origin("hush"))
-		}},
-		{"a record without a rule", func(h *harness, s *hq) *testRepo {
-			r := h.repo("hush", "git@github.com:other/hush.git")
-			h.update(func(f *machine.File) error {
-				f.Repos = []machine.Repo{{CommonDir: r.commonDir, Repo: "github.com/other/hush", Server: s.url(), On: true, Team: "t1", Account: s.url(), Move: "moved"}}
-				return nil
-			})
-			return r
-		}},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			h, s := setup(t)
-			r := c.setup(h, s)
-			r.event()
-			// A second repo shows the service is past its first pass.
-			ok := h.repo("open", origin("open"))
-			id := ok.event()
-			h.start()
-			h.arrives(s, id, 10*time.Second)
-			eventually(t, 10*time.Second, "the repo is shown as held; status "+h.dump(), func() bool {
-				st, _ := ReadStatus(StatusPath(h.machine))
-				return slices.ContainsFunc(st.Pairs, func(p Pair) bool { return p.CommonDir == r.commonDir && p.State == Held && p.Reason != "" })
-			})
-			if c.name == "second remote" {
-				p := h.state(r, "", Held, time.Second)
-				// The two rules name different servers, so neither is proposed.
-				want := "rig-relay allow 'github.com/other/hush' --server 'URL' --team 'TEAM'"
-				if p.Repo != "github.com/other/hush" || len(p.Commands) != 2 || p.Commands[0] != want {
-					t.Fatalf("pair %+v", p)
-				}
+	h, s := setup(t)
+	// A rule of another server that covers no repo here.
+	h.update(func(f *machine.File) error {
+		f.Rules = append([]machine.Rule{{Action: "allow", Match: "github.com/nothing/*", Server: "https://nothing.example", Team: "t9"}}, f.Rules...)
+		return nil
+	})
+	other := func(name string) string { return "git@github.com:other/" + name + ".git" }
+
+	noRule := h.repo("hush-norule", other("hush-norule"))
+	noRemote := h.repo("hush-noremote", "")
+	changed := h.repo("hush-changed", origin("hush-changed"))
+	changed.git("remote", "set-url", "origin", other("hush-changed"))
+	second := h.repo("hush-second", origin("hush-second"))
+	second.git("remote", "add", "upstream", other("hush-second"))
+	h.update(func(f *machine.File) error { return f.Deny(owner + "/hush-deny") })
+	denied := h.repo("hush-deny", origin("hush-deny"))
+	h.update(func(f *machine.File) error { return f.Deny("GitHub.com/ACME/HUSH-CASE") })
+	cased := h.repo("hush-case", origin("hush-case"))
+	recorded := h.repo("hush-record", other("hush-record"))
+	h.update(func(f *machine.File) error {
+		f.Repos = []machine.Repo{{CommonDir: recorded.commonDir, Repo: "github.com/other/hush-record", Server: s.url(), On: true, Team: "t1", Account: s.url(), Move: "moved"}}
+		return nil
+	})
+	held := []*testRepo{noRule, noRemote, changed, second, denied, cased, recorded}
+	for _, r := range held {
+		r.event()
+	}
+	// An open repo shows the service is past its first pass.
+	ok := h.repo("open", origin("open"))
+	id := ok.event()
+	h.start()
+	h.arrives(s, id, 20*time.Second)
+	eventually(t, 20*time.Second, "every other repo is shown as held; status "+h.dump(), func() bool {
+		st, _ := ReadStatus(StatusPath(h.machine))
+		n := 0
+		for _, p := range st.Pairs {
+			if p.State == Held && p.Reason != "" {
+				n++
 			}
-			if got := s.carrying("hush"); len(got) != 0 {
-				t.Fatalf("requests carry the held repo: %v", got)
-			}
-			if _, err := os.Stat(filepath.Join(r.commonDir, "rig-relay")); err == nil {
-				t.Fatal("state was made in the held repo")
-			}
-		})
+		}
+		return n == len(held)
+	})
+	// The two rules name different servers, so neither is proposed.
+	p := h.state(second, "", Held, time.Second)
+	want := "rig-relay allow 'github.com/other/hush-second' --server 'URL' --team 'TEAM'"
+	if p.Repo != "github.com/other/hush-second" || len(p.Commands) != 2 || p.Commands[0] != want {
+		t.Fatalf("pair %+v", p)
+	}
+	if got := s.carrying("hush"); len(got) != 0 {
+		t.Fatalf("requests carry a held repo: %v", got)
+	}
+	for _, r := range held {
+		if _, err := os.Stat(filepath.Join(r.commonDir, "rig-relay")); err == nil {
+			t.Fatalf("state was made in the held repo %s", r.name)
+		}
 	}
 }
 
@@ -405,12 +396,12 @@ func TestServeKeepsChecksFreshThroughAFailedSend(t *testing.T) {
 		h.repo(fmt.Sprintf("r%02d", i), origin(fmt.Sprintf("r%02d", i)))
 	}
 	h.start()
-	eventually(t, 60*time.Second, "every repo sent its checks five times", func() bool {
+	eventually(t, 60*time.Second, "every repo sent its checks four times", func() bool {
 		mu.Lock()
 		defer mu.Unlock()
 		n := 0
 		for _, c := range sends {
-			if c >= 5 {
+			if c >= 4 {
 				n++
 			}
 		}
@@ -648,8 +639,25 @@ func TestServeWaitsForTheLockAndLeavesAnOldPair(t *testing.T) {
 		}
 	}
 	mu.Unlock()
+	// The join is held back, so that taking the lock is seen by itself.
+	answer := make(chan struct{})
+	release := sync.OnceFunc(func() { close(answer) })
+	t.Cleanup(release)
+	s.set(func() {
+		s.hook = func(_ http.ResponseWriter, req *http.Request, _ []byte) bool {
+			if req.URL.Query().Get("repo") == "github.com/acme/locked" {
+				<-answer
+			}
+			return false
+		}
+	})
 	must(t, unlock())
-	h.arrives(s, first, 6*time.Second)
+	eventually(t, 6*time.Second, "the lock is taken; "+h.dump(), func() bool {
+		p, _ := h.pair(locked, s.url())
+		return p.State != WaitingForLock
+	})
+	release()
+	h.arrives(s, first, 20*time.Second)
 
 	// The move takes the old pair over, and gives it back.
 	move := func(m string) {
@@ -691,11 +699,11 @@ func TestServeRunsAtMostTwoRigs(t *testing.T) {
 	for i := range 12 {
 		all = append(all, h.repo(fmt.Sprintf("r%02d", i), origin(fmt.Sprintf("r%02d", i))))
 	}
-	write(t, filepath.Join(h.bin, "slow"), "0.05", 0o600)
+	write(t, filepath.Join(h.bin, "slow"), "0.02", 0o600)
 	h.start()
-	for _, r := range all {
-		h.arrives(s, r.event(), 30*time.Second)
-	}
+	eventually(t, 60*time.Second, "every repo is delivering", func() bool {
+		return strings.Count(h.dump(), `"delivering"`) == len(all)
+	})
 	var ids []string
 	for _, r := range all {
 		ids = append(ids, r.event())

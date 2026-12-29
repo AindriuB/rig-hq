@@ -316,6 +316,9 @@ func (p *pair) attempt(ctx context.Context) (locked bool) {
 			log.Error("release lock", "err", err)
 		}
 	}()
+	if p.status().State == WaitingForLock {
+		p.set(Retrying, "starting")
+	}
 	cloneID, err := dir.CloneID()
 	if err != nil {
 		fail(err)
