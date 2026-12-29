@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -235,11 +236,31 @@ type Source struct {
 	Log *slog.Logger
 	// failing is true while the last save attempt failed.
 	failing bool
+
+	// Load and RenewLock share the login with other processes; see shared.go.
+	// Set them, and the waits below, before first use.
+	Load      func(context.Context) (Tokens, error)
+	RenewLock func(context.Context) (release func(), err error)
+	// LockWait limits the wait for the lock; 0 waits as long as the context.
+	LockWait time.Duration
+	// RefusedWait, RetryEvery and WarnAfter default to 3 s, 5 s and 10 s.
+	RefusedWait, RetryEvery, WarnAfter time.Duration
+
+	// base is the login last read from or written to the store.
+	base       Tokens
+	release    func()
+	stopRetry  chan struct{}
+	unlockable bool
+
+	// held is the login to hand out while the background save runs, which
+	// keeps sem for as long as the store takes. mu guards it.
+	mu   sync.Mutex
+	held Tokens
 }
 
 // NewSource wraps t. persist receives every refreshed token set before it is used.
 func NewSource(cfg Config, t Tokens, persist func(context.Context, Tokens) error) *Source {
-	return &Source{cfg: cfg, t: t, persist: persist, sem: make(chan struct{}, 1)}
+	return &Source{cfg: cfg, t: t, base: t, persist: persist, sem: make(chan struct{}, 1)}
 }
 
 // lock takes the source lock, or gives up when ctx ends first.
@@ -252,20 +273,40 @@ func (s *Source) lock(ctx context.Context) error {
 	}
 }
 
-func (s *Source) unlock() { <-s.sem }
+func (s *Source) unlock() {
+	s.mu.Lock()
+	s.held = Tokens{}
+	if s.stopRetry != nil {
+		s.held = s.t
+	}
+	s.mu.Unlock()
+	<-s.sem
+}
+
+// unsaved returns the held login's access token, while it is valid.
+func (s *Source) unsaved() (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.held.Access, s.held.valid()
+}
 
 // Token returns the access token, refreshing first when under 30 s remain.
 func (s *Source) Token(ctx context.Context) (string, error) {
+	if tok, ok := s.unsaved(); ok {
+		return tok, nil
+	}
 	if err := s.lock(ctx); err != nil {
 		return "", err
 	}
 	defer s.unlock()
-	if s.t.Access != "" && (s.t.Expiry.IsZero() || time.Until(s.t.Expiry) > refreshWindow) {
-		s.saveLocked(ctx)
+	if s.t.valid() {
+		if s.stopRetry == nil {
+			_ = s.saveLocked(ctx) // a replaced login stops the next renewal
+		}
 		return s.t.Access, nil
 	}
-	if err := s.refreshLocked(ctx); err != nil {
-		return "", err
+	if err := s.renewLocked(ctx); err != nil {
+		return "", s.hide(err)
 	}
 	return s.t.Access, nil
 }
@@ -278,59 +319,100 @@ func (s *Source) Refresh(ctx context.Context) error {
 	}
 	defer s.unlock()
 	if s.gen.Load() != gen {
-		s.saveLocked(ctx)
+		_ = s.saveLocked(ctx)
 		return nil
 	}
-	return s.refreshLocked(ctx)
+	if err := s.renewLocked(ctx); err != nil {
+		return s.hide(err)
+	}
+	return nil
 }
 
-// Flush saves unsaved tokens, if any, and returns the save error.
+// Flush saves unsaved tokens, if any, and returns the save error. It ends the
+// background save and releases the renewal lock, saved or not.
 func (s *Source) Flush(ctx context.Context) error {
 	if err := s.lock(ctx); err != nil {
 		return err
 	}
 	defer s.unlock()
-	return s.persistLocked(ctx)
+	err := s.persistLocked(ctx)
+	s.settle()
+	if errors.Is(err, ErrLoginReplaced) {
+		return nil
+	}
+	return err
 }
 
 // saveLocked tries to save pending tokens. A failure never reaches the caller:
-// the tokens stay pending and the save is retried on the next call.
-func (s *Source) saveLocked(ctx context.Context) {
-	if !s.dirty {
-		return
+// the tokens stay pending and the save is retried. The one error returned is
+// ErrLoginReplaced, when the pending tokens were dropped.
+func (s *Source) saveLocked(ctx context.Context) error {
+	if !s.dirty || !s.holdForSave(ctx) {
+		return nil
 	}
 	err := s.persistLocked(ctx)
 	switch {
-	case err != nil && !s.failing:
-		s.failing = true
-		if s.Log != nil {
-			s.Log.Warn("cannot save refreshed tokens; will retry", "err", err)
-		}
-	case err == nil && s.failing:
+	case errors.Is(err, ErrLoginReplaced):
+		s.warn("discarding the renewed tokens", "err", err)
 		s.failing = false
-		if s.Log != nil {
+		s.settle()
+		return err
+	case err != nil:
+		if !s.failing {
+			s.failing = true
+			s.warn("cannot save refreshed tokens; will retry", "err", err)
+		}
+		s.startRetry()
+	default:
+		if s.failing && s.Log != nil {
 			s.Log.Info("saved refreshed tokens")
 		}
+		s.failing = false
+		s.settle()
 	}
+	return nil
 }
 
 func (s *Source) refreshLocked(ctx context.Context) error {
 	if s.t.Refresh == "" {
 		return ErrNoRefreshToken
 	}
+	// Shared, a token request and its save outlive the caller: stopping between
+	// them loses the login for every process.
+	shared := s.Load != nil
 	if s.ep == nil {
-		ep, err := discover(ctx, s.cfg)
+		dctx := ctx
+		if shared {
+			var cancel context.CancelFunc
+			dctx, cancel = context.WithTimeout(ctx, discoverTimeout)
+			defer cancel()
+		}
+		ep, err := discover(dctx, s.cfg)
 		if err != nil {
 			return err
 		}
 		s.ep = &ep
 	}
-	tr, err := post(ctx, s.cfg, s.ep.TokenURL, url.Values{
+	rctx := ctx
+	if shared {
+		var cancel context.CancelFunc
+		rctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), tokenTimeout)
+		defer cancel()
+	}
+	tr, err := post(rctx, s.cfg, s.ep.TokenURL, url.Values{
 		"grant_type":    {"refresh_token"},
 		"refresh_token": {s.t.Refresh},
 		"client_id":     {s.cfg.ClientID},
 	})
 	if err != nil {
+		switch {
+		case !shared:
+			return err
+		case ctx.Err() != nil:
+			return ctx.Err()
+		case rctx.Err() != nil:
+			return fmt.Errorf("oidcdev: token request: %w: %w", ErrIssuerUnreachable, err)
+		}
 		return err
 	}
 	switch tr.Error {
@@ -344,8 +426,7 @@ func (s *Source) refreshLocked(ctx context.Context) error {
 	s.t = nt
 	s.gen.Add(1)
 	s.dirty = true
-	s.saveLocked(ctx)
-	return nil
+	return s.saveLocked(ctx)
 }
 
 // persistLocked persists pending refreshed tokens; on failure they stay pending.
@@ -353,11 +434,26 @@ func (s *Source) persistLocked(ctx context.Context) error {
 	if !s.dirty {
 		return nil
 	}
+	if s.Load != nil {
+		stored, err := s.load(context.WithoutCancel(ctx))
+		switch {
+		case errors.Is(err, ErrLoginReplaced):
+			s.dirty = false
+			return err
+		case err == nil && s.newer(stored) && !same(stored, s.t):
+			s.adopt(stored) // written without the lock: it wins
+			return nil
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), saveTimeout)
+		defer cancel()
+	}
 	if s.persist != nil {
 		if err := s.persist(ctx, s.t); err != nil {
 			return fmt.Errorf("oidcdev: persist refreshed tokens: %w", err)
 		}
 	}
+	s.base = s.t
 	s.dirty = false
 	return nil
 }

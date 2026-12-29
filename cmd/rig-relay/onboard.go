@@ -564,6 +564,7 @@ func installCmd(ctx context.Context, args []string, getenv func(string) string, 
 			f.Cred = onboard.CredRejected
 			return finish("")
 		}
+		limitLockWait(tokens)
 	}
 	defer flushTokens(flush, log)
 	hq = hqClient(cfg.Server, tokens.Token)
@@ -874,6 +875,7 @@ func statusCmd(ctx context.Context, args []string, getenv func(string) string, s
 		f.Cred = onboard.CredRejected
 		return out("")
 	}
+	limitLockWait(tokens)
 	hq := hqClient(cfg.Server, tokens.Token)
 	me, err := hq.Me(ctx, repoKey)
 	flushTokens(flush, log)

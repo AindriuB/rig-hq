@@ -309,18 +309,34 @@ func readCredential(ctx context.Context, st secret.Store, account string) (crede
 	return cred, nil
 }
 
+// Waits of the relay, which tests shorten; 0 keeps the default.
+var (
+	refusedWait, warnWait, workflowCheckEvery time.Duration
+	// onboardLockWait is how long install and status wait for the renewal lock.
+	onboardLockWait = 30 * time.Second
+)
+
+// limitLockWait keeps install and status from waiting on a stuck holder.
+func limitLockWait(tokens client.TokenSource) {
+	if s, ok := tokens.(*oidcdev.Source); ok {
+		s.LockWait = onboardLockWait
+	}
+}
+
 // tokenSource turns a stored credential into a token source; flush saves a
-// refreshed OIDC token back under account and is nil for a bearer token.
+// refreshed OIDC token back under account and is nil for a bearer token. An
+// OIDC login is renewed in turn with the other processes that use it.
 func tokenSource(st secret.Store, account string, cred credential, log *slog.Logger) (client.TokenSource, func(context.Context) error, error) {
 	switch cred.Kind {
 	case "bearer":
 		return staticToken(cred.Token), nil, nil
 	case "oidc":
+		last := cred // the credential last read from the store
 		src := oidcdev.NewSource(
 			oidcdev.Config{Issuer: cred.Issuer, ClientID: cred.ClientID, Scopes: cred.Scopes},
 			oidcdev.Tokens{Access: cred.Access, Refresh: cred.Refresh, Expiry: cred.Expiry},
 			func(ctx context.Context, t oidcdev.Tokens) error {
-				n := cred
+				n := last
 				n.Access, n.Refresh, n.Expiry = t.Access, t.Refresh, t.Expiry
 				b, err := json.Marshal(n)
 				if err != nil {
@@ -328,6 +344,19 @@ func tokenSource(st secret.Store, account string, cred credential, log *slog.Log
 				}
 				return st.Set(ctx, account, string(b))
 			})
+		src.Load = func(ctx context.Context) (oidcdev.Tokens, error) {
+			c, err := readCredential(ctx, st, account)
+			if err != nil {
+				return oidcdev.Tokens{}, err
+			}
+			if c.Kind != cred.Kind || c.Issuer != cred.Issuer || c.ClientID != cred.ClientID {
+				return oidcdev.Tokens{}, oidcdev.ErrLoginReplaced
+			}
+			last = c
+			return oidcdev.Tokens{Access: c.Access, Refresh: c.Refresh, Expiry: c.Expiry}, nil
+		}
+		src.RenewLock = func(ctx context.Context) (func(), error) { return secret.RenewLock(ctx, st, account) }
+		src.RefusedWait, src.WarnAfter = refusedWait, warnWait
 		src.Log = log
 		return src, src.Flush, nil
 	}
@@ -478,8 +507,9 @@ func runRelay(ctx context.Context, p relayRun) int {
 
 	retried := false
 	loop := &relay.Loop{
-		State:   dir,
-		Scanner: runner,
+		CheckEvery: workflowCheckEvery,
+		State:      dir,
+		Scanner:    runner,
 		Poster: &client.Client{
 			BaseURL:   cfg.Server,
 			HTTP:      &http.Client{Timeout: 2 * time.Minute},

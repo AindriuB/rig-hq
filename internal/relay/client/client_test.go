@@ -584,3 +584,70 @@ func TestNearLimitDefinitionUnescaped(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+type failingSource struct{ err error }
+
+func (f failingSource) Token(context.Context) (string, error) { return "", f.err }
+
+func TestSharedLoginTokenErrorCarriesItsCause(t *testing.T) {
+	why := errors.New("issuer said invalid_grant")
+	_, err := newClient("http://127.0.0.1:1", failingSource{why}).Post(ctx, src, nil)
+	if !errors.Is(err, why) || err.Error() != "relay ingest unauthorized: no token available" {
+		t.Fatalf("token: %v (cause %v)", err, errors.Unwrap(err))
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		problem(w, 401, "UNAUTHENTICATED", nil)
+	}))
+	defer srv.Close()
+	_, err = newClient(srv.URL, &failingRefresh{tokens{sentinel}, why}).Post(ctx, src, nil)
+	if !errors.Is(err, why) || err.Error() != "relay ingest unauthorized: status 401 UNAUTHENTICATED: token refresh failed" {
+		t.Fatalf("refresh: %v (cause %v)", err, errors.Unwrap(err))
+	}
+}
+
+type failingRefresh struct {
+	tokens
+	err error
+}
+
+func (f *failingRefresh) Refresh(context.Context) error { return f.err }
+
+func TestSharedLoginServerCannotEchoToken(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		problem(w, 500, "BAD_"+sentinel, map[string]any{"detail": "you sent " + r.Header.Get("Authorization")})
+	}))
+	defer srv.Close()
+	_, err := newClient(srv.URL, &tokens{sentinel}).Post(ctx, src, nil)
+	var e *client.Error
+	if !errors.As(err, &e) || e.Code != "BAD_[redacted]" || strings.Contains(err.Error(), sentinel) {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+// waitingSource gets no token before the context ends, as one waiting for a
+// renewal lock does.
+type waitingSource struct {
+	why       error
+	refreshes int
+}
+
+func (w *waitingSource) Token(ctx context.Context) (string, error) {
+	<-ctx.Done()
+	return "", w.why
+}
+
+func (w *waitingSource) Refresh(ctx context.Context) error {
+	w.refreshes++
+	return ctx.Err()
+}
+
+func TestSharedLoginEndedContextKeepsTheFirstCause(t *testing.T) {
+	src := &waitingSource{why: errors.New("waiting for another process")}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	_, err := newClient("http://127.0.0.1:0", src).Post(ctx, client.Source{}, nil)
+	if !errors.Is(err, src.why) || src.refreshes != 0 {
+		t.Fatalf("err %v, cause %v, refreshes %d", err, errors.Unwrap(err), src.refreshes)
+	}
+}
