@@ -130,6 +130,23 @@ func TestOldServiceRefusesAPlistSettingInstallDoesNotWrite(t *testing.T) {
 			b.refused(t, c.reasons...)
 		})
 	}
+	for name, c := range map[string]struct{ old, new, reason string }{
+		"KeepAlive after success": {"\t<key>RunAtLoad</key>", "\t<key>KeepAlive</key><dict><key>SuccessfulExit</key><true/></dict>\n\t<key>RunAtLoad</key>", "its KeepAlive" + notAs},
+		"variables not a list":    {"<key>EnvironmentVariables</key>\n\t<dict>\n\t\t<key>PATH</key>\n\t\t<string>/usr/bin:/bin</string>\n\t</dict>", "<key>EnvironmentVariables</key><true/>", "its EnvironmentVariables" + notAs},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := newBox(t, "darwin")
+			write(t, b.file("x"), strings.Replace(plist("x", strings.Fields(relayA), nil, ""), c.old, c.new, 1), 0o644)
+			b.refused(t, c.reason)
+		})
+	}
+	// Refused, and the program it names is still what gives the pair.
+	t.Run("Program beside another name", func(t *testing.T) {
+		b := newBox(t, "darwin")
+		argv := append([]string{"relay"}, strings.Fields(relayA)[1:]...)
+		write(t, b.file("x"), plist("x", argv, nil, "<key>Program</key><string>/opt/bin/rig-relay</string>"), 0o644)
+		b.refused(t, "it has Program"+noWrite)
+	})
 	t.Run("RunAtLoad false alone", func(t *testing.T) {
 		b := newBox(t, "darwin")
 		write(t, b.file("x"), strings.Replace(plist("x", strings.Fields(relayA), nil, ""), "<true/>", "<false/>", 1), 0o644)
@@ -158,33 +175,35 @@ const timerUnitText = "[Unit]\nDescription=x\n\n[Timer]\nOnBootSec=1min\nOnUnitA
 func TestOldServiceRefusesAUnitSettingInstallDoesNotWrite(t *testing.T) {
 	// old is replaced by new in service.
 	for name, c := range map[string]struct{ old, new, reason string }{
-		"Also":               {"[Install]\n", "[Install]\nAlso=y.service\n", "[Install] Also" + noWrite},
-		"Alias":              {"[Install]\n", "[Install]\nAlias=y.service\n", "[Install] Alias" + noWrite},
-		"another directive":  {"[Service]\n", "[Service]\nNice=10\n", "[Service] Nice" + noWrite},
-		"in another section": {"[Service]\n", "[X-Mine]\nA=b\n[Service]\n", "[X-Mine] A" + noWrite},
-		"environment file":   {"[Service]\n", "[Service]\nEnvironmentFile=-/etc/x\n", "[Service] EnvironmentFile" + noWrite},
-		"passed environment": {"[Service]\n", "[Service]\nPassEnvironment=RIGHQ_RELAY_SERVER\n", "[Service] PassEnvironment" + noWrite},
-		"working folder":     {"[Service]\n", "[Service]\nWorkingDirectory=\n", "[Service] WorkingDirectory" + noWrite},
-		"Restart":            {"on-failure", "always", "[Service] Restart" + notAs},
-		"RestartSec":         {"=30", "=5", "[Service] RestartSec" + notAs},
-		"written twice":      {"[Service]\n", "[Service]\nRestartSec=30\n", "it has [Service] RestartSec twice"},
-		"a reset":            {"[Service]\n", "[Service]\nExecStart=\n", "it has [Service] ExecStart twice"},
-		"a variable":         {"\"PATH=/usr/bin\"", "\"PATH=/usr/bin\" A=b", "it sets the variable A"},
-		"not an assignment":  {"\"PATH=/usr/bin\"", "junk", "[Service] Environment" + notAs},
-		"no variables":       {"\"PATH=/usr/bin\"", "", "[Service] Environment" + notAs},
-		"continued":          {"Description=x", "Description=x \\", "line 2 is continued with a backslash"},
-		"continued, a space": {"Description=x", "Description=x \\ ", "line 2 is continued with a backslash"},
-		"continued, two":     {"Description=x", "Description=x \\\\", "line 2 is continued with a backslash"},
-		"a specifier":        {"Description=x", "Description=%h", "it uses a % specifier"},
-		"not a setting":      {"Description=x", "Description=x\njunk", "line 3 is not a setting"},
-		"a carriage return":  {"Description=x", "Description=x\r", "it has a control character"},
-		"wanted by nothing":  {"WantedBy=default.target\n", "", "it has no [Install] WantedBy=default.target"},
-		"oneshot, no timer":  {"[Service]\n", "[Service]\nType=oneshot\n", "[Service] Type, which rig-relay install writes only with a timer"},
-		"another type":       {"[Service]\n", "[Service]\nType=simple\n", "[Service] Type" + notAs},
-		"a second command":   {"ExecStart=" + relayA, "ExecStart=" + relayA + " ; /bin/true", "[Service] ExecStart has several commands"},
-		"a variable run":     {"ExecStart=" + relayA, "ExecStart=" + relayA + " $X", "[Service] ExecStart uses a variable"},
-		"an unclosed quote":  {"[Service]\n", "[Service]\nEnvironment=\"A=b\n", "line 5 cannot be read or parsed"},
-		"an earlier command": {"[Service]\n", "[Service]\nExecStartPre=/bin/true\n", "[Service] ExecStartPre" + noWrite},
+		"Also":                      {"[Install]\n", "[Install]\nAlso=y.service\n", "[Install] Also" + noWrite},
+		"Alias":                     {"[Install]\n", "[Install]\nAlias=y.service\n", "[Install] Alias" + noWrite},
+		"another directive":         {"[Service]\n", "[Service]\nNice=10\n", "[Service] Nice" + noWrite},
+		"in another section":        {"[Service]\n", "[X-Mine]\nA=b\n[Service]\n", "[X-Mine] A" + noWrite},
+		"environment file":          {"[Service]\n", "[Service]\nEnvironmentFile=-/etc/x\n", "[Service] EnvironmentFile" + noWrite},
+		"passed environment":        {"[Service]\n", "[Service]\nPassEnvironment=RIGHQ_RELAY_SERVER\n", "[Service] PassEnvironment" + noWrite},
+		"working folder":            {"[Service]\n", "[Service]\nWorkingDirectory=\n", "[Service] WorkingDirectory" + noWrite},
+		"Restart":                   {"on-failure", "always", "[Service] Restart" + notAs},
+		"RestartSec":                {"=30", "=5", "[Service] RestartSec" + notAs},
+		"written twice":             {"[Service]\n", "[Service]\nRestartSec=30\n", "it has [Service] RestartSec twice"},
+		"a reset":                   {"[Service]\n", "[Service]\nExecStart=\n", "it has [Service] ExecStart twice"},
+		"a variable":                {"\"PATH=/usr/bin\"", "\"PATH=/usr/bin\" A=b", "it sets the variable A"},
+		"not an assignment":         {"\"PATH=/usr/bin\"", "junk", "[Service] Environment" + notAs},
+		"no variables":              {"\"PATH=/usr/bin\"", "", "[Service] Environment" + notAs},
+		"continued":                 {"Description=x", "Description=x \\", "line 2 is continued with a backslash"},
+		"continued, a space":        {"Description=x", "Description=x \\ ", "line 2 is continued with a backslash"},
+		"continued, two":            {"Description=x", "Description=x \\\\", "line 2 is continued with a backslash"},
+		"a specifier":               {"Description=x", "Description=%h", "it uses a % specifier"},
+		"not a setting":             {"Description=x", "Description=x\njunk", "line 3 is not a setting"},
+		"a carriage return":         {"Description=x", "Description=x\r", "it has a control character"},
+		"wanted by nothing":         {"WantedBy=default.target\n", "", "it has no [Install] WantedBy=default.target"},
+		"oneshot, no timer":         {"[Service]\n", "[Service]\nType=oneshot\n", "[Service] Type, which rig-relay install writes only with a timer"},
+		"another type":              {"[Service]\n", "[Service]\nType=simple\n", "[Service] Type" + notAs},
+		"two that are no variables": {"\"PATH=/usr/bin\"", "junk more", "[Service] Environment" + notAs},
+		"wanted elsewhere":          {"WantedBy=default.target", "WantedBy=multi-user.target", "[Install] WantedBy" + notAs},
+		"a second command":          {"ExecStart=" + relayA, "ExecStart=" + relayA + " ; /bin/true", "[Service] ExecStart has several commands"},
+		"a variable run":            {"ExecStart=" + relayA, "ExecStart=" + relayA + " $X", "[Service] ExecStart uses a variable"},
+		"an unclosed quote":         {"[Service]\n", "[Service]\nEnvironment=\"A=b\n", "line 5 cannot be read or parsed"},
+		"an earlier command":        {"[Service]\n", "[Service]\nExecStartPre=/bin/true\n", "[Service] ExecStartPre" + noWrite},
 	} {
 		t.Run(name, func(t *testing.T) {
 			b := newBox(t, "linux")
@@ -195,6 +214,7 @@ func TestOldServiceRefusesAUnitSettingInstallDoesNotWrite(t *testing.T) {
 				"another type":      "writes only with a timer",
 				"an unclosed quote": "it has [Service] Environment twice",
 				"a variable run":    "not a flag",
+				"wanted elsewhere":  "it has no [Install] WantedBy=default.target",
 			}[name]; also != "" {
 				reasons = append(reasons, also)
 			}
@@ -235,6 +255,7 @@ func TestOldServiceRefusesATimerInstallDoesNotWrite(t *testing.T) {
 		"wanted elsewhere":   {oneshot, "[Install]\nWantedBy=default.target\n", []string{"in its timer, its [Install] WantedBy" + notAs}},
 		"continued":          {oneshot, "[Unit]\nDescription=a \\\n", []string{"in its timer, line 2 is continued with a backslash"}},
 		"a restart":          {oneshot + "Restart=on-failure\n", timerUnitText, []string{"[Service] Restart, which rig-relay install does not write with a timer"}},
+		"a restart delay":    {oneshot + "RestartSec=30\n", timerUnitText, []string{"[Service] RestartSec, which rig-relay install does not write with a timer"}},
 		"installed itself":   {oneshot + "[Install]\nWantedBy=default.target\n", timerUnitText, []string{"[Install] WantedBy, which rig-relay install does not write with a timer"}},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -311,6 +332,33 @@ func TestOldServiceAnotherProgramInAPlainUnit(t *testing.T) {
 	write(t, b.file("y"), "[Service]\nType=oneshot\nExecStart=/usr/bin/truncate -s0 /h/rig-relay/x.log\n", 0o644)
 	if got := b.find(t, nil); len(got) != 0 {
 		t.Errorf("%+v", got)
+	}
+}
+
+// A pair with a half that is not read is not all the service sends.
+func TestOldServiceHalfAPairIsNotComplete(t *testing.T) {
+	for _, goos := range platforms {
+		for name, argv := range map[string][]string{
+			"no repo":   {"/opt/bin/rig-relay", "run", "--server", hq},
+			"no server": {"/opt/bin/rig-relay", "run", "--repo", "/src/a"},
+		} {
+			t.Run(goos+" "+name, func(t *testing.T) {
+				b := newBox(t, goos)
+				b.put(t, svc{name: "x", argv: argv})
+				if s := b.one(t); s.Understood() || !s.Partial || len(s.Pairs) != 1 {
+					t.Errorf("%q %q partial %v", s.Problems, s.Pairs, s.Partial)
+				}
+			})
+		}
+	}
+}
+
+// Another program given "serve" is not the new service.
+func TestOldServiceAnotherProgramGivenServe(t *testing.T) {
+	b := newBox(t, "linux")
+	write(t, b.file("x"), "[Service]\nNice=1\nExecStart=/usr/bin/proxy serve /h/rig-relay\n", 0o644)
+	if s := b.one(t); s.Understood() {
+		t.Errorf("%+v", s)
 	}
 }
 
