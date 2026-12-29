@@ -3,6 +3,7 @@ package repos
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -51,12 +52,47 @@ func TestReposPathForRig(t *testing.T) {
 	}
 }
 
-// hungGit puts a git that never ends alone first on PATH.
+// fakeGit puts a script named git first on PATH; $real in it is the real git.
+func fakeGit(t *testing.T, body string) {
+	t.Helper()
+	real, err := exec.LookPath("git")
+	must(t, err)
+	bin := t.TempDir()
+	must(t, os.WriteFile(filepath.Join(bin, "git"), []byte("#!/bin/sh\nreal='"+real+"'\n"+body+"\n"), 0o755))
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+// git before 2.36 has no "worktree list -z"; rig supports git 2.31.
+func TestReposPathForRigOnOldGit(t *testing.T) {
+	home := scratch(t)
+	main := initRepo(t, filepath.Join(home, "main"))
+	bare := initRepo(t, filepath.Join(home, "bare.git"), "--bare")
+	fakeGit(t, `for a; do [ "$a" = -z ] && { echo "unknown switch z" >&2; exit 129; }; done
+exec "$real" "$@"`)
+	for common, want := range map[string]string{filepath.Join(main, ".git"): main, bare: bare} {
+		got, err := PathFor(context.Background(), common, "")
+		if err != nil || got != want {
+			t.Errorf("%q %v, want %q", got, err, want)
+		}
+	}
+}
+
+// A git that exits 0 has not failed because a child of it holds the output.
+func TestReposGitThatLeavesAChildSucceeds(t *testing.T) {
+	home := scratch(t)
+	main := initRepo(t, filepath.Join(home, "main"))
+	fakeGit(t, `"$real" "$@" || exit
+sleep 3 &`)
+	got, err := PathFor(context.Background(), filepath.Join(main, ".git"), "")
+	if err != nil || got != main {
+		t.Fatalf("%q %v, want %q", got, err, main)
+	}
+}
+
+// hungGit puts a git that never ends first on PATH.
 func hungGit(t *testing.T, body string) {
 	t.Helper()
-	bin := t.TempDir()
-	must(t, os.WriteFile(filepath.Join(bin, "git"), []byte("#!/bin/sh\n"+body+"\n"), 0o755))
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	fakeGit(t, body)
 	was := gitTimeout
 	gitTimeout = 200 * time.Millisecond
 	t.Cleanup(func() { gitTimeout = was })

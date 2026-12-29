@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -46,6 +47,15 @@ func Scan(ctx context.Context, root, dir string) ([]Repo, error) {
 	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		// Only below the root is what cannot be read passed over.
+		if path == root {
+			if err != nil {
+				return err
+			}
+			if !d.IsDir() {
+				return fmt.Errorf("%s is not a folder", root)
+			}
 		}
 		if err != nil || !d.IsDir() {
 			return nil

@@ -4,6 +4,7 @@ package notice
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os/exec"
 	"runtime"
@@ -20,6 +21,7 @@ func Show(ctx context.Context, title string, lines []string) error {
 	for i, l := range lines {
 		body[i] = clean(l)
 	}
+	text := strings.Join(body, "\n")
 	var name string
 	var args []string
 	switch goos {
@@ -32,14 +34,19 @@ func Show(ctx context.Context, title string, lines []string) error {
 		}
 	case "linux":
 		name = "notify-send"
+		// It decodes backslash escapes in the body, after clean has run.
+		text = strings.ReplaceAll(text, `\`, `\\`)
 	default:
 		return fmt.Errorf("no desktop notices on %s", goos)
 	}
 	// "--" so that text starting with "-" is not read as an option.
-	args = append(args, "--", clean(title), strings.Join(body, "\n"))
+	args = append(args, "--", clean(title), text)
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.WaitDelay = time.Second
-	if out, err := cmd.CombinedOutput(); err != nil {
+	out, err := cmd.CombinedOutput()
+	// Exit 0 means shown, even if a child of the program holds the output.
+	if err != nil &&
+		!(errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState != nil && cmd.ProcessState.Success()) {
 		return fmt.Errorf("%s: %w: %s", name, err, strings.TrimSpace(string(out)))
 	}
 	return nil

@@ -59,13 +59,30 @@ func TestNoticeTextIsPassedAsArguments(t *testing.T) {
 			if len(got[1]) != n || !slices.Equal(got[0][:n-2], got[1][:n-2]) {
 				t.Fatalf("the fixed arguments differ: %q and %q", got[0], got[1])
 			}
-			if got[1][n-2] != clean || got[1][n-1] != clean+"\ntwo" {
+			// notify-send decodes backslash escapes in the body, not the title.
+			body := clean
+			if os_ == "linux" {
+				body = strings.ReplaceAll(clean, `\`, `\\`)
+			}
+			if got[1][n-2] != clean || got[1][n-1] != body+"\ntwo" {
 				t.Fatalf("text: %q", got[1][n-2:])
 			}
 			if got[1][n-3] != "--" {
 				t.Fatalf("the text can be read as an option: %q", got[1])
 			}
 		})
+	}
+}
+
+// A program that exits 0 showed the notice, whatever a child of it holds.
+func TestNoticeProgramThatLeavesAChildSucceeds(t *testing.T) {
+	fake(t, "linux", "notify-send")
+	script := filepath.Join(os.Getenv("PATH"), "notify-send") // PATH is the fake's folder alone
+	if err := os.WriteFile(script, []byte("#!/bin/sh\n/bin/sleep 3 &\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := Show(context.Background(), "t", []string{"l"}); err != nil {
+		t.Fatal(err)
 	}
 }
 

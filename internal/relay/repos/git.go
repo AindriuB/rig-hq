@@ -27,7 +27,9 @@ func git(ctx context.Context, args ...string) (string, error) {
 	})
 	cmd.WaitDelay = time.Second // a child may hold the output after the kill
 	out, err := cmd.Output()
-	if err != nil {
+	// A git that exited 0 did not fail because a child of it holds the output.
+	if err != nil &&
+		!(errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState != nil && cmd.ProcessState.Success()) {
 		var ee *exec.ExitError
 		if errors.As(err, &ee) && len(ee.Stderr) > 0 {
 			err = fmt.Errorf("%w: %s", err, strings.TrimSpace(string(ee.Stderr)))
@@ -44,13 +46,15 @@ func PathFor(ctx context.Context, commonDir, old string) (string, error) {
 	if old != "" && belongs(ctx, old, commonDir) {
 		return old, nil
 	}
-	list, err := git(ctx, "--git-dir="+commonDir, "worktree", "list", "--porcelain", "-z")
+	list, err := git(ctx, "--git-dir="+commonDir, "worktree", "list", "--porcelain")
 	if err != nil {
 		return "", err
 	}
 	// The first entry is the main worktree, or the git directory if there is
 	// none or git cannot tell, as for a submodule.
-	fields := strings.Split(list, "\x00")
+	// Not -z, which git before 2.36 refuses: a path with a newline then fails
+	// the checks below and commonDir is used.
+	fields := strings.Split(list, "\n")
 	first, ok := strings.CutPrefix(fields[0], "worktree ")
 	if !ok || len(fields) > 1 && fields[1] == "bare" {
 		return commonDir, nil

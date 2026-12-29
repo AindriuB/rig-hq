@@ -76,6 +76,20 @@ func TestReposScanFindsReposWithRigRefs(t *testing.T) {
 	}
 }
 
+// A root that cannot be read is not a folder without repos.
+func TestReposScanOfAnUnreadableRootIsAnError(t *testing.T) {
+	home := scratch(t)
+	locked := filepath.Join(home, "locked")
+	must(t, os.Mkdir(locked, 0))
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o700) })
+	file := put(t, filepath.Join(home, "file"), "")
+	for _, root := range []string{locked, file} {
+		if got, err := Scan(context.Background(), root, filepath.Join(home, "scanned")); err == nil {
+			t.Errorf("%s: no error, found %v", root, got)
+		}
+	}
+}
+
 // AC6: the bytes and name are the ones the installed rig writes. A rig older
 // than 1.6.0 writes none, and then only the cases above apply.
 func TestReposScanWritesWhatRigWrites(t *testing.T) {
