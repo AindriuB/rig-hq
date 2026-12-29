@@ -21,6 +21,7 @@ import (
 
 	"github.com/AindriuB/rig-hq/internal/relay"
 	"github.com/AindriuB/rig-hq/internal/relay/client"
+	"github.com/AindriuB/rig-hq/internal/relay/join"
 	"github.com/AindriuB/rig-hq/internal/relay/login"
 	loginpkg "github.com/AindriuB/rig-hq/internal/relay/login"
 	"github.com/AindriuB/rig-hq/internal/relay/machine"
@@ -2886,5 +2887,16 @@ func TestServeNotesAReadThatFailedAsAnAttemptStarts(t *testing.T) {
 				t.Fatalf("not noted: %+v", p.st)
 			}
 		})
+	}
+}
+
+func TestServeAJoinFailureIsTheServersOnlyAtARequest(t *testing.T) {
+	t.Parallel()
+	if !serverFailed(&join.StepError{Step: "service token", Err: errors.New("HQ answered 500")}) {
+		t.Error("a failed request is not the server's")
+	}
+	// The token was minted and could not be saved here.
+	if serverFailed(errors.New("store service token: read-only file system")) {
+		t.Error("a local fault is the server's")
 	}
 }
