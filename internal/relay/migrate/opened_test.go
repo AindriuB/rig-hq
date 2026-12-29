@@ -312,7 +312,7 @@ func TestOldServiceNamedButNotReadIsReturned(t *testing.T) {
 		"the name of another program": "ExecStartPost=@/h/relay rig-relay run",
 		"a variable":                  "ExecStartPost=/bin/sh -c '$CMD'",
 		"a second such start":         "ExecStart=@/h/relay rig-relay run",
-		"a second variable start":     "ExecStart=/bin/sh -c '$CMD'",
+		"a second variable start":     "ExecStart=/bin/sh -c '$$CMD'",
 	} {
 		t.Run("beside a relay, "+name, func(t *testing.T) {
 			b := newBox(t, "linux")
