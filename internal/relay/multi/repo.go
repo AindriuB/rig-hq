@@ -1,0 +1,382 @@
+package multi
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/AindriuB/rig-hq/internal/relay"
+	"github.com/AindriuB/rig-hq/internal/relay/machine"
+	"github.com/AindriuB/rig-hq/internal/relay/repos"
+	"github.com/AindriuB/rig-hq/internal/relay/source"
+)
+
+// worker watches one repository and runs a pair for each server it may be sent
+// to. Only its own goroutine reads the repository, so a stuck git stops no other.
+type worker struct {
+	s      *server
+	dir    string // the git directory as rig or machine.json names it
+	cancel context.CancelFunc
+	kick   chan struct{}
+	shared *relay.SharedCheck // the checks of the repo, for all its servers
+
+	mu        sync.Mutex
+	listed    bool // rig records it; a repo only in machine.json joins no new server
+	temporary bool
+	common    string
+	static    []Pair // entries with no running pair
+	pairs     map[string]*pair
+	evaluated bool
+
+	wg     sync.WaitGroup
+	failed bool // the last read of the repo failed
+}
+
+// snapshot is the worker's status entries and whether the repo has been read.
+func (w *worker) snapshot() (entries []Pair, common string, evaluated bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	entries = slices.Clone(w.static)
+	for _, p := range w.pairs {
+		entries = append(entries, p.status())
+	}
+	slices.SortFunc(entries, func(a, b Pair) int { return strings.Compare(a.Server, b.Server) })
+	return entries, w.common, w.evaluated
+}
+
+func (w *worker) kickPairs() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, p := range w.pairs {
+		p.wake()
+	}
+}
+
+func (w *worker) run(ctx context.Context) {
+	defer w.wg.Wait()
+	tick := time.NewTicker(watchEvery)
+	defer tick.Stop()
+	var seen string
+	var at time.Time
+	for {
+		stamp := w.stamp()
+		if stamp != seen || time.Since(at) >= fullEvery || (w.failed && time.Since(at) >= evalRetry) {
+			seen, at = stamp, time.Now()
+			w.evaluate(ctx)
+			w.s.changed()
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
+}
+
+// stamp changes when what decides the pairs of the repo may have: machine.json,
+// the remotes, git's own URL rewriting and whether rig records it.
+func (w *worker) stamp() string {
+	w.mu.Lock()
+	common := w.common
+	b := strings.Builder{}
+	b.WriteString(strconv.FormatBool(w.listed) + strconv.FormatBool(w.temporary))
+	w.mu.Unlock()
+	if common == "" {
+		common = w.dir
+	}
+	xdg := os.Getenv("XDG_CONFIG_HOME")
+	if xdg == "" {
+		xdg = filepath.Join(w.s.home, ".config")
+	}
+	for _, path := range []string{
+		w.s.cfg.MachinePath,
+		common,
+		filepath.Join(common, "config"),
+		filepath.Join(common, "config.worktree"),
+		filepath.Join(w.s.home, ".gitconfig"),
+		filepath.Join(xdg, "git", "config"),
+		os.Getenv("GIT_CONFIG_GLOBAL"),
+	} {
+		b.WriteByte(';')
+		fi, err := os.Stat(path)
+		switch {
+		case err != nil:
+			b.WriteByte('-')
+		case fi.IsDir(): // its time changes with every git write
+			b.WriteByte('d')
+		default:
+			b.WriteString(strconv.FormatInt(fi.ModTime().UnixNano(), 10) + "." + strconv.FormatInt(fi.Size(), 10))
+		}
+	}
+	return b.String()
+}
+
+func runnerFor(cfg Config, path, remote string, slots *source.Slots) source.Runner {
+	return source.Runner{Bin: cfg.Rig, Repo: path, Remote: remote, Stderr: cfg.Stderr, Slots: slots}
+}
+
+func recordOf(f machine.File, common, server string) (machine.Repo, bool) {
+	// The last one, as Decide reads them.
+	for i := len(f.Repos) - 1; i >= 0; i-- {
+		if r := f.Repos[i]; r.Server == server && filepath.Clean(r.CommonDir) == filepath.Clean(common) {
+			return r, true
+		}
+	}
+	return machine.Repo{}, false
+}
+
+func machineRemotes(in []source.Remote) []machine.Remote {
+	out := make([]machine.Remote, len(in))
+	for i, r := range in {
+		out[i] = machine.Remote(r)
+	}
+	return out
+}
+
+// remoteName is the remote the repo key comes from: the record's, else origin,
+// else the only one.
+func remoteName(ctx context.Context, path string, rec machine.Repo) (string, error) {
+	if rec.Remote != "" {
+		return rec.Remote, nil
+	}
+	return source.ResolveRemote(ctx, path, "")
+}
+
+// view is what one read of the repo gave.
+type view struct {
+	file    machine.File
+	common  string
+	path    string
+	remotes []machine.Remote
+}
+
+// read reads machine.json and the repo. common is set even on an error.
+func (w *worker) read(ctx context.Context) (view, error) {
+	v := view{common: filepath.Clean(w.dir)}
+	var err error
+	if v.file, err = machine.Load(w.s.cfg.MachinePath); err != nil {
+		return v, err
+	}
+	common, err := source.Runner{Repo: w.dir}.CommonDir(ctx)
+	if err != nil {
+		return v, err
+	}
+	v.common = common
+	old := ""
+	for _, rec := range v.file.Repos {
+		if filepath.Clean(rec.CommonDir) == common && rec.Path != "" {
+			old = rec.Path
+			break
+		}
+	}
+	if v.path, err = repos.PathFor(ctx, common, old); err != nil {
+		return v, err
+	}
+	remotes, err := source.Runner{Repo: v.path}.Remotes(ctx)
+	if err != nil {
+		return v, err
+	}
+	v.remotes = machineRemotes(remotes)
+	return v, nil
+}
+
+// evaluate reads the repo and starts, stops or wakes its pairs.
+func (w *worker) evaluate(ctx context.Context) {
+	w.mu.Lock()
+	listed, temporary := w.listed, w.temporary
+	w.mu.Unlock()
+	v, err := w.read(ctx)
+	if ctx.Err() != nil {
+		return
+	}
+	w.failed = err != nil
+	var records []string // the servers that have a record
+	for _, rec := range v.file.Repos {
+		if filepath.Clean(rec.CommonDir) == v.common && !slices.Contains(records, rec.Server) {
+			records = append(records, rec.Server)
+		}
+	}
+	if err != nil {
+		w.unreadable(ctx, v, records, err)
+		return
+	}
+	// A temporary repo never joins by itself.
+	servers := slices.Clone(records)
+	if listed && !temporary {
+		allowed, err := v.file.Servers(v.common, v.remotes)
+		if err != nil {
+			w.unreadable(ctx, v, records, err)
+			return
+		}
+		for _, a := range allowed {
+			if !slices.Contains(servers, a.Server) {
+				servers = append(servers, a.Server)
+			}
+		}
+	}
+	var static []Pair
+	run := map[string]string{} // server -> what a change of restarts the loop
+	for _, server := range servers {
+		rec, has := recordOf(v.file, v.common, server)
+		d, err := v.file.Decide(v.common, server, v.remotes)
+		if err != nil {
+			w.unreadable(ctx, v, records, err)
+			return
+		}
+		entry := Pair{CommonDir: v.common, Path: v.path, Repo: rec.Repo, Server: server, Team: rec.Team}
+		switch {
+		case has && rec.Move == "old":
+			entry.State, entry.Reason = Old, "its old service still sends it"
+		case d.Why == machine.TurnedOff:
+			entry.State, entry.Reason = Off, d.Reason()
+			if c := machine.Commands(rec.Repo, server, rec.Team); c != nil {
+				entry.Commands = c[:1]
+			}
+		case !d.Allowed:
+			held(&entry, v.file, d)
+		default:
+			run[server] = signature(ctx, v.path, rec)
+			continue
+		}
+		static = append(static, entry)
+	}
+	if len(servers) == 0 && !temporary {
+		entry := Pair{CommonDir: v.common, Path: v.path}
+		d, err := v.file.Decide(v.common, "", v.remotes)
+		if err != nil {
+			w.unreadable(ctx, v, records, err)
+			return
+		}
+		// A rule that covers one remote names the other one better.
+		for _, r := range v.file.Rules {
+			if r.Action != machine.ActionAllow || d.Why != machine.NoRule {
+				continue
+			}
+			near, err := v.file.Decide(v.common, r.Server, v.remotes)
+			if err == nil && near.Why == machine.NoRule && near.Key != d.Key {
+				d = near
+				break
+			}
+		}
+		held(&entry, v.file, d)
+		static = append(static, entry)
+	}
+	w.apply(ctx, v, static, run)
+}
+
+// held fills the entry of a held repo, with the commands that would settle it.
+func held(entry *Pair, f machine.File, d machine.Decision) {
+	entry.State, entry.Reason = Held, clean(d.Reason())
+	if d.Why != machine.NoRule {
+		return
+	}
+	entry.Repo = d.Key
+	server, team := entry.Server, ""
+	// Only rules that agree give a server or team to propose.
+	agree := func(of func(machine.Rule) string) string {
+		var all []string
+		for _, r := range f.Rules {
+			if r.Action == machine.ActionAllow && (server == "" || r.Server == server) {
+				all = append(all, of(r))
+			}
+		}
+		if len(slices.Compact(all)) == 1 {
+			return all[0]
+		}
+		return ""
+	}
+	team = agree(func(r machine.Rule) string { return r.Team })
+	if server == "" {
+		server = agree(func(r machine.Rule) string { return r.Server })
+	}
+	entry.Commands = machine.Commands(d.Key, server, team)
+}
+
+// signature is what a running loop was started with: the key and remote, and
+// the parts of the record it uses.
+func signature(ctx context.Context, path string, rec machine.Repo) string {
+	name, err := remoteName(ctx, path, rec)
+	key := ""
+	if err == nil {
+		key, err = source.Runner{Repo: path, Remote: name}.RepoKey(ctx)
+	}
+	if err != nil {
+		key = "error"
+	}
+	b, _ := json.Marshal([]any{key, name, rec.ReviewHeads, rec.Environment})
+	return string(b)
+}
+
+// unreadable keeps the pairs there are: each asks its gate before it sends.
+// Repos with records get a pair, which reports what is wrong.
+func (w *worker) unreadable(ctx context.Context, v view, records []string, err error) {
+	w.failed = true
+	w.mu.Lock()
+	none := len(w.pairs) == 0
+	w.mu.Unlock()
+	if len(records) > 0 {
+		run := map[string]string{}
+		for _, server := range records {
+			run[server] = ""
+		}
+		w.apply(ctx, v, nil, run)
+		return
+	}
+	if !none {
+		return
+	}
+	w.apply(ctx, v, []Pair{{CommonDir: v.common, Path: v.path, State: Retrying, Reason: clean(reasonOf(err))}}, nil)
+}
+
+func reasonOf(err error) string {
+	if errors.Is(err, os.ErrNotExist) {
+		return "the repo cannot be read: " + err.Error()
+	}
+	return err.Error()
+}
+
+// apply makes the running pairs those in run, and static the other entries.
+func (w *worker) apply(ctx context.Context, v view, static []Pair, run map[string]string) {
+	w.mu.Lock()
+	var stop []*pair
+	for server, p := range w.pairs {
+		if _, ok := run[server]; !ok {
+			stop = append(stop, p)
+			delete(w.pairs, server)
+		}
+	}
+	w.mu.Unlock()
+	// Stopped before the status says so: the lock is then free.
+	for _, p := range stop {
+		p.stop()
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.common, w.static, w.evaluated = v.common, static, true
+	for server, sig := range run {
+		rec, has := recordOf(v.file, v.common, server)
+		// Not what the pair writes itself, so its own join does not wake it.
+		watched, _ := json.Marshal([]any{v.file.Rules, v.file.Stores[server], !has || rec.On, rec.Move == "old", rec.ReviewHeads, rec.Environment, v.remotes})
+		if p := w.pairs[server]; p != nil {
+			p.update(sig, string(watched))
+			continue
+		}
+		pctx, cancel := context.WithCancel(ctx)
+		p := &pair{w: w, server: server, common: v.common, cancel: cancel, done: make(chan struct{}), kick: make(chan struct{}, 1),
+			watched: string(watched),
+			st:      Pair{CommonDir: v.common, Path: v.path, Repo: rec.Repo, Server: server, Team: rec.Team, State: Retrying, Reason: "starting"}}
+		w.pairs[server] = p
+		w.wg.Add(1)
+		go func() {
+			defer w.wg.Done()
+			p.run(pctx)
+		}()
+	}
+}
