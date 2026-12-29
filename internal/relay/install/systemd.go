@@ -244,14 +244,23 @@ func (systemd) Status(ctx context.Context, repo string, env Env) (Status, error)
 	if hasTimer {
 		unit = name + ".timer"
 	}
+	running, err := unitActive(ctx, unit)
+	if err != nil {
+		return Status{}, err
+	}
+	return Status{Installed: true, Running: running}, nil
+}
+
+// unitActive asks systemd whether unit is running.
+func unitActive(ctx context.Context, unit string) (bool, error) {
 	out, err := systemctlOutput(ctx, "is-active", unit)
 	if err != nil {
 		var ee *exec.ExitError
 		// is-active exits non-zero with a bare state word for a unit that is
 		// not active; anything else (e.g. no bus) is a real error.
 		if !errors.As(err, &ee) || !unitState[out] {
-			return Status{}, err
+			return false, err
 		}
 	}
-	return Status{Installed: true, Running: out == "active"}, nil
+	return out == "active", nil
 }

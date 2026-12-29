@@ -1,0 +1,138 @@
+package install
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+)
+
+const machineUnit = "rig-relay-" + machineID + ".service"
+
+func machineServiceText(s MachineSpec) string {
+	words := []string{quoteExec(s.RigRelay)}
+	for _, a := range MachineArgs(s) {
+		words = append(words, quoteExec(a))
+	}
+	return fmt.Sprintf(`[Unit]
+Description=rig-relay
+
+[Service]
+ExecStart=%s
+Environment=%s
+Nice=10
+CPUWeight=20
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=default.target
+`, strings.Join(words, " "), quoteEnv("PATH="+s.Path))
+}
+
+func machineUnitPath(env Env) (string, error) {
+	dir, err := unitDir(env)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, machineUnit), nil
+}
+
+func (systemd) InstallMachine(ctx context.Context, s MachineSpec, env Env) error {
+	if err := s.check(); err != nil {
+		return err
+	}
+	path, err := machineUnitPath(env)
+	if err != nil {
+		return err
+	}
+	if err := writeFile(path, []byte(machineServiceText(s))); err != nil {
+		return err
+	}
+	// restart, not start: a running service must pick up the unit just written.
+	for _, args := range [][]string{{"daemon-reload"}, {"enable", machineUnit}, {"restart", machineUnit}} {
+		if err := systemctl(ctx, args...); err != nil {
+			return err
+		}
+	}
+	fmt.Fprintf(env.Stdout, "installed %s\n", path)
+	advise(env)
+	return nil
+}
+
+// unitAbsent reports a failure that only means there is no such unit to act on.
+func unitAbsent(err error) bool {
+	var ee *exec.ExitError
+	return unitNotLoaded(err) || errors.As(err, &ee) && strings.Contains(err.Error(), "does not exist")
+}
+
+func (systemd) StopService(ctx context.Context, unit string, _ Env) error {
+	if err := systemctl(ctx, "stop", unit); err != nil && !unitAbsent(err) {
+		return err
+	}
+	return nil
+}
+
+func (systemd) DisableService(ctx context.Context, unit string, _ Env) error {
+	if err := systemctl(ctx, "disable", "--now", unit); err != nil && !unitAbsent(err) {
+		return err
+	}
+	return nil
+}
+
+func (systemd) StartService(ctx context.Context, unit string, _ Env) error {
+	// The unit file may have just been put back.
+	for _, args := range [][]string{{"daemon-reload"}, {"enable", unit}, {"start", unit}} {
+		if err := systemctl(ctx, args...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (d systemd) StopMachine(ctx context.Context, env Env) error {
+	return d.StopService(ctx, machineUnit, env)
+}
+
+func (d systemd) DisableMachine(ctx context.Context, env Env) error {
+	return d.DisableService(ctx, machineUnit, env)
+}
+
+func (systemd) StatusMachine(ctx context.Context, env Env) (Status, error) {
+	path, err := machineUnitPath(env)
+	if err != nil {
+		return Status{}, err
+	}
+	if !exists(path) {
+		return Status{}, nil
+	}
+	running, err := unitActive(ctx, machineUnit)
+	if err != nil {
+		return Status{}, err
+	}
+	return Status{Installed: true, Running: running}, nil
+}
+
+func (systemd) RemoveMachine(_ context.Context, env Env) error {
+	path, err := machineUnitPath(env)
+	if err != nil {
+		return err
+	}
+	return removeServiceFile(path, env)
+}
+
+// removeServiceFile deletes path and nothing else; a missing file is nil.
+func removeServiceFile(path string, env Env) error {
+	if err := os.Remove(path); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			fmt.Fprintln(env.Stdout, "not installed")
+			return nil
+		}
+		return err
+	}
+	fmt.Fprintf(env.Stdout, "removed %s\n", path)
+	return nil
+}

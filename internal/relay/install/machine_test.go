@@ -1,0 +1,448 @@
+package install
+
+import (
+	"context"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+const (
+	testLabel = "io.github.aindriub.rig-relay.machine"
+	testUnit  = "rig-relay-machine.service"
+)
+
+// machineBox is a scratch HOME and XDG_CONFIG_HOME with fake launchctl and
+// systemctl that log their arguments.
+type machineBox struct {
+	home, cfg, log string
+	env            Env
+	out, errb      fmt.Stringer
+}
+
+// newMachineBox runs body, a shell case list over "$*", in both fakes.
+func newMachineBox(t *testing.T, body string) machineBox {
+	t.Helper()
+	bin := t.TempDir()
+	b := machineBox{home: t.TempDir(), cfg: t.TempDir(), log: filepath.Join(bin, "calls.log")}
+	script := fmt.Sprintf("#!/bin/sh\necho \"$*\" >> %q\ncase \"$*\" in\n%s\nesac\nexit 0\n", b.log, body)
+	for _, n := range []string{"launchctl", "systemctl"} {
+		if err := os.WriteFile(filepath.Join(bin, n), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldCtl, oldUID := launchctlPath, launchdUID
+	launchctlPath, launchdUID = filepath.Join(bin, "launchctl"), func() int { return 501 }
+	t.Cleanup(func() { launchctlPath, launchdUID = oldCtl, oldUID })
+	t.Setenv("PATH", bin+":/usr/bin:/bin")
+	env, out, errb := launchEnv(b.home)
+	env.Getenv = func(k string) string {
+		return map[string]string{"HOME": b.home, "XDG_CONFIG_HOME": b.cfg, "USER": "u"}[k]
+	}
+	env.LingerDir = t.TempDir()
+	b.env, b.out, b.errb = env, out, errb
+	return b
+}
+
+func (b machineBox) plist() string {
+	return filepath.Join(b.home, "Library", "LaunchAgents", testLabel+".plist")
+}
+
+func (b machineBox) unit() string { return filepath.Join(b.cfg, "systemd", "user", testUnit) }
+
+func (b machineBox) calls(t *testing.T) []string {
+	t.Helper()
+	data, _ := os.ReadFile(b.log)
+	os.Remove(b.log)
+	if len(data) == 0 {
+		return nil
+	}
+	return strings.Split(strings.TrimSpace(string(data)), "\n")
+}
+
+func (b machineBox) files(t *testing.T) []string {
+	t.Helper()
+	var out []string
+	for _, root := range []string{b.home, b.cfg} {
+		filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+			if err == nil && !d.IsDir() {
+				out = append(out, p)
+			}
+			return nil
+		})
+	}
+	return out
+}
+
+func put(t *testing.T, path, data string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(data), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func read(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+func machineSpec() MachineSpec {
+	return MachineSpec{RigRelay: "/x/rig-relay", Rig: "/x/rig", Config: "/x/config.json", Interval: "2s", Path: "/usr/bin:/bin"}
+}
+
+func TestMachineUnitPlist(t *testing.T) {
+	b := newMachineBox(t, "")
+	s := machineSpec()
+	s.Rig, s.Config = "/a b/&<x>/rig", "/a b/&<x>/config.json"
+	if err := (launchd{}).InstallMachine(context.Background(), s, b.env); err != nil {
+		t.Fatal(err)
+	}
+	m := parsePlist(t, []byte(read(t, b.plist())))
+	log := filepath.Join(b.home, "Library", "Logs", "rig-relay", "machine.log")
+	for k, want := range map[string]any{
+		"Label":             testLabel,
+		"ProcessType":       "Background",
+		"RunAtLoad":         true,
+		"KeepAlive":         map[string]any{"SuccessfulExit": false},
+		"StandardOutPath":   log,
+		"StandardErrorPath": log,
+		"ProgramArguments":  []any{"/x/rig-relay", "serve", "--rig", s.Rig, "--interval", "2s", "--config", s.Config},
+	} {
+		if !reflect.DeepEqual(m[k], want) {
+			t.Errorf("%s: got %#v want %#v", k, m[k], want)
+		}
+	}
+}
+
+func TestMachineUnitService(t *testing.T) {
+	b := newMachineBox(t, "")
+	s := machineSpec()
+	s.Rig, s.Config = `/a b/%h $HOME "q"/rig`, `/a b/%h $HOME "q"/config.json`
+	if err := (systemd{}).InstallMachine(context.Background(), s, b.env); err != nil {
+		t.Fatal(err)
+	}
+	text := read(t, b.unit())
+	lines := strings.Split(text, "\n")
+	for _, want := range []string{"Nice=10", "CPUWeight=20", "Restart=on-failure", "RestartSec=30", "WantedBy=default.target", `Environment="PATH=/usr/bin:/bin"`} {
+		if !strings.Contains("\n"+text, "\n"+want+"\n") {
+			t.Errorf("unit lacks line %q:\n%s", want, text)
+		}
+	}
+	var got []string
+	for _, l := range lines {
+		if v, ok := strings.CutPrefix(l, "ExecStart="); ok {
+			got = parseExec(t, v)
+		}
+	}
+	want := []string{"/x/rig-relay", "serve", "--rig", s.Rig, "--interval", "2s", "--config", s.Config}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("ExecStart\n got %q\nwant %q", got, want)
+	}
+}
+
+// The spec type has no such fields; this catches one leaking in from the
+// installing process.
+func TestMachineUnitHoldsNoRepoOrLogin(t *testing.T) {
+	b := newMachineBox(t, "")
+	ctx := context.Background()
+	if err := (launchd{}).InstallMachine(ctx, machineSpec(), b.env); err != nil {
+		t.Fatal(err)
+	}
+	if err := (systemd{}).InstallMachine(ctx, machineSpec(), b.env); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{b.plist(), b.unit()} {
+		text := read(t, p)
+		for _, bad := range []string{"--repo", "--server", "--credential", "--store", "--environment"} {
+			if strings.Contains(text, bad) {
+				t.Errorf("%s holds %s", p, bad)
+			}
+		}
+	}
+}
+
+func TestMachineUnitRefusesBadSpec(t *testing.T) {
+	b := newMachineBox(t, "")
+	for name, edit := range map[string]func(*MachineSpec){
+		"relative config": func(s *MachineSpec) { s.Config = "config.json" },
+		"relative rig":    func(s *MachineSpec) { s.Rig = "rig" },
+		"newline":         func(s *MachineSpec) { s.Config = "/a\nExecStartPre=/bin/x" },
+		"no interval":     func(s *MachineSpec) { s.Interval = "" },
+	} {
+		s := machineSpec()
+		edit(&s)
+		for _, m := range []Machine{launchd{}, systemd{}} {
+			if err := m.InstallMachine(context.Background(), s, b.env); err == nil {
+				t.Errorf("%s: %T accepted", name, m)
+			}
+		}
+	}
+	if f, c := b.files(t), b.calls(t); f != nil || c != nil {
+		t.Errorf("refused install wrote %v and ran %v", f, c)
+	}
+}
+
+func TestMachineUnitReinstallLaunchd(t *testing.T) {
+	seen := filepath.Join(t.TempDir(), "seen")
+	// Each launchctl verb records which plist was on disk when it ran.
+	b := newMachineBox(t, fmt.Sprintf(`bootout*|bootstrap*) if grep -q /old/rig "$PLIST"; then echo "$1 old"; else echo "$1 new"; fi >> %q;;`, seen))
+	plist := b.plist()
+	t.Setenv("PLIST", plist)
+	s := machineSpec()
+	s.Rig = "/old/rig"
+	ctx := context.Background()
+	if err := (launchd{}).InstallMachine(ctx, s, b.env); err != nil {
+		t.Fatal(err)
+	}
+	b.calls(t)
+	os.Remove(seen)
+	s.Rig = "/new/rig"
+	if err := (launchd{}).InstallMachine(ctx, s, b.env); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"bootout gui/501/" + testLabel,
+		"enable gui/501/" + testLabel,
+		"bootstrap gui/501 " + plist,
+		"print gui/501/" + testLabel,
+		"print-disabled gui/501",
+	}
+	if got := b.calls(t); !reflect.DeepEqual(got, want) {
+		t.Errorf("calls %q want %q", got, want)
+	}
+	if got := read(t, seen); got != "bootout old\nbootstrap new\n" {
+		t.Errorf("plist at each step: %q", got)
+	}
+}
+
+func TestMachineUnitReinstallSystemd(t *testing.T) {
+	b := newMachineBox(t, "")
+	ctx := context.Background()
+	s := machineSpec()
+	for _, rig := range []string{"/old/rig", "/new/rig"} {
+		s.Rig = rig
+		b.calls(t)
+		if err := (systemd{}).InstallMachine(ctx, s, b.env); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := []string{"--user daemon-reload", "--user enable " + testUnit, "--user restart " + testUnit}
+	if got := b.calls(t); !reflect.DeepEqual(got, want) {
+		t.Errorf("calls %q want %q", got, want)
+	}
+	if !strings.Contains(read(t, b.unit()), "/new/rig") {
+		t.Errorf("unit not rewritten")
+	}
+}
+
+// Install after disable turning the service on again is the enable call in the
+// reinstall tests.
+func TestMachineUnitStopAndDisable(t *testing.T) {
+	b := newMachineBox(t, "")
+	ctx := context.Background()
+	put(t, b.plist(), "x")
+	put(t, b.unit(), "x")
+	for _, c := range []struct {
+		name string
+		op   func(context.Context, Env) error
+		want []string
+	}{
+		{"launchd stop", launchd{}.StopMachine, []string{"bootout gui/501/" + testLabel}},
+		{"launchd disable", launchd{}.DisableMachine, []string{"disable gui/501/" + testLabel, "bootout gui/501/" + testLabel}},
+		{"systemd stop", systemd{}.StopMachine, []string{"--user stop " + testUnit}},
+		{"systemd disable", systemd{}.DisableMachine, []string{"--user disable --now " + testUnit}},
+	} {
+		if err := c.op(ctx, b.env); err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if got := b.calls(t); !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s: calls %q want %q", c.name, got, c.want)
+		}
+	}
+	if !exists(b.plist()) || !exists(b.unit()) {
+		t.Errorf("stop or disable removed a file")
+	}
+}
+
+func TestMachineUnitAbsentServiceIsNotAnError(t *testing.T) {
+	b := newMachineBox(t, `bootout*) echo 'Boot-out failed: 3: No such process' >&2; exit 3;;
+*disable*) [ "$1" = --user ] && { echo 'Failed to disable unit: Unit file x.service does not exist.' >&2; exit 1; };;
+*stop*) echo 'Failed to stop x.service: Unit x.service not loaded.' >&2; exit 5;;`)
+	ctx := context.Background()
+	for _, m := range []Machine{launchd{}, systemd{}} {
+		if err := m.StopMachine(ctx, b.env); err != nil {
+			t.Errorf("%T stop: %v", m, err)
+		}
+		if err := m.DisableMachine(ctx, b.env); err != nil {
+			t.Errorf("%T disable: %v", m, err)
+		}
+	}
+}
+
+func TestMachineUnitFailedStopAndDisableAreErrors(t *testing.T) {
+	b := newMachineBox(t, `*) echo 'Failed to connect to bus: No such file or directory' >&2; exit 1;;`)
+	ctx := context.Background()
+	for _, m := range []Machine{launchd{}, systemd{}} {
+		if err := m.StopMachine(ctx, b.env); err == nil {
+			t.Errorf("%T stop succeeded", m)
+		}
+		if err := m.DisableMachine(ctx, b.env); err == nil {
+			t.Errorf("%T disable succeeded", m)
+		}
+		if err := m.StartService(ctx, "x", b.env); err == nil {
+			t.Errorf("%T start succeeded", m)
+		}
+	}
+}
+
+func TestMachineUnitStartByName(t *testing.T) {
+	ctx := context.Background()
+	t.Run("launchd not loaded", func(t *testing.T) {
+		b := newMachineBox(t, `print\ *) echo 'Could not find service' >&2; exit 113;;`)
+		// A hand-made file need not be named after its label.
+		hand := filepath.Join(b.home, "Library", "LaunchAgents", "mine.plist")
+		put(t, hand, "<dict>\n<key>Label</key>\n\t<string>com.me.relay</string>\n</dict>")
+		if err := (launchd{}).StartService(ctx, "com.me.relay", b.env); err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"enable gui/501/com.me.relay", "print gui/501/com.me.relay", "bootstrap gui/501 " + hand}
+		if got := b.calls(t); !reflect.DeepEqual(got, want) {
+			t.Errorf("calls %q want %q", got, want)
+		}
+	})
+	t.Run("launchd loaded", func(t *testing.T) {
+		b := newMachineBox(t, "")
+		if err := (launchd{}).StartService(ctx, "com.me.relay", b.env); err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"enable gui/501/com.me.relay", "print gui/501/com.me.relay", "kickstart gui/501/com.me.relay"}
+		if got := b.calls(t); !reflect.DeepEqual(got, want) {
+			t.Errorf("calls %q want %q", got, want)
+		}
+	})
+	t.Run("systemd", func(t *testing.T) {
+		b := newMachineBox(t, "")
+		if err := (systemd{}).StartService(ctx, "mine.service", b.env); err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"--user daemon-reload", "--user enable mine.service", "--user start mine.service"}
+		if got := b.calls(t); !reflect.DeepEqual(got, want) {
+			t.Errorf("calls %q want %q", got, want)
+		}
+	})
+}
+
+func TestMachineUnitStatus(t *testing.T) {
+	ctx := context.Background()
+	for _, c := range []struct {
+		name      string
+		installed bool
+		body      string
+		want      Status
+	}{
+		{"not installed", false, "", Status{}},
+		{"stopped", true, `print\ *) echo 'Could not find service' >&2; exit 113;;
+*is-active*) echo inactive; exit 3;;`, Status{Installed: true}},
+		{"running", true, `print\ *) echo ' state = running';;
+*is-active*) echo active;;`, Status{Installed: true, Running: true}},
+	} {
+		b := newMachineBox(t, c.body)
+		if c.installed {
+			put(t, b.plist(), "x")
+			put(t, b.unit(), "x")
+		}
+		for _, m := range []Machine{launchd{}, systemd{}} {
+			got, err := m.StatusMachine(ctx, b.env)
+			if err != nil || got != c.want {
+				t.Errorf("%s: %T got %+v, %v want %+v", c.name, m, got, err, c.want)
+			}
+		}
+	}
+}
+
+func TestMachineUnitStatusUnreachable(t *testing.T) {
+	ctx := context.Background()
+	b := newMachineBox(t, `*) echo 'Failed to connect to bus' >&2; exit 1;;`)
+	put(t, b.plist(), "x")
+	put(t, b.unit(), "x")
+	for _, m := range []Machine{launchd{}, systemd{}} {
+		if _, err := m.StatusMachine(ctx, b.env); err == nil {
+			t.Errorf("%T: failing manager reported as a status", m)
+		}
+	}
+	launchctlPath = filepath.Join(t.TempDir(), "absent")
+	t.Setenv("PATH", t.TempDir())
+	for _, m := range []Machine{launchd{}, systemd{}} {
+		if _, err := m.StatusMachine(ctx, b.env); err == nil {
+			t.Errorf("%T: missing manager reported as a status", m)
+		}
+	}
+}
+
+func TestMachineUnitLingerHint(t *testing.T) {
+	const hint = "loginctl enable-linger u"
+	for _, linger := range []bool{false, true} {
+		b := newMachineBox(t, "")
+		ran := filepath.Join(t.TempDir(), "ran")
+		bin := filepath.Dir(b.log)
+		put(t, filepath.Join(bin, "loginctl"), "#!/bin/sh\ntouch "+ran+"\n")
+		os.Chmod(filepath.Join(bin, "loginctl"), 0o755)
+		if linger {
+			put(t, filepath.Join(b.env.LingerDir, "u"), "")
+		}
+		if err := (systemd{}).InstallMachine(context.Background(), machineSpec(), b.env); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Contains(b.errb.String(), hint); got == linger {
+			t.Errorf("linger %v: hint printed %v: %q", linger, got, b.errb)
+		}
+		if exists(ran) {
+			t.Errorf("loginctl was run")
+		}
+	}
+}
+
+func TestMachineUnitRemove(t *testing.T) {
+	ctx := context.Background()
+	for _, m := range []Machine{launchd{}, systemd{}} {
+		b := newMachineBox(t, "")
+		own, other := b.plist(), b.unit()
+		if _, ok := m.(systemd); ok {
+			own, other = b.unit(), b.plist()
+		}
+		keep := []string{
+			other,
+			filepath.Join(filepath.Dir(own), "rig-relay-0123456789ab.service"),
+			filepath.Join(b.home, "Library", "Logs", "rig-relay", "machine.log"),
+		}
+		for _, p := range append([]string{own}, keep...) {
+			put(t, p, "x")
+		}
+		if err := m.RemoveMachine(ctx, b.env); err != nil {
+			t.Fatalf("%T: %v", m, err)
+		}
+		if exists(own) {
+			t.Errorf("%T: service file left", m)
+		}
+		if got := b.files(t); len(got) != len(keep) {
+			t.Errorf("%T: files now %v", m, got)
+		}
+		if c := b.calls(t); c != nil {
+			t.Errorf("%T: ran %v", m, c)
+		}
+		if err := m.RemoveMachine(ctx, b.env); err != nil {
+			t.Errorf("%T: second remove: %v", m, err)
+		}
+	}
+}
