@@ -51,7 +51,6 @@ type Config struct {
 const (
 	rigSlots  = 2
 	fullEvery = 5 * time.Minute // remotes are read again although nothing changed
-	evalRetry = 10 * time.Second
 	// firstPass is how long the status file and a notice wait for repos that
 	// are still being read.
 	firstPass = 5 * time.Second
@@ -63,6 +62,9 @@ const (
 
 // watchEvery is how often the watched files are looked at; tests shorten it.
 var watchEvery = time.Second
+
+// evalRetry is how soon a repo that could not be read is read again.
+var evalRetry = 10 * time.Second
 
 // pairID names one pair: the git common directory and the server.
 type pairID struct{ commonDir, server string }

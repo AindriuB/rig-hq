@@ -3,8 +3,10 @@ package multi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -12,14 +14,19 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/AindriuB/rig-hq/internal/relay"
+	"github.com/AindriuB/rig-hq/internal/relay/client"
 	"github.com/AindriuB/rig-hq/internal/relay/login"
+	loginpkg "github.com/AindriuB/rig-hq/internal/relay/login"
 	"github.com/AindriuB/rig-hq/internal/relay/machine"
+	"github.com/AindriuB/rig-hq/internal/relay/oidcdev"
 	"github.com/AindriuB/rig-hq/internal/relay/repos"
 	"github.com/AindriuB/rig-hq/internal/relay/secret"
+	"github.com/AindriuB/rig-hq/internal/relay/source"
 	"github.com/AindriuB/rig-hq/internal/relay/state"
 )
 
@@ -87,6 +94,13 @@ func TestServeHeldRepoSendsNothingFromTheStart(t *testing.T) {
 				st, _ := ReadStatus(StatusPath(h.machine))
 				return slices.ContainsFunc(st.Pairs, func(p Pair) bool { return p.CommonDir == r.commonDir && p.State == Held && p.Reason != "" })
 			})
+			if c.name == "second remote" {
+				p := h.state(r, "", Held, time.Second)
+				want := "rig-relay allow 'github.com/other/hush' --server '" + s.url() + "' --team 't1'"
+				if p.Repo != "github.com/other/hush" || len(p.Commands) != 2 || p.Commands[0] != want {
+					t.Fatalf("pair %+v", p)
+				}
+			}
 			if got := s.carrying("hush"); len(got) != 0 {
 				t.Fatalf("requests carry the held repo: %v", got)
 			}
@@ -594,6 +608,14 @@ func TestServeWaitsForTheLockAndLeavesAnOldPair(t *testing.T) {
 	must(t, err)
 	first, oldID := locked.event(), old.event()
 	open := h.repo("open", origin("open"))
+	var mu sync.Mutex
+	var waits []time.Duration
+	h.cfg.After = func(w time.Duration) <-chan time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		waits = append(waits, w)
+		return time.After(100 * time.Millisecond)
+	}
 	h.start()
 	h.state(locked, s.url(), WaitingForLock, 10*time.Second)
 	h.state(old, s.url(), Old, 10*time.Second)
@@ -601,6 +623,18 @@ func TestServeWaitsForTheLockAndLeavesAnOldPair(t *testing.T) {
 	if got := s.carrying("acme/locked", "acme/old", first, oldID); len(got) != 0 {
 		t.Fatalf("requests for a locked or old pair: %v", got)
 	}
+	eventually(t, 10*time.Second, "tried again and again", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(waits) >= 4
+	})
+	mu.Lock()
+	for _, w := range waits {
+		if w != 3*time.Second {
+			t.Errorf("waited %s for a lock", w)
+		}
+	}
+	mu.Unlock()
 	must(t, unlock())
 	h.arrives(s, first, 6*time.Second)
 
@@ -713,12 +747,24 @@ func TestServeAddsARecordedRepoRigDoesNotList(t *testing.T) {
 		f.Repos = []machine.Repo{{CommonDir: r.commonDir, Server: s.url(), On: true, Team: "t2", Move: "moved"}}
 		return nil
 	})
+	second := newHQ(t)
+	h.login(second, "dev-token")
+	h.allow(rule, second, "t1")
 	h.start()
 	h.arrives(s, r.event(), 10*time.Second)
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if team := s.registered["github.com/acme/added"]; team != "t2" {
+	team := s.registered["github.com/acme/added"]
+	s.mu.Unlock()
+	if team != "t2" {
 		t.Fatalf("registered with %q, not the record's team", team)
+	}
+	if n := second.count(""); n != 0 {
+		t.Fatalf("%d requests to a server the repo has no record for", n)
+	}
+	write(t, h.machine, "{", 0o600)
+	time.Sleep(time.Second)
+	if _, ok := h.pair(r, s.url()); !ok {
+		t.Fatalf("forgotten while machine.json is damaged: %s", h.dump())
 	}
 }
 
@@ -765,6 +811,10 @@ func TestServeStatusFileNamesEveryPairAndNoSecret(t *testing.T) {
 	})
 	broken := filepath.Join(h.home, ".rig", "repos", "0123456789abcdef")
 	write(t, broken, `{"v":9}`, 0o600)
+	empty := filepath.Join(h.home, ".rig", "repos", "fedcba9876543210")
+	write(t, empty, "", 0o600)
+	anHourAgo := time.Now().Add(-time.Hour)
+	must(t, os.Chtimes(empty, anHourAgo, anHourAgo))
 	h.start()
 	h.arrives(s, sent.event(), 10*time.Second)
 	p := h.state(sent, s.url(), Delivering, 5*time.Second)
@@ -794,7 +844,7 @@ func TestServeStatusFileNamesEveryPairAndNoSecret(t *testing.T) {
 	if st.V != 1 || st.Version != "test" || st.Started.IsZero() {
 		t.Fatalf("header %+v", st)
 	}
-	if len(st.Problems) != 1 || st.Problems[0].File != broken {
+	if len(st.Problems) != 2 || st.Problems[0].File != broken || st.Problems[1].File != empty {
 		t.Fatalf("problems %+v", st.Problems)
 	}
 	data := h.dump()
@@ -827,6 +877,12 @@ func TestServeRegistersARenamedRepoUnderItsNewKey(t *testing.T) {
 	r.git("remote", "set-url", "origin", origin("new-name"))
 	// Nothing under the old key from here.
 	at := len(s.requests())
+	// Registered without waiting for an event to be refused.
+	eventually(t, 5*time.Second, "the new key is registered", func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.registered["github.com/acme/new-name"] != ""
+	})
 	id := r.event()
 	h.arrives(s, id, 10*time.Second)
 	s.mu.Lock()
@@ -838,6 +894,9 @@ func TestServeRegistersARenamedRepoUnderItsNewKey(t *testing.T) {
 	for _, q := range s.requests()[at:] {
 		if strings.Contains(q.uri+q.body, "acme/app") {
 			t.Fatalf("sent under the old key: %+v", q)
+		}
+		if q.uri == "/v1/events" && strings.HasPrefix(q.token, "svc-token-1-") {
+			t.Fatalf("events sent with the old token: %+v", q)
 		}
 	}
 	f, err := machine.Load(h.machine)
@@ -986,5 +1045,383 @@ func TestServeSkipsATemporaryRepoItCannotRead(t *testing.T) {
 	h.arrives(s, other.event(), 10*time.Second)
 	if strings.Contains(h.dump(), "tmpbroken") {
 		t.Fatalf("status lists a temporary repo: %s", h.dump())
+	}
+}
+
+func TestServeGateHoldsAJoinPartWay(t *testing.T) {
+	t.Parallel()
+	h, s := setup(t)
+	r := h.repo("hush", origin("hush"))
+	s.hook = func(w http.ResponseWriter, req *http.Request, _ []byte) bool {
+		if req.URL.Path == "/v1/me" {
+			// The rule changes while the server answers.
+			h.update(func(f *machine.File) error { return f.Deny(owner + "/hush") })
+		}
+		return false
+	}
+	h.start()
+	h.state(r, "", Held, 10*time.Second)
+	if n := s.count("/v1/repo-registrations") + s.count("/v1/relay-tokens") + s.count("/v1/events"); n != 0 {
+		t.Fatalf("%d requests after the repo was denied", n)
+	}
+}
+
+// attemptOn runs one attempt of a pair, with no worker to hold it back.
+func (h *harness) attemptOn(s *hq, r *testRepo) Pair {
+	cfg := h.cfg
+	cfg.Log = slog.New(slog.DiscardHandler)
+	cfg.After = time.After
+	srv := &server{cfg: cfg, home: h.home, slots: source.NewSlots(1), dirty: make(chan struct{}, 1),
+		logins: map[[2]string]bool{}, lost: map[pairID]bool{},
+		sources: &login.Sources{Store: login.MachineStores(h.machine)}}
+	p := &pair{w: &worker{s: srv}, server: s.url(), common: r.commonDir, kick: make(chan struct{}, 1)}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	p.attempt(ctx)
+	return p.status()
+}
+
+func TestServeAnAttemptTakesNoLockForAHeldOrOldPair(t *testing.T) {
+	t.Parallel()
+	h, s := setup(t)
+	heldRepo := h.repo("hush", "git@github.com:other/hush.git")
+	oldRepo := h.repo("old", origin("old"))
+	h.update(func(f *machine.File) error {
+		f.Repos = []machine.Repo{{CommonDir: oldRepo.commonDir, Repo: "github.com/acme/old", Server: s.url(), On: true, Move: "old"}}
+		return nil
+	})
+	for r, want := range map[*testRepo]string{heldRepo: Held, oldRepo: Old} {
+		if p := h.attemptOn(s, r); p.State != want {
+			t.Errorf("%s: %+v", r.name, p)
+		}
+		if _, err := os.Stat(filepath.Join(r.commonDir, "rig-relay")); err == nil {
+			t.Errorf("%s: state was made", r.name)
+		}
+	}
+	if n := s.count(""); n != 0 {
+		t.Errorf("%d requests", n)
+	}
+}
+
+func TestServeNamesWhyALoopStopped(t *testing.T) {
+	t.Parallel()
+	h, s := setup(t)
+	refused := &refusal{machine.Decision{Why: machine.NoRemote}}
+	command := "rig-relay login --server '" + s.url() + "'"
+	for _, c := range []struct {
+		name, account, state, command, reason string
+		err                                   error
+	}{
+		{"held by the decision", "", Held, "", "no remote", &client.Error{Class: client.Held, Cause: refused}},
+		{"held for want of a read", "", Retrying, "", "git broke", &client.Error{Class: client.Held, Cause: errors.New("git broke")}},
+		{"login refused", s.url(), SignInRequired, command, "", &client.Error{Class: client.Unauthorized, Status: 401}},
+		{"repo token refused", "svc:c@" + s.url(), SignInRequired, "rig-relay install --repo '/it'\\''s here'", "", &client.Error{Class: client.Unauthorized, Status: 401}},
+		{"issuer down", s.url(), Retrying, "", "unreachable", &client.Error{Class: client.Unauthorized, Cause: oidcdev.ErrIssuerUnreachable}},
+		{"access refused", "", Retrying, "", "refused access", &client.Error{Class: client.Forbidden, Status: 403}},
+		{"batch rejected", "", Retrying, "", "422", &client.Error{Class: client.Rejected, Status: 422}},
+		{"a local fault", "", Retrying, "", "disk full", errors.New("commit cursor: disk full")},
+		{"a password in a URL", "", Retrying, "", "://host/x", errors.New("fetch https://bob:hunter2@host/x")},
+	} {
+		p := &pair{w: &worker{s: &server{cfg: Config{Log: slog.New(slog.DiscardHandler)}, dirty: make(chan struct{}, 1),
+			sources: &loginpkg.Sources{}}}, server: s.url(), common: h.home}
+		p.stopped(context.Background(), c.err, c.account, "/it's here")
+		got := p.status()
+		var commands []string
+		if c.command != "" {
+			commands = []string{c.command}
+		}
+		if got.State != c.state || !slices.Equal(got.Commands, commands) || !strings.Contains(got.Reason, c.reason) || strings.Contains(got.Reason, "hunter2") {
+			t.Errorf("%s: %+v", c.name, got)
+		}
+	}
+}
+
+func TestServeSaysDeliveringOnlyAfterACleanCycle(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name    string
+		o       observed
+		state   string
+		healthy bool
+	}{
+		{"nothing committed", observed{posted: true}, Retrying, false},
+		{"scan failed", observed{committed: true, posted: true, scanFailed: true}, Retrying, false},
+		{"post failed", observed{committed: true, posted: true, postFailed: true}, Retrying, false},
+		{"nothing to send", observed{committed: true}, Delivering, false},
+		{"sent", observed{committed: true, posted: true}, Delivering, true},
+	} {
+		p := &pair{w: &worker{s: &server{dirty: make(chan struct{}, 1)}}, st: Pair{State: Retrying}}
+		o := c.o
+		o.p = p
+		o.waiting()
+		if p.st.State != c.state || p.healthy != c.healthy {
+			t.Errorf("%s: %s, healthy %v", c.name, p.st.State, p.healthy)
+		}
+	}
+}
+
+func TestServeProposesOnlyWhatTheRulesAgreeOn(t *testing.T) {
+	t.Parallel()
+	d := machine.Decision{Why: machine.NoRule, Key: "github.com/other/x", Remote: "origin"}
+	rules := func(server, team string) machine.File {
+		return machine.File{V: 1, Rules: []machine.Rule{
+			{Action: "allow", Match: "github.com/a/*", Server: "https://one", Team: "t1"},
+			{Action: "allow", Match: "github.com/b/*", Server: server, Team: team},
+		}}
+	}
+	for _, c := range []struct {
+		f            machine.File
+		server, want string
+	}{
+		{rules("https://one", "t1"), "", "--server 'https://one' --team 't1'"},
+		{rules("https://two", "t2"), "", "--server 'URL' --team 'TEAM'"},
+		{rules("https://two", "t2"), "https://two", "--server 'https://two' --team 't2'"},
+	} {
+		e := Pair{Server: c.server}
+		held(&e, c.f, d)
+		if len(e.Commands) != 2 || !strings.HasSuffix(e.Commands[0], c.want) {
+			t.Errorf("%q: %v", c.server, e.Commands)
+		}
+	}
+}
+
+func TestServeSaysWhyAJoinStopped(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name, state, reason string
+		code                int
+	}{
+		{"login refused", SignInRequired, "sign-in", 401},
+		{"no access", Retrying, "no access", 403},
+		{"server failing", Retrying, "me", 500},
+		{"server down", Retrying, "cannot be reached", 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h, s := setup(t)
+			s.hook = func(w http.ResponseWriter, _ *http.Request, _ []byte) bool {
+				w.WriteHeader(c.code)
+				return true
+			}
+			if c.code == 0 {
+				s.srv.Close()
+			}
+			r := h.repo("app", origin("app"))
+			h.start()
+			eventually(t, 10*time.Second, "the reason; "+h.dump(), func() bool {
+				p, _ := h.pair(r, s.url())
+				return p.State == c.state && strings.Contains(p.Reason, c.reason)
+			})
+			p, _ := h.pair(r, s.url())
+			if (c.state == SignInRequired) != (len(p.Commands) == 1) {
+				t.Fatalf("commands %v", p.Commands)
+			}
+		})
+	}
+}
+
+func TestServeARefusedCheckStopsThePair(t *testing.T) {
+	t.Parallel()
+	h, s := setup(t)
+	s.hook = func(w http.ResponseWriter, _ *http.Request, body []byte) bool {
+		if !strings.Contains(string(body), "workflowChecks") {
+			return false
+		}
+		w.WriteHeader(401)
+		return true
+	}
+	r := h.repo("app", origin("app"))
+	h.start()
+	h.state(r, s.url(), SignInRequired, 10*time.Second)
+}
+
+func TestServeWaitsAreShortAgainAfterADelivery(t *testing.T) {
+	t.Parallel()
+	h, s := setup(t)
+	s.mode = "oidc"
+	var refuse atomic.Int32
+	refuse.Store(3)
+	s.hook = func(w http.ResponseWriter, _ *http.Request, body []byte) bool {
+		if !strings.Contains(string(body), "ev-app") || refuse.Add(-1) < 0 {
+			return false
+		}
+		w.WriteHeader(422)
+		return true
+	}
+	d := &delays{}
+	h.cfg.After = d.after
+	r := h.repo("app", origin("app"))
+	first := r.event()
+	h.start()
+	h.arrives(s, first, 10*time.Second)
+	h.state(r, s.url(), Delivering, 5*time.Second)
+	// Some cycles, so that the delivery is seen.
+	time.Sleep(time.Second)
+	refuse.Store(1)
+	h.arrives(s, r.event(), 10*time.Second)
+	want := []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, time.Second}
+	if got := d.all(); !slices.Equal(got, want) {
+		t.Fatalf("delays %v", got)
+	}
+}
+
+func TestServeAChangeStartsAStoppedPairAtOnce(t *testing.T) {
+	t.Parallel()
+	h, s := setup(t)
+	s.mode = "oidc"
+	s.hook = func(w http.ResponseWriter, _ *http.Request, body []byte) bool {
+		if !strings.Contains(string(body), "ev-app") {
+			return false
+		}
+		w.WriteHeader(403)
+		return true
+	}
+	d := &delays{hold: true}
+	h.cfg.After = d.after
+	r := h.repo("app", origin("app"))
+	r.event()
+	h.start()
+	sends := func() (n int) {
+		for _, q := range s.requests() {
+			if strings.Contains(q.body, "ev-app") {
+				n++
+			}
+		}
+		return n
+	}
+	again := func(what string, change func()) {
+		t.Helper()
+		eventually(t, 10*time.Second, "stopped", func() bool { return len(d.all()) == sends() && sends() > 0 })
+		before := sends()
+		time.Sleep(500 * time.Millisecond)
+		if sends() != before {
+			t.Fatalf("sent again with nothing changed, before %s", what)
+		}
+		change()
+		eventually(t, 5*time.Second, "sent again after "+what, func() bool { return sends() > before })
+	}
+	again("a rule", func() { h.allow("github.com/elsewhere/*", s, "t1") })
+	again("a remote", func() { r.git("remote", "add", "up", "https://github.com/acme/app.git") })
+}
+
+func TestServeAChangedRecordIsUsedByTheRunningPair(t *testing.T) {
+	t.Parallel()
+	h, s := setup(t)
+	r := h.repo("app", origin("app"))
+	// A task that asks for a review, which the relay reports with its head.
+	write(t, filepath.Join(r.commonDir, "fake", "tasks"),
+		`[{"id":"t-1","recordedState":"implementing","headSha":"0123456789012345678901234567890123456789",`+
+			`"fields":{"reviewRequest":"{\"v\":1,\"task\":\"t-1\",\"state\":\"implementing\"}"}}]`, 0o644)
+	h.start()
+	sent := func(text string) func() bool {
+		return func() bool { return len(s.carrying(text)) > 0 }
+	}
+	h.arrives(s, r.event(), 10*time.Second)
+	if !sent("test-box")() || sent("reviewHeads")() {
+		t.Fatalf("requests %v", s.requests())
+	}
+	h.update(func(f *machine.File) error {
+		f.Repos[0].Environment, f.Repos[0].ReviewHeads = "lab-bench", true
+		return nil
+	})
+	eventually(t, 5*time.Second, "heads are reported", sent("reviewHeads"))
+	eventually(t, 5*time.Second, "under the record's environment", sent("lab-bench"))
+}
+
+func TestServeARepoUnderTwoSpellingsIsOnePair(t *testing.T) {
+	t.Parallel()
+	h, s := setup(t)
+	r := h.unrecorded("app", origin("app"))
+	link := r.path + "-link"
+	must(t, os.Symlink(r.path, link))
+	(&testRepo{t: t, commonDir: filepath.Join(link, ".git")}).record(h.home)
+	h.update(func(f *machine.File) error {
+		f.Repos = []machine.Repo{{CommonDir: r.commonDir, Server: s.url(), On: true, Team: "t1", Move: "moved"}}
+		return nil
+	})
+	h.start()
+	h.arrives(s, r.event(), 10*time.Second)
+	time.Sleep(time.Second)
+	st, err := ReadStatus(StatusPath(h.machine))
+	must(t, err)
+	if len(st.Pairs) != 1 || st.Pairs[0].State != Delivering {
+		t.Fatalf("pairs %+v", st.Pairs)
+	}
+}
+
+func TestServeANewLoginIsUsedByARunningPair(t *testing.T) {
+	t.Parallel()
+	h, s := setup(t)
+	s.mode = "oidc"
+	r := h.repo("app", origin("app"))
+	h.start()
+	h.arrives(s, r.event(), 10*time.Second)
+	h.login(s, "other-token")
+	time.Sleep(time.Second)
+	id := r.event()
+	h.arrives(s, id, 10*time.Second)
+	for _, q := range s.requests() {
+		if strings.Contains(q.body, id) && q.token != "other-token" {
+			t.Fatalf("sent with %q", q.token)
+		}
+	}
+}
+
+func TestServeARenameEndsATokenThatNamesNoRepoAndKeepsTheLogin(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct{ name, account string }{{"a repo token", "svc"}, {"the developer login", "server"}} {
+		t.Run(c.name, func(t *testing.T) {
+			h, s := setup(t)
+			r := h.repo("app", origin("new-name"))
+			account := s.url()
+			if c.account == "svc" {
+				account = "svc:c-1@" + s.url()
+				b, _ := json.Marshal(login.Credential{Kind: "bearer", Token: "nameless-token", ID: "id-0"})
+				must(t, secret.File(h.creds).Set(context.Background(), account, string(b)))
+			}
+			h.update(func(f *machine.File) error {
+				f.Repos = []machine.Repo{{CommonDir: r.commonDir, Repo: "github.com/acme/app", Server: s.url(), On: true, Team: "t1", Account: account, Move: "moved"}}
+				return nil
+			})
+			h.start()
+			h.arrives(s, r.event(), 10*time.Second)
+			if n := s.count("/v1/relay-tokens"); n == 0 {
+				t.Fatal("no new token")
+			}
+			dev, err := login.Read(context.Background(), secret.File(h.creds), s.url())
+			must(t, err)
+			if dev.Token != "dev-token" {
+				t.Fatal("the developer login was overwritten")
+			}
+		})
+	}
+}
+
+func TestServeReadsAgainAfterAFailedRead(t *testing.T) {
+	h, s := setup(t)
+	h.shimGit()
+	old := evalRetry
+	evalRetry = 500 * time.Millisecond
+	t.Cleanup(func() { h.stop(); evalRetry = old })
+	r := h.repo("app", origin("app"))
+	h.breakGit("fail", r, "/.git rev-parse")
+	h.start()
+	h.state(r, "", Retrying, 10*time.Second)
+	h.breakGit("fail", r, "")
+	h.arrives(s, r.event(), 5*time.Second)
+}
+
+func TestServeKeepsTheLastStatusOfARepoNotYetRead(t *testing.T) {
+	h, _ := setup(t)
+	h.shimGit()
+	r := h.repo("hush", "git@github.com:other/hush.git")
+	h.start()
+	h.state(r, "", Held, 10*time.Second)
+	h.stop()
+	h.breakGit("hang", r, "/.git rev-parse")
+	other := h.repo("other", "git@github.com:other/other.git")
+	h.start()
+	h.state(other, "", Held, 10*time.Second)
+	if p, ok := h.pair(r, ""); !ok || p.State != Held {
+		t.Fatalf("status %s", h.dump())
 	}
 }

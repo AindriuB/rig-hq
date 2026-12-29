@@ -216,7 +216,7 @@ func gate(machinePath, server, common string, runner source.Runner, key string) 
 		if err != nil {
 			return "", err
 		}
-		if _, ok := d.Teams[now]; !ok || now != key {
+		if now != key {
 			return "", errKeyChanged
 		}
 		return key, nil

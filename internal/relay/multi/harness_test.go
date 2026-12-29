@@ -52,7 +52,7 @@ events)
   tail -n +$((skip+1)) "$D/events"
   echo $((total)) > "$CF";;
 next) echo '{"items":[{"task":"t-1","state":"implementing","action":"review","who":"agent","transitions":[]}]}';;
-task) echo '[]';;
+task) if [ -f "$D/tasks" ]; then cat "$D/tasks"; else echo '[]'; fi;;
 esac
 exit 0
 `

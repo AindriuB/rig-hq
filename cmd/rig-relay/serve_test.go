@@ -95,6 +95,8 @@ func TestServeCommandFollowsLoginAllowAndDeny(t *testing.T) {
 	h.devTokens["first"], h.devTokens["second"] = true, true
 	const settings = `{"interval":"300ms","environment":"box-9"}`
 	e.write(e.config, settings, 0o600)
+	// An inherited variable would point every git at one repository.
+	t.Setenv("GIT_DIR", t.TempDir())
 	stop := e.serve()
 
 	sent := func(token string) (bodies []string) {
