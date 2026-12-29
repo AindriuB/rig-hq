@@ -21,6 +21,7 @@ import (
 
 	"github.com/AindriuB/rig-hq/internal/relay"
 	"github.com/AindriuB/rig-hq/internal/relay/client"
+	"github.com/AindriuB/rig-hq/internal/relay/machine"
 	"github.com/AindriuB/rig-hq/internal/relay/oidcdev"
 	"github.com/AindriuB/rig-hq/internal/relay/relayconf"
 	"github.com/AindriuB/rig-hq/internal/relay/secret"
@@ -56,6 +57,10 @@ commands:
   uninstall --repo DIR [--server URL] [--config FILE] [--store keychain|file] [--store-file PATH]
                          remove that service and revoke its service token; the checkpoint and
                          the developer credential stay
+  allow PATTERN --server URL --team T [--remove] [--config FILE]
+                         let repos that match PATTERN (host/owner/name or host/owner/*) be sent to URL
+  deny PATTERN [--remove] [--config FILE]
+                         never send repos that match PATTERN
   version                print the version
 `
 
@@ -91,6 +96,10 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdin i
 		return statusCmd(ctx, args[1:], getenv, stdout, stderr)
 	case "uninstall":
 		return uninstallCmd(ctx, args[1:], getenv, stdout, stderr)
+	case "allow":
+		return ruleCmd(machine.ActionAllow, args[1:], stderr)
+	case "deny":
+		return ruleCmd(machine.ActionDeny, args[1:], stderr)
 	default:
 		fmt.Fprintf(stderr, "rig-relay: unknown command\n\n%s", usage)
 		return 2
