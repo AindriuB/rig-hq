@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/AindriuB/rig-hq/internal/relay/source"
@@ -100,9 +101,7 @@ func (l *Loop) readWorkflow(ctx context.Context, st Stamps) {
 	if l.wfFailed && st.Settings == l.wfFailStamp && l.since(l.wfFailAt) < retryEvery {
 		return
 	}
-	rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	w, err := l.ReadWorkflow(rctx)
+	w, err := l.ReadWorkflow(ctx)
 	if err != nil {
 		l.wfFailed, l.wfFailStamp, l.wfFailAt = true, st.Settings, l.now()
 		l.Log.Warn("workflow read failed", "err", err)
@@ -131,9 +130,27 @@ func (l *Loop) scanDone(st Stamps, ok bool) {
 	}
 }
 
-// feed is the state of the workflow checks or of the review heads.
-type feed[T any] struct {
-	kept  []T // the last good result
+// SharedCheck is the checks and review heads of one repo, for the Loops of
+// each of its servers: one read serves them all, under one cost limit. The
+// Loops need Stamps that agree, and are given it before Run.
+type SharedCheck struct {
+	checks reading[workflowcheck.Observation]
+	heads  reading[reviewhead.Observation]
+}
+
+// NewSharedCheck returns an empty SharedCheck.
+func NewSharedCheck() *SharedCheck {
+	s := &SharedCheck{}
+	s.checks.lock, s.heads.lock = make(chan struct{}, 1), make(chan struct{}, 1)
+	return s
+}
+
+// reading is the last read of the workflow checks or of the review heads.
+type reading[T any] struct {
+	lock chan struct{} // nil: one Loop's own
+
+	n     uint64 // good reads so far
+	kept  []T    // the last good result
 	good  bool
 	stamp Stamps // of the cycle that made kept
 	at    moment
@@ -142,10 +159,16 @@ type feed[T any] struct {
 	failStamp Stamps
 	failAt    moment
 
-	ran    bool
-	ranAt  moment // end of the last run, good or not
-	cost   time.Duration
-	sentAt moment // last send attempt
+	ran   bool
+	ranAt moment // end of the last run, good or not
+	cost  time.Duration
+}
+
+// feed is what one Loop has read and sent of either.
+type feed[T any] struct {
+	own    reading[T] // unused with a SharedCheck
+	seen   uint64     // the read last sent
+	sentAt moment     // last send attempt
 }
 
 type feedOps[T any] struct {
@@ -155,55 +178,77 @@ type feedOps[T any] struct {
 	failText string
 }
 
-func (l *Loop) feedCycle(ctx context.Context, f *feed[workflowcheck.Observation], st Stamps) {
+func (l *Loop) feedCycle(ctx context.Context, r *reading[workflowcheck.Observation], f *feed[workflowcheck.Observation], st Stamps) {
 	every := l.CheckEvery
 	if every == 0 {
 		every = retryEvery
 	}
-	runFeed(ctx, l, f, st, every, feedOps[workflowcheck.Observation]{
+	runFeed(ctx, l, r, f, st, every, feedOps[workflowcheck.Observation]{
 		read: l.WorkflowChecks, send: l.sendChecks, failText: "workflow check failed",
 		restamp: func(o *workflowcheck.Observation, at time.Time) { o.ObservedAt = at },
 	})
 }
 
-func runFeed[T any](ctx context.Context, l *Loop, f *feed[T], st Stamps, every time.Duration, ops feedOps[T]) {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	due := !f.good || st != f.stamp || l.since(f.at) >= fullEvery
-	if f.failed && st == f.failStamp && l.since(f.failAt) < every {
+func runFeed[T any](ctx context.Context, l *Loop, r *reading[T], f *feed[T], st Stamps, every time.Duration, ops feedOps[T]) {
+	unlock := func() {}
+	if r.lock != nil {
+		select {
+		case r.lock <- struct{}{}:
+		case <-ctx.Done():
+			return
+		}
+		unlock = sync.OnceFunc(func() { <-r.lock })
+		defer unlock()
+		// Another Loop may have read since this cycle's stamps were taken.
+		st = l.Stamps()
+	}
+	due := !r.good || st != r.stamp || l.since(r.at) >= fullEvery
+	if r.failed && st == r.failStamp && l.since(r.failAt) < every {
 		due = false
 	}
-	if f.ran && l.since(f.ranAt) < min(costFactor*f.cost, fullEvery) {
+	if r.ran && l.since(r.ranAt) < min(costFactor*r.cost, fullEvery) {
 		due = false
 	}
 	if due {
 		start := l.now()
 		mctx, cpu := source.MeterCPU(ctx)
 		out, err := ops.read(mctx)
-		f.ran, f.ranAt, f.cost = true, l.now(), *cpu
+		r.ran, r.ranAt, r.cost = true, l.now(), *cpu
 		if err != nil {
-			f.failed, f.failStamp, f.failAt = true, st, start
-			l.Log.Warn(ops.failText)
+			// A Loop that is stopping does not make the others wait to retry.
+			if ctx.Err() == nil {
+				r.failed, r.failStamp, r.failAt = true, st, start
+				l.Log.Warn(ops.failText)
+			}
 			return
 		}
-		f.kept, f.good, f.failed, f.stamp, f.at = out, true, false, st, start
-		f.sentAt = l.now()
+		r.kept, r.good, r.failed, r.stamp, r.at = out, true, false, st, start
+		r.n++
+		f.seen, f.sentAt = r.n, l.now()
+		unlock() // no other Loop waits for this one's server
 		ops.send(ctx, out)
 		return
 	}
-	if !f.good || len(f.kept) == 0 || l.since(f.sentAt) < every {
+	good, kept, n, stamp, at := r.good, r.kept, r.n, r.stamp, r.at
+	unlock()
+	fresh := f.seen != n // another Loop's read, not yet sent here
+	if !good || len(kept) == 0 || (!fresh && l.since(f.sentAt) < every) {
 		return
 	}
 	// The kept result is only true while nothing has moved: look again.
 	look := l.now()
-	if l.Stamps() != f.stamp {
+	current := l.Stamps() == stamp
+	// A new result goes out even if the repo moved since, as the reader's did.
+	if !current && !(fresh && l.since(at) < every) {
 		return
 	}
-	out := slices.Clone(f.kept)
-	for i := range out {
-		ops.restamp(&out[i], look.wall.UTC())
+	out := slices.Clone(kept)
+	if current {
+		for i := range out {
+			ops.restamp(&out[i], look.wall.UTC())
+		}
 	}
-	f.sentAt = look
+	f.seen, f.sentAt = n, look
 	ops.send(ctx, out)
 }
 
@@ -211,15 +256,21 @@ func runFeed[T any](ctx context.Context, l *Loop, f *feed[T], st Stamps, every t
 func (l *Loop) report(ctx context.Context, st Stamps) {
 	if l.Stamps == nil {
 		l.reportHeads(ctx)
-		l.reportWorkflow(ctx)
+		if l.err == nil {
+			l.reportWorkflow(ctx)
+		}
 		return
+	}
+	checks, heads := &l.checks.own, &l.heads.own
+	if l.Shared != nil {
+		checks, heads = &l.Shared.checks, &l.Shared.heads
 	}
 	// No check is run or resent under a workflow that could not be read.
 	if l.WorkflowChecks != nil && !l.wfStale {
-		l.feedCycle(ctx, &l.checks, st)
+		l.feedCycle(ctx, checks, &l.checks, st)
 	}
-	if l.ReviewHeads != nil {
-		runFeed(ctx, l, &l.heads, st, retryEvery, feedOps[reviewhead.Observation]{
+	if l.ReviewHeads != nil && l.err == nil {
+		runFeed(ctx, l, heads, &l.heads, st, retryEvery, feedOps[reviewhead.Observation]{
 			read: l.ReviewHeads, send: l.sendHeads, failText: "review head scan failed",
 			restamp: func(o *reviewhead.Observation, at time.Time) { o.ObservedAt = at },
 		})
