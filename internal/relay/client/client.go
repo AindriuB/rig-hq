@@ -104,7 +104,13 @@ type Error struct {
 	Detail     string
 	RetryAfter time.Duration
 	Events     []EventError
+	// Cause is the token source's error, if that is why there was no token.
+	// Error leaves it out.
+	Cause error
 }
+
+// Unwrap returns the token source's error.
+func (e *Error) Unwrap() error { return e.Cause }
 
 func (e *Error) Error() string {
 	s := fmt.Sprintf("relay ingest %s", e.Class)
@@ -185,7 +191,7 @@ func (c *Client) post(ctx context.Context, src Source, items []Item, refreshed *
 			}
 			*refreshed = true
 			if err := r.Refresh(ctx); err != nil {
-				return Result{}, &Error{Class: Unauthorized, Status: e.Status, Code: e.Code, Detail: "token refresh failed"}
+				return Result{}, &Error{Class: Unauthorized, Status: e.Status, Code: e.Code, Detail: "token refresh failed", Cause: err}
 			}
 			continue
 		}
@@ -196,7 +202,7 @@ func (c *Client) post(ctx context.Context, src Source, items []Item, refreshed *
 func (c *Client) once(ctx context.Context, src Source, items []Item) (Result, error) {
 	tok, err := c.Tokens.Token(ctx)
 	if err != nil {
-		return Result{}, &Error{Class: Unauthorized, Detail: "no token available"}
+		return Result{}, &Error{Class: Unauthorized, Detail: "no token available", Cause: err}
 	}
 	url := strings.TrimRight(c.BaseURL, "/") + "/v1/events"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(encodeBody(src, items)))
@@ -237,7 +243,7 @@ func (c *Client) once(ctx context.Context, src Source, items []Item) (Result, er
 		} `json:"errors"`
 	}
 	if rerr == nil && json.Unmarshal(body, &p) == nil {
-		e.Code, e.Detail = p.Code, p.Detail
+		e.Code, e.Detail = redact(p.Code, tok), redact(p.Detail, tok)
 		if e.Code == "INVALID_EVENTS" {
 			for _, x := range p.Errors {
 				e.Events = append(e.Events, EventError{Index: x.Index, ID: x.ID, Field: x.Field, Reason: x.Reason})

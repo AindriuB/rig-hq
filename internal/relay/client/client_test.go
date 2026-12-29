@@ -584,3 +584,43 @@ func TestNearLimitDefinitionUnescaped(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+type failingSource struct{ err error }
+
+func (f failingSource) Token(context.Context) (string, error) { return "", f.err }
+
+func TestSharedLoginTokenErrorCarriesItsCause(t *testing.T) {
+	why := errors.New("issuer said invalid_grant")
+	_, err := newClient("http://127.0.0.1:1", failingSource{why}).Post(ctx, src, nil)
+	if !errors.Is(err, why) || err.Error() != "relay ingest unauthorized: no token available" {
+		t.Fatalf("token: %v (cause %v)", err, errors.Unwrap(err))
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		problem(w, 401, "UNAUTHENTICATED", nil)
+	}))
+	defer srv.Close()
+	_, err = newClient(srv.URL, &failingRefresh{tokens{sentinel}, why}).Post(ctx, src, nil)
+	if !errors.Is(err, why) || err.Error() != "relay ingest unauthorized: status 401 UNAUTHENTICATED: token refresh failed" {
+		t.Fatalf("refresh: %v (cause %v)", err, errors.Unwrap(err))
+	}
+}
+
+type failingRefresh struct {
+	tokens
+	err error
+}
+
+func (f *failingRefresh) Refresh(context.Context) error { return f.err }
+
+func TestSharedLoginServerCannotEchoToken(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		problem(w, 500, "BAD_"+sentinel, map[string]any{"detail": "you sent " + r.Header.Get("Authorization")})
+	}))
+	defer srv.Close()
+	_, err := newClient(srv.URL, &tokens{sentinel}).Post(ctx, src, nil)
+	var e *client.Error
+	if !errors.As(err, &e) || e.Code != "BAD_[redacted]" || strings.Contains(err.Error(), sentinel) {
+		t.Fatalf("err = %v", err)
+	}
+}

@@ -52,6 +52,7 @@ const (
 type Loop struct {
 	WorkflowChecks  func(context.Context) ([]workflowcheck.Observation, error)
 	nextCheck       time.Time
+	CheckEvery      time.Duration // between workflow checks; 0 = 30 s
 	ReviewHeads     func(context.Context) ([]reviewhead.Observation, error)
 	nextObservation time.Time
 	State           State
@@ -343,7 +344,11 @@ func (l *Loop) reportWorkflow(ctx context.Context) {
 	if l.WorkflowChecks == nil || time.Now().Before(l.nextCheck) {
 		return
 	}
-	l.nextCheck = time.Now().Add(30 * time.Second)
+	every := l.CheckEvery
+	if every == 0 {
+		every = 30 * time.Second
+	}
+	l.nextCheck = time.Now().Add(every)
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	checks, err := l.WorkflowChecks(ctx)
@@ -357,7 +362,11 @@ func (l *Loop) reportWorkflow(ctx context.Context) {
 		n := min(len(checks), workflowcheck.BatchSize)
 		src.WorkflowChecks = checks[:n]
 		if _, err := l.Poster.Post(ctx, src, nil); err != nil {
-			l.Log.Warn("workflow report failed")
+			attrs := []any{"err", err}
+			if cause := errors.Unwrap(err); cause != nil {
+				attrs = append(attrs, "cause", cause)
+			}
+			l.Log.Warn("workflow report failed", attrs...)
 			return
 		}
 		checks = checks[n:]

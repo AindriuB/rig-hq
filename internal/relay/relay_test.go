@@ -15,6 +15,7 @@ import (
 	"github.com/AindriuB/rig-hq/internal/relay/source"
 	"github.com/AindriuB/rig-hq/internal/relay/state"
 	"github.com/AindriuB/rig-hq/internal/reviewhead"
+	"github.com/AindriuB/rig-hq/internal/workflowcheck"
 )
 
 type fakeState struct {
@@ -480,5 +481,41 @@ func TestReviewReportFailureLeavesEventCursorCommitted(t *testing.T) {
 	r.loop.reportHeads(context.Background())
 	if len(r.po.srcs) != 1 {
 		t.Fatal("unthrottled heartbeat")
+	}
+}
+
+func TestSharedLoginWorkflowReportFailureSaysWhy(t *testing.T) {
+	r := newRig(0)
+	r.loop.WorkflowChecks = func(context.Context) ([]workflowcheck.Observation, error) {
+		return []workflowcheck.Observation{{Task: "T"}}, nil
+	}
+	cause := errors.New("oidcdev: refresh token rejected (invalid_grant)")
+	r.po.replies = []error{&client.Error{Class: client.Unauthorized, Detail: "no token available", Cause: cause}}
+	if code := r.loop.Run(context.Background()); code != 0 {
+		t.Fatalf("exit %d: %s", code, r.logs)
+	}
+	for _, want := range []string{"workflow report failed", "no token available", "invalid_grant"} {
+		if !strings.Contains(r.logs.String(), want) {
+			t.Errorf("log lacks %q: %s", want, r.logs)
+		}
+	}
+}
+
+func TestSharedLoginCheckInterval(t *testing.T) {
+	r := newRig(0)
+	r.loop.Once = false
+	r.loop.CheckEvery = time.Nanosecond
+	cycles := 0
+	r.loop.Wait = func(context.Context, time.Duration) error {
+		if cycles++; cycles == 3 {
+			return context.Canceled
+		}
+		time.Sleep(time.Millisecond)
+		return nil
+	}
+	checks := 0
+	r.loop.WorkflowChecks = func(context.Context) ([]workflowcheck.Observation, error) { checks++; return nil, nil }
+	if code := r.loop.Run(context.Background()); code != 0 || checks != 3 {
+		t.Fatalf("exit %d, %d checks", code, checks)
 	}
 }
