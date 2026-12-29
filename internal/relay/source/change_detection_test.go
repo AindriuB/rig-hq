@@ -84,3 +84,11 @@ func TestChangeWorkflowReadNamesItsFile(t *testing.T) {
 		t.Fatalf("%+v", w)
 	}
 }
+
+func TestChangeCommandThatSucceededIsNotFailedByAChildHoldingTheOutput(t *testing.T) {
+	bin := script(t, `echo '{"workflow":{"name":"w","version":2}}'`+"\nsleep 3 &\nexit 0")
+	n, v, _, _, err := Runner{Bin: bin, Repo: "/r"}.Workflow(context.Background())
+	if err != nil || n != "w" || v != 2 {
+		t.Fatalf("err=%v %q %d", err, n, v)
+	}
+}

@@ -365,7 +365,9 @@ func (r Runner) run(ctx context.Context, name string, args ...string) ([]byte, e
 	if ps := cmd.ProcessState; ps != nil {
 		AddCPU(ctx, ps.UserTime()+ps.SystemTime())
 	}
-	if err != nil {
+	// As in Scan: a command that exited 0 did not fail because a child of it holds the pipes.
+	if err != nil &&
+		!(errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState != nil && cmd.ProcessState.Success()) {
 		if l := strings.TrimSpace(stderr.String()); l != "" {
 			return nil, fmt.Errorf("%s %s: %v: %s", name, args[0], err, l)
 		}
