@@ -56,6 +56,12 @@ func TestOldServiceWrappedIsReportedAndNeverComplete(t *testing.T) {
 			"a specifier":            {line("/src/%i"), pairs("", hq)},
 			"an escaped quote":       {line(`"/src/a\" b"`), pairs("", hq)},
 			"a quoted space":         {line(`'/src/my app'`), pairs("/src/my app", hq)},
+			"a backslash in quotes":  {line(`'/src/a\'`), pairs("", hq)},
+			"a hash in a word":       {line("/src/a#b"), pairs("/src/a#b", hq)},
+			"a server to normalise":  {sh("rig-relay run --repo /src/a --server HTTPS://HQ.example/"), pairs("/src/a", hq)},
+			"signs in comments":      {[]string{script("c.sh", "#!/bin/sh\n# see <\n"+a+"\n# or >\"\n/opt/bin/rig-relay run --repo /src/c --server "+hq+"\necho \"x\"\n")}, pairs("/src/a", hq, "/src/c", hq)},
+			"perl code":              {[]string{"/usr/bin/perl", "-e", "system 'rig-relay'"}, nil},
+			"no first line, nested":  {[]string{"/bin/sh", script("n.sh", "true\n"+script("inner3.sh", a+"\n")+"\n")}, pairs("/src/a", hq)},
 		}
 		for name, c := range cases {
 			t.Run(goos+" "+name, func(t *testing.T) {
@@ -91,7 +97,12 @@ func TestOldServiceFollowsScriptsToALimit(t *testing.T) {
 		}
 		b.put(t, svc{name: "x", argv: []string{chain(maxDepth)}})
 		got := reads(t)
-		if s := b.one(t); !slices.Equal(s.Pairs, pairs("/src/a", "")) || len(slices.Compact(slices.Sorted(slices.Values(*got)))) != 1+maxDepth { // the service file too
+		// The service file, and each script once; a unit is read twice.
+		want := 1 + maxDepth
+		if goos == "linux" {
+			want += maxDepth
+		}
+		if s := b.one(t); !slices.Equal(s.Pairs, pairs("/src/a", "")) || len(*got) != want {
 			t.Errorf("%s: %v, read %v", goos, s.Pairs, *got)
 		}
 		b.put(t, svc{name: "x", argv: []string{chain(maxDepth + 1)}})
@@ -197,5 +208,58 @@ func TestOldServiceRestoreOneServiceAtATime(t *testing.T) {
 		if !slices.Equal(r.Files, []string{file}) || !slices.Equal(r.Conflicts, []string{file}) || !strings.Contains(read(t, file), "second") {
 			t.Errorf("%+v", r)
 		}
+		write(t, file, "edited", 0o644)
+		if r := restore(t, b); !slices.Equal(r.Conflicts, []string{file}) {
+			t.Errorf("%+v", r)
+		}
 	})
+}
+
+// With a working folder: only the program or script the service starts may be
+// named relative to it, and a bare program is looked up in PATH.
+func TestOldServiceWorkingFolder(t *testing.T) {
+	for _, goos := range platforms {
+		b := newBox(t, goos)
+		extra := "\t<key>WorkingDirectory</key>\n\t<string>" + b.home + "</string>\n"
+		if goos == "linux" {
+			extra = "WorkingDirectory=" + b.home + "\n"
+		}
+		creds := filepath.Join(b.home, "sub", "creds")
+		write(t, creds, "rig-relay\n", 0o755)
+		write(t, filepath.Join(b.home, "w"), "rig-relay run --repo /src/a\n", 0o644)
+		write(t, filepath.Join(b.home, "rig-relay"), "#!/bin/sh\n", 0o755)
+		t.Run(goos+" relative in a text", func(t *testing.T) {
+			os.RemoveAll(b.dir())
+			b.put(t, svc{name: "x", argv: []string{"/bin/sh", "-c", "sub/creds; /bin/sh sub/creds; rig-relay status"}, extra: extra})
+			got := reads(t)
+			b.one(t)
+			if slices.Contains(*got, creds) {
+				t.Errorf("read %v", *got)
+			}
+		})
+		t.Run(goos+" a long option", func(t *testing.T) {
+			os.RemoveAll(b.dir())
+			b.put(t, svc{name: "x", argv: []string{"/bin/bash", "--norc", "w"}, extra: extra})
+			if s := b.one(t); !slices.Equal(s.Pairs, pairs("/src/a", "")) {
+				t.Errorf("%v", s.Pairs)
+			}
+		})
+		t.Run(goos+" a bare rig-relay", func(t *testing.T) {
+			os.RemoveAll(b.dir())
+			b.put(t, svc{name: "x", argv: []string{"rig-relay", "run", "--repo", "/src/a", "--server", hq}, extra: extra})
+			if s := b.one(t); !s.Understood() {
+				t.Errorf("%v", s.Problems)
+			}
+		})
+	}
+}
+
+// systemd expands a variable in a shell's line; what is written out beside it
+// is still given.
+func TestOldServiceWrappedUnitWithAVariable(t *testing.T) {
+	b := newBox(t, "linux")
+	write(t, b.file("x"), "[Service]\nExecStart=/bin/sh -c 'echo $X; rig-relay run --repo /src/a --server "+hq+"'\n", 0o644)
+	if s := b.one(t); !slices.Equal(s.Pairs, pairs("/src/a", hq)) || !s.Partial {
+		t.Errorf("%q partial %v", s.Pairs, s.Partial)
+	}
 }

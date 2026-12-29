@@ -124,7 +124,7 @@ func texts(argv []string, wd string) (out []string) {
 		case inline:
 			out = append(out, words[i])
 			if shell {
-				walk(words[i], depth)
+				walk(words[i], depth+1)
 			}
 		case depth == 0 || filepath.IsAbs(words[i]):
 			read(words[i], depth, shell)
@@ -153,7 +153,7 @@ func scriptText(path string) (string, bool) {
 	return string(data), true
 }
 
-// isScript reports whether the program argv starts is a script.
+// isScript reports whether the program argv starts is a text file, not a binary.
 func isScript(path, wd string) bool {
 	if !strings.Contains(path, "/") {
 		return false
@@ -161,14 +161,16 @@ func isScript(path, wd string) bool {
 	if !filepath.IsAbs(path) {
 		path = filepath.Join(wd, path)
 	}
-	text, ok := scriptText(path)
-	return ok && strings.HasPrefix(text, "#!")
+	_, ok := scriptText(path)
+	return ok
 }
 
 // plain is w when it is written out, or "" when a shell or systemd may read it
 // as something else.
 func plain(w string) string {
-	if strings.ContainsAny(w, "\\*?[]{}~$`%"+unreadMark) {
+	// systemd's mark ends a word; what makes it unread is checked below.
+	w = strings.TrimSuffix(w, unreadMark)
+	if strings.ContainsAny(w, "\\*?[]{}~$`%") {
 		return ""
 	}
 	return w

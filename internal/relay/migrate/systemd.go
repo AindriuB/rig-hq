@@ -377,7 +377,7 @@ func serviceEntry(u unitFile, home string, e *entry) error {
 			e.argvs = append(e.argvs, argv)
 		}
 	}
-	several := len(e.argvs) > 0 && len(starts) > 1
+	several := len(starts) > 1
 	// Another line counts only when it starts a relay; what it holds otherwise
 	// says nothing about the unit.
 	for _, key := range slices.Sorted(maps.Keys(others)) {
