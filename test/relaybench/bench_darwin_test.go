@@ -30,8 +30,15 @@ const (
 	busyLimit = 35.0
 )
 
-// Task counts of the 12 repos; the last three also get the busy case's writes.
-var taskCounts = []int{5, 8, 10, 15, 20, 30, 40, 50, 60, 80, 120, 180}
+// The 12 repos: most tasks of a repo are finished, as in real ones, and rig
+// next costs more with each open task. One repo has many open tasks.
+var (
+	taskCounts = []int{5, 8, 10, 15, 20, 30, 40, 50, 60, 80, 120, 180}
+	openCounts = []int{2, 1, 2, 3, 1, 4, 2, 3, 55, 4, 4, 4}
+	// busyRepos get the busy case's writes: one large, one medium and the one
+	// with many open tasks.
+	busyRepos = []int{8, 9, 11}
+)
 
 // server is a fake rig-hq ingest endpoint.
 type server struct {
@@ -168,7 +175,11 @@ func TestRelayCPU(t *testing.T) {
 				run("git", "commit", "-q", "--allow-empty", "-m", "a") &&
 				run("git", "commit", "-q", "--allow-empty", "-m", "b")
 			for k := 0; ok && k < taskCounts[i]; k++ {
-				ok = run(rig, "task", "new", "--slug", fmt.Sprintf("t%d", k), "--title", "bench")
+				slug := fmt.Sprintf("t%d", k)
+				ok = run(rig, "task", "new", "--slug", slug, "--title", "bench")
+				if ok && k >= openCounts[i] {
+					ok = run(rig, "task", "move", slug, "dropped", "--reason", "bench")
+				}
 			}
 		}()
 	}
@@ -178,9 +189,13 @@ func TestRelayCPU(t *testing.T) {
 	}
 	tasks := 0
 	for i, repo := range repos {
-		_, ps := command(t, repo, rig, "next", "--json")
-		t.Logf("repo%-2d %3d tasks, one rig next %.2f CPU s", i, taskCounts[i], (ps.UserTime() + ps.SystemTime()).Seconds())
-		tasks += taskCounts[i]
+		out, ps := command(t, repo, rig, "next", "--json")
+		var next struct{ Items []json.RawMessage }
+		if err := json.Unmarshal([]byte(out), &next); err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("repo%-2d %3d tasks, %2d checked, one rig next %.2f CPU s", i, taskCounts[i], len(next.Items), (ps.UserTime() + ps.SystemTime()).Seconds())
+		tasks += len(next.Items)
 	}
 
 	hq := &server{seen: map[string]time.Time{}}
@@ -278,6 +293,12 @@ func TestRelayCPU(t *testing.T) {
 		load1, _ := command(t, root, "sysctl", "-n", "vm.loadavg")
 		t.Logf("%s: %.2f%% of one core (relays %.2f%%, children %.2f%%) over %.0f s; %d posts, %d events, %d checks, oldest check %s; load %s",
 			name, total, percent(own), percent(children), elapsed, posts, events, checks, oldest.Round(time.Second), strings.TrimSpace(load1))
+		warnings := 0
+		for _, f := range logs {
+			b, _ := os.ReadFile(f.Name())
+			warnings += strings.Count(string(b), "level=WARN") + strings.Count(string(b), "level=ERROR")
+		}
+		t.Logf("%s: %d relay warnings and errors so far", name, warnings)
 		if total >= limit {
 			t.Errorf("%s: %.2f%% of one core, limit %.0f%%", name, total, limit)
 		}
@@ -287,7 +308,6 @@ func TestRelayCPU(t *testing.T) {
 
 	notes := 0
 	measure("busy", busyLimit, func(stop <-chan struct{}) {
-		busy := repos[len(repos)-3:]
 		// 16 writes a minute: 12 events and 4 branch moves.
 		tick := time.NewTicker(time.Minute / 16)
 		defer tick.Stop()
@@ -297,16 +317,15 @@ func TestRelayCPU(t *testing.T) {
 				return
 			case <-tick.C:
 			}
-			k := rand.IntN(len(busy))
+			k := busyRepos[rand.IntN(len(busyRepos))]
 			var cmd *exec.Cmd
 			if i%4 == 3 {
 				cmd = exec.Command("git", "branch", "-f", "task/bench", []string{"HEAD", "HEAD~1"}[(i/4)%2])
 			} else {
-				n := taskCounts[len(repos)-3+k]
-				cmd = exec.Command(rig, "note", "add", fmt.Sprintf("t%d", rand.IntN(n)), "--kind", "bench", "--text", "bench")
+				cmd = exec.Command(rig, "note", "add", fmt.Sprintf("t%d", rand.IntN(openCounts[k])), "--kind", "bench", "--text", "bench")
 				notes++
 			}
-			cmd.Dir = busy[k]
+			cmd.Dir = repos[k]
 			if out, err := cmd.CombinedOutput(); err != nil {
 				t.Errorf("%v: %v %s", cmd.Args, err, out)
 				return
