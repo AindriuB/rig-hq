@@ -3,6 +3,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -25,7 +26,6 @@ import (
 	"github.com/AindriuB/rig-hq/internal/relay/secret"
 	"github.com/AindriuB/rig-hq/internal/relay/source"
 	"github.com/AindriuB/rig-hq/internal/relay/state"
-	"github.com/AindriuB/rig-hq/internal/workflowcheck"
 )
 
 var version = "dev"
@@ -312,6 +312,10 @@ func readCredential(ctx context.Context, st secret.Store, account string) (crede
 // Waits of the relay, which tests shorten; 0 keeps the default.
 var (
 	refusedWait, warnWait, workflowCheckEvery time.Duration
+	// scanIdleLimit is how long a scan may print nothing.
+	scanIdleLimit time.Duration
+	// tuneLoop lets a test replace the loop's clock and waits.
+	tuneLoop func(*relay.Loop)
 	// onboardLockWait is how long install and status wait for the renewal lock.
 	onboardLockWait = 30 * time.Second
 )
@@ -457,7 +461,7 @@ func runRelay(ctx context.Context, p relayRun) int {
 		fmt.Fprintf(p.stderr, "rig-relay: "+format+"\n", a...)
 		return 1
 	}
-	runner := source.Runner{Bin: cfg.Rig, Repo: p.repo, Stderr: p.stderr}
+	runner := source.Runner{Bin: cfg.Rig, Repo: p.repo, Stderr: p.stderr, IdleLimit: scanIdleLimit}
 	common, err := runner.CommonDir(ctx)
 	if err != nil {
 		return fail("%v", err)
@@ -495,15 +499,23 @@ func runRelay(ctx context.Context, p relayRun) int {
 	if err != nil {
 		return fail("%v", err)
 	}
-	wfName, wfVersion, wfDef, wfReason, err := runner.Workflow(ctx)
+	wf, err := runner.WorkflowRead(ctx)
 	if err != nil {
 		return fail("%v", err)
 	}
-	if wfDef != nil {
-		log.Info("workflow", "workflow", wfName, "version", wfVersion, "definition", "sent")
-	} else {
-		log.Info("workflow", "workflow", wfName, "version", wfVersion, "definition", "none", "reason", wfReason)
+	logWorkflow := func(w source.WorkflowInfo) {
+		if w.Definition != nil {
+			log.Info("workflow", "workflow", w.Name, "version", w.Version, "definition", "sent")
+		} else {
+			log.Info("workflow", "workflow", w.Name, "version", w.Version, "definition", "none", "reason", w.Reason)
+		}
 	}
+	logWorkflow(wf)
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return fail("%v", err)
+	}
+	paths := &relay.Paths{CommonDir: common, Home: home, Workflow: wf.Path}
 
 	retried := false
 	loop := &relay.Loop{
@@ -516,7 +528,7 @@ func runRelay(ctx context.Context, p relayRun) int {
 			Tokens:    p.tokens,
 			UserAgent: "rig-relay/" + version,
 		},
-		Source:    client.Source{Repo: repoKey, Clone: cloneID, WorkflowName: wfName, WorkflowVersion: wfVersion, Definition: wfDef, Environment: cfg.Environment},
+		Source:    client.Source{Repo: repoKey, Clone: cloneID, WorkflowName: wf.Name, WorkflowVersion: wf.Version, Definition: wf.Definition, Environment: cfg.Environment},
 		MaxEvents: cfg.MaxEvents,
 		MaxBytes:  cfg.MaxBytes,
 		Interval:  cfg.Interval,
@@ -524,17 +536,21 @@ func runRelay(ctx context.Context, p relayRun) int {
 		FromStart: p.fromStart,
 		Log:       log,
 	}
-	if p.watchWorkflow {
-		loop.WorkflowChecks = func(ctx context.Context) ([]workflowcheck.Observation, error) {
-			name, version, _, _, err := runner.Workflow(ctx)
-			if err != nil {
-				return nil, err
-			}
-			if name != wfName || version != wfVersion {
-				return nil, errors.New("workflow changed since relay startup")
-			}
-			return runner.WorkflowChecks(ctx)
+	loop.Stamps = paths.Stamps
+	loop.ReadWorkflow = func(ctx context.Context) (relay.Workflow, error) {
+		w, err := runner.WorkflowRead(ctx)
+		if err != nil {
+			return relay.Workflow{}, err
 		}
+		paths.Workflow = w.Path
+		if w.Name != wf.Name || w.Version != wf.Version || !bytes.Equal(w.Definition, wf.Definition) {
+			logWorkflow(w)
+		}
+		wf = w
+		return relay.Workflow{Name: w.Name, Version: w.Version, Definition: w.Definition}, nil
+	}
+	if p.watchWorkflow {
+		loop.WorkflowChecks = runner.WorkflowChecks
 	}
 	if p.watchHeads {
 		loop.ReviewHeads = runner.ReviewHeads
@@ -545,6 +561,9 @@ func runRelay(ctx context.Context, p relayRun) int {
 			retried = true
 			return errors.New("sync not retried")
 		}
+	}
+	if tuneLoop != nil {
+		tuneLoop(loop)
 	}
 	code := loop.Run(ctx)
 	if retried && code == 0 {

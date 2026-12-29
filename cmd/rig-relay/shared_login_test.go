@@ -197,6 +197,7 @@ func twoRelays(t *testing.T, expiresIn int, during func(ctx context.Context, is 
 		args, _ := json.Marshal(e.runArgs(in.srv.URL, "--workflow-checks", "--interval", "200ms"))
 		relays = append(relays, startChild(t, "TestSharedLoginChildRelay", childEnv+"="+string(args)))
 	}
+	defer churn(t, a.repo, b.repo)()
 	ctx, cancel := context.WithCancel(context.Background())
 	over := make(chan struct{})
 	go func() {

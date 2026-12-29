@@ -892,6 +892,7 @@ func TestRunKeepsPostingWhenTokenSaveFails(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Chmod(e.cfgDir, 0o700) })
 
+	defer churn(t, e.repo)()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	type res struct {
