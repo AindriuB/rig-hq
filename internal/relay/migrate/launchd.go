@@ -137,7 +137,7 @@ func launchdEntry(d map[string]any, e *entry) error {
 			argv[0] = p
 		}
 	}
-	e.argv = argv
+	e.argvs = [][]string{argv}
 	e.name, _ = d["Label"].(string)
 	if wd, ok := d["WorkingDirectory"].(string); ok && filepath.IsAbs(wd) {
 		e.wd = wd

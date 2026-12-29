@@ -20,10 +20,16 @@ import (
 // maxFile bounds what is read of a service file or a wrapper script.
 const maxFile = 1 << 20
 
+// readFile is replaced by a test that records what is opened.
+var readFile = os.ReadFile
+
 // entry is one service file as its platform reader saw it.
 type entry struct {
-	file, name  string
-	argv        []string // argv[0] is the program that is run
+	file, name string
+	// argvs holds each command that may run rig-relay; argv[0] is the program.
+	argvs [][]string
+	// hidden is set when systemd adds something that is not read.
+	hidden      bool
 	env         map[string]string
 	wd          string // folder relative paths start from
 	problems    []string
@@ -78,14 +84,24 @@ func Find(ctx context.Context, goos string, env install.Env, chosen map[string]m
 func describe(ctx context.Context, goos string, env install.Env, e entry) (Service, bool) {
 	s := Service{File: e.file, Name: e.name, Timers: e.timers, TimerFiles: e.timerFiles, installable: e.installable}
 	if e.unreadable != "" {
-		s.Problems = []string{e.unreadable}
+		s.Problems, s.Partial = []string{e.unreadable}, true
 		return s, true
 	}
-	args, wrapped, ok := command(e.argv, e.wd)
-	if !ok {
+	var runs []invocation
+	found, partial := false, e.hidden
+	for _, argv := range e.argvs {
+		r, p, ok := command(argv, e.wd)
+		runs, partial, found = append(runs, r...), partial || p, found || ok
+	}
+	if !found {
 		return Service{}, false
 	}
-	f := parseArgs(args)
+	first := invocation{wrapped: true}
+	if len(runs) > 0 {
+		first = runs[0]
+	}
+	wrapped := first.wrapped
+	f := parseArgs(first.args)
 	if wrapped {
 		s.Problems = append(s.Problems, "a wrapper script or shell is around the command")
 	} else {
@@ -113,16 +129,58 @@ func describe(ctx context.Context, goos string, env install.Env, e entry) (Servi
 		s.NotKept = append(s.NotKept, "timer mode")
 	}
 
+	lost := readPair(ctx, goos, env, e, first, f, &s)
+	// The other runs are read only for their pairs.
+	pairs := []Pair{}
+	if len(runs) > 0 {
+		pairs, partial = append(pairs, Pair{s.Repo, s.Server}), partial || lost
+		for _, r := range runs[1:] {
+			var o Service
+			lost := readPair(ctx, goos, env, e, r, parseArgs(r.args), &o)
+			pairs, partial = append(pairs, Pair{o.Repo, o.Server}), partial || lost
+		}
+	}
+	for _, p := range pairs {
+		partial = partial || p.Repo == "" || p.Server == ""
+		if p != (Pair{}) && !slices.Contains(s.Pairs, p) {
+			s.Pairs = append(s.Pairs, p)
+		}
+	}
+	s.Partial = partial || len(runs) == 0
+	return s, true
+}
+
+// unreadMark ends a word systemd would change in a way that is not worked out.
+// No real argument holds it.
+const unreadMark = "\x00"
+
+// readPair fills s from one run. lost means a word of it stands for something
+// that is not known, so a value it does not give may be in there.
+func readPair(ctx context.Context, goos string, env install.Env, e entry, r invocation, f flags, s *Service) (lost bool) {
+	unread := func(w string) bool {
+		return strings.Contains(w, unreadMark) || r.wrapped && strings.ContainsAny(w, "$`")
+	}
+	lost = slices.ContainsFunc(r.args, unread)
+	noRepo, noServer := unread(f.value["repo"]), unread(f.value["server"]) || lost && f.value["server"] == ""
+	for k, v := range f.value {
+		f.value[k] = strings.ReplaceAll(v, unreadMark, "")
+	}
 	// run takes "." without --repo, which is no more absolute than none.
 	repo := f.value["repo"]
 	switch {
 	case filepath.IsAbs(repo):
 		s.Repo = filepath.Clean(repo)
-	case !wrapped:
+	case !r.wrapped:
 		s.Problems = append(s.Problems, "--repo is not an absolute path")
 	}
-	resolve(ctx, goos, env, e, f, &s)
-	return s, true
+	resolve(ctx, goos, env, e, f, s)
+	if noRepo {
+		s.Repo = ""
+	}
+	if noServer {
+		s.Server = ""
+	}
+	return lost
 }
 
 // resolve fills in what `rig-relay run` would take from its flags, its
@@ -273,5 +331,5 @@ func readRegular(path string) ([]byte, error) {
 	if !st.Mode().IsRegular() || st.Size() > maxFile {
 		return nil, errors.New("not a regular file of a readable size")
 	}
-	return os.ReadFile(path)
+	return readFile(path)
 }

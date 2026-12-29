@@ -36,11 +36,22 @@ type Service struct {
 	// Problems says why the service is not understood; it is then left alone.
 	Problems []string
 
+	// Pairs holds every pair read from the service's commands and scripts. Repo
+	// and Server are those of the first command only.
+	Pairs []Pair
+	// Partial means something was not read, so Pairs must not be taken as all
+	// the service sends. False is not proof: a wrapper is read as text, not run.
+	Partial bool
+
 	installable bool // the systemd service has an [Install] section
 }
 
 // Understood reports whether the service may be moved.
 func (s Service) Understood() bool { return len(s.Problems) == 0 }
+
+// Pair is a repo and the server it is sent to. In a service left alone either
+// may be "", when that half was not read.
+type Pair struct{ Repo, Server string }
 
 // Stop stops and disables the service and its timers. A service that is not
 // understood is refused.

@@ -104,7 +104,7 @@ func TestOldServiceBackupAndRestore(t *testing.T) {
 					t.Error("timer not restored")
 				}
 			}
-			if r.Dir != two.Dir() || !slices.Equal(r.Files, want) || len(r.Conflicts) != 0 {
+			if !slices.Equal(r.Files, want) || len(r.Conflicts) != 0 {
 				t.Errorf("%+v", r)
 			}
 			if read(t, first) != secondData || mode(t, first) != 0o640 || read(t, other) != otherData || mode(t, other) != 0o644 {
@@ -186,7 +186,7 @@ func TestOldServiceRestoreSkipsAnEmptyFolder(t *testing.T) {
 		}
 	}
 	r, err := Restore(machinePath)
-	if err != nil || r.Dir != one.Dir() || gone(file) {
+	if err != nil || !slices.Equal(r.Files, []string{file}) || one.Dir() == "" || gone(file) {
 		t.Errorf("%+v %v", r, err)
 	}
 	// And a new run numbers itself after it.

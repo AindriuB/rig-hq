@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 )
 
@@ -149,13 +151,13 @@ func create(path string, data []byte, mode os.FileMode) error {
 
 // Restored says what Restore did.
 type Restored struct {
-	Dir       string
 	Files     []string // back in place
 	Conflicts []string // there with other bytes, left as they are
 }
 
-// Restore puts the newest backup back. It overwrites nothing and keeps the
-// backup.
+// Restore puts back each file from its newest backup in any run, not only the
+// last: an install that was killed and run again leaves services in two runs.
+// It overwrites nothing and keeps the backups.
 func Restore(machinePath string) (Restored, error) {
 	var out Restored
 	root := backupRoot(machinePath)
@@ -163,26 +165,29 @@ func Restore(machinePath string) (Restored, error) {
 	if err != nil {
 		return out, err
 	}
-	var list []byte
-	for i := len(all) - 1; i >= 0 && out.Dir == ""; i-- {
-		dir := runDir(root, all[i])
-		list, err = os.ReadFile(filepath.Join(dir, listName))
-		switch {
-		case err == nil:
-			out.Dir = dir
-		case !errors.Is(err, os.ErrNotExist):
+	// Later runs replace earlier ones. Read every list before writing anything.
+	newest := map[string]saved{} // by Path; Name is made the full path
+	for _, n := range all {
+		dir := runDir(root, n)
+		list, err := os.ReadFile(filepath.Join(dir, listName))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
 			return out, err
 		}
+		var files []saved
+		if err := json.Unmarshal(list, &files); err != nil {
+			return out, fmt.Errorf("%s: %w", filepath.Join(dir, listName), err)
+		}
+		for _, f := range files {
+			f.Name = filepath.Join(dir, f.Name)
+			newest[f.Path] = f
+		}
 	}
-	if out.Dir == "" {
-		return out, nil
-	}
-	var files []saved
-	if err := json.Unmarshal(list, &files); err != nil {
-		return out, fmt.Errorf("%s: %w", filepath.Join(out.Dir, listName), err)
-	}
-	for _, f := range files {
-		data, err := os.ReadFile(filepath.Join(out.Dir, f.Name))
+	for _, path := range slices.Sorted(maps.Keys(newest)) {
+		f := newest[path]
+		data, err := os.ReadFile(f.Name)
 		if err != nil {
 			return out, err
 		}

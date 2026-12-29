@@ -2,7 +2,9 @@ package migrate
 
 import (
 	"bytes"
+	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -10,39 +12,106 @@ import (
 
 const binary = "rig-relay"
 
-// command says what argv runs. args are the words after `run`; wrapped means
-// something stands around the command. ok is false for any other program.
-func command(argv []string, wd string) (args []string, wrapped, ok bool) {
+// invocation is one `rig-relay run` that a command leads to.
+type invocation struct {
+	args    []string // the words after `run`
+	wrapped bool     // something stands around it
+}
+
+// command says what argv runs: each `rig-relay run` in it or in a script it
+// runs. partial means a wrapper does something that is not read. ok is false
+// for any other program.
+func command(argv []string, wd string) (runs []invocation, partial, ok bool) {
 	if len(argv) == 0 {
 		return nil, false, false
 	}
-	scripts := scriptsOf(argv, wd)
 	if filepath.Base(argv[0]) == binary && !isScript(argv[0], wd) {
 		if len(argv) > 1 && argv[1] == "run" {
-			return argv[2:], false, true
+			return []invocation{{args: argv[2:]}}, false, true
 		}
 		return nil, false, false
 	}
-	// The words as they are, then as a shell would split them, then each script.
-	if rest, found := afterRun(argv); found {
-		return rest, true, true
-	}
-	for _, a := range argv {
-		if rest, found := afterRun(shellWords(a)); found {
-			return rest, true, true
+	add := func(found ...[]string) {
+		for _, args := range found {
+			runs = append(runs, invocation{args, true})
 		}
+	}
+	if rest, found := afterRun(argv); found {
+		add(rest)
+		before := argv[:len(argv)-len(rest)]
+		partial = slices.ContainsFunc(before, func(w string) bool { return strings.Contains(w, "=") })
+	}
+	texts, scripts := programs(argv, wd)
+	// An argument that holds a command line, then each script.
+	for _, a := range argv {
+		found, unread := scan(a)
+		add(found...)
+		partial = partial || unread && (len(found) > 0 || slices.Contains(texts, a))
 	}
 	for _, text := range scripts {
-		for _, line := range strings.Split(strings.ReplaceAll(text, "\\\n", " "), "\n") {
-			if rest, found := afterRun(shellWords(line)); found {
-				return rest, true, true
-			}
-		}
+		found, unread := scan(text)
+		add(found...)
+		partial = partial || unread
+	}
+	if len(runs) > 0 {
+		return runs, partial, true
 	}
 	// A wrapper that hides the words: by its own name, or by what it says.
 	named := strings.HasPrefix(filepath.Base(argv[0]), binary) && slices.Contains(argv[1:], "run")
 	mentions := slices.ContainsFunc(scripts, func(t string) bool { return strings.Contains(t, binary) })
 	return nil, true, named || mentions
+}
+
+var (
+	redirect = regexp.MustCompile(`[0-9&]*>>?(&[0-9-]|[ \t]*("[^"]*"|'[^']*'|[^ \t;&|<>()"']+))`)
+	// leads may stand before a command without changing what it sends.
+	leads = []string{"exec", "nohup", "env", "command", "nice", "time", "do", "then", "else", "while", "until", "if", "{", "!"}
+	// harmless commands start no relay and change nothing it reads.
+	harmless = []string{"set", "echo", "sleep", "exit", "true", ":", "wait", "ulimit", "umask", "done", "fi", "}"}
+)
+
+// segments is each command of text, as words.
+func segments(text string) [][]string {
+	var out [][]string
+	for _, line := range strings.Split(strings.ReplaceAll(text, "\\\n", " "), "\n") {
+		words := shellWords(redirect.ReplaceAllString(line, " "))
+		for {
+			end := slices.Index(words, operator)
+			if end < 0 {
+				break
+			}
+			out, words = append(out, words[:end]), words[end+1:]
+		}
+		out = append(out, words)
+	}
+	return slices.DeleteFunc(out, func(s []string) bool { return len(s) == 0 })
+}
+
+func isLead(w string) bool { return slices.Contains(leads, w) }
+
+// scan reads shell text. unread means it has a command that may send, or may
+// change what is sent, and is not understood.
+func scan(text string) (found [][]string, unread bool) {
+	for _, words := range segments(text) {
+		i := 0
+		for i < len(words) && isLead(words[i]) {
+			i++
+		}
+		words = words[i:]
+		if rest, ok := afterRun(words); ok {
+			found = append(found, rest)
+			// Only the program itself may stand before `run`.
+			unread = unread || len(words)-len(rest) > 2
+			continue
+		}
+		switch {
+		case len(words) == 0 || slices.Contains(harmless, words[0]):
+		case words[0] == "export" && !slices.ContainsFunc(words[1:], func(w string) bool { return !strings.HasPrefix(w, "PATH=") }):
+		default:
+			unread = true
+		}
+	}
+	return found, unread
 }
 
 // afterRun finds `rig-relay run` in words and returns what follows it, up to a
@@ -61,31 +130,98 @@ func afterRun(words []string) ([]string, bool) {
 	return nil, false
 }
 
-func scriptText(path, wd string) (string, bool) {
+// scriptText reads path as a script. Without needBang it need not start "#!",
+// as when a shell is given its name.
+func scriptText(path, wd string, needBang bool) (string, bool) {
 	if !filepath.IsAbs(path) {
 		path = filepath.Join(wd, path)
 	}
 	data, err := readRegular(path)
-	if err != nil || !bytes.HasPrefix(data, []byte("#!")) {
+	if err != nil || needBang && !bytes.HasPrefix(data, []byte("#!")) || bytes.IndexByte(data, 0) >= 0 {
 		return "", false
 	}
 	return string(data), true
 }
 
 func isScript(path, wd string) bool {
-	_, ok := scriptText(path, wd)
+	_, ok := scriptText(path, wd, true)
 	return ok
 }
 
-// scriptsOf is the text of every script argv names.
-func scriptsOf(argv []string, wd string) []string {
-	var out []string
-	for _, a := range argv {
-		if text, ok := scriptText(a, wd); ok {
-			out = append(out, text)
+var (
+	shells       = []string{"sh", "bash", "zsh", "dash", "ksh", "ash", "csh", "tcsh", "fish"}
+	interpreters = []string{"python", "python3", "ruby", "perl", "node"}
+)
+
+// programs finds what argv runs: the command lines given to a shell, and the
+// text of each script. It opens a file only when the file is run: argv[0], the
+// operand of a shell or interpreter, a command in a shell's command line, and
+// any executable. Another argument may be a login file, so it is never opened.
+func programs(argv []string, wd string) (texts, scripts []string) {
+	seen := map[string]bool{}
+	open := func(path string, needBang bool) {
+		if text, ok := scriptText(path, wd, needBang); ok && !seen[path] {
+			seen[path] = true
+			scripts = append(scripts, text)
 		}
 	}
-	return out
+	executables := func(words []string) {
+		for i, w := range words {
+			if i > 0 && strings.TrimLeft(words[i-1], "-") == "store-file" || !strings.Contains(w, "/") {
+				continue
+			}
+			p := w
+			if !filepath.IsAbs(p) {
+				p = filepath.Join(wd, p)
+			}
+			if st, err := os.Stat(p); err == nil && st.Mode()&0o111 != 0 {
+				open(w, true)
+			}
+		}
+	}
+	var operands func(words []string)
+	operands = func(words []string) {
+		for i, w := range words {
+			base := filepath.Base(w)
+			shell := slices.Contains(shells, base)
+			if !shell && !slices.Contains(interpreters, base) {
+				continue
+			}
+			command, j := false, i+1
+			for ; j < len(words) && len(words[j]) > 1 && (words[j][0] == '-' || words[j][0] == '+'); j++ {
+				o := words[j]
+				command = command || o[0] == '-' && o[1] != '-' && strings.Contains(o, "c")
+				if o == "-o" || o == "+o" {
+					j++
+				}
+			}
+			switch {
+			case j >= len(words):
+			case !command:
+				open(words[j], false)
+			case shell:
+				texts = append(texts, words[j])
+				for _, seg := range segments(words[j]) {
+					for len(seg) > 0 && (isLead(seg[0]) || strings.Contains(seg[0], "=")) {
+						seg = seg[1:]
+					}
+					// A bare name is looked up in PATH, not in the working folder.
+					if len(seg) > 0 && strings.Contains(seg[0], "/") && filepath.Base(seg[0]) != binary {
+						if !slices.Contains(shells, filepath.Base(seg[0])) {
+							open(seg[0], false)
+						}
+					}
+					executables(seg)
+					operands(seg)
+				}
+			}
+			return
+		}
+	}
+	open(argv[0], true)
+	executables(argv)
+	operands(argv)
+	return texts, scripts
 }
 
 // operator stands for any of the shell's control operators.

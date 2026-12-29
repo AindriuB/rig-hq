@@ -248,6 +248,7 @@ func TestOldServiceValuesFromItsFlags(t *testing.T) {
 				Store: machine.Store{Kind: "file", File: store}, Account: "svc:c-1@https://hq.example", Remote: "up",
 				Environment: "laptop", EnvironmentSource: "flag", Rig: "/opt/bin/rig", Config: filepath.Join(b.home, "c.json"),
 				ReviewHeads: true, WorkflowChecks: true,
+				Pairs: []Pair{{"/src/app", "https://hq.example"}},
 			}
 			if goos == "linux" {
 				want.Name, want.installable = "x.service", true

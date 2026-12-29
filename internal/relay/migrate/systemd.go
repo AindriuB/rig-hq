@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -53,9 +54,13 @@ func systemdEntries(env install.Env) ([]entry, error) {
 			e.problems = append(e.problems, "it is a template unit")
 		}
 		if hasDropIn(dir, name) {
+			e.hidden = true
 			e.problems = append(e.problems, "it has a drop-in")
 		}
 		for _, t := range timers {
+			if t.pattern != nil && t.pattern.MatchString(name) {
+				e.problems = append(e.problems, "a timer may start it, named with a % specifier that is not read")
+			}
 			if t.unit != name {
 				continue
 			}
@@ -77,7 +82,36 @@ func systemdEntries(env install.Env) ([]entry, error) {
 
 type timer struct {
 	name, file, unit string
+	pattern          *regexp.Regexp // set in place of unit when it cannot be expanded
 	link, bad        bool
+}
+
+// timerUnit is what Unit= names in the timer called name. With a specifier that
+// cannot be expanded it gives a pattern of the names it may stand for.
+func timerUnit(v, name string) (string, *regexp.Regexp) {
+	stem := strings.TrimSuffix(name, ".timer")
+	prefix, _, _ := strings.Cut(stem, "@")
+	known := map[byte]string{'%': "%", 'N': stem, 'p': prefix}
+	var unit, pattern strings.Builder
+	all := true
+	for i := 0; i < len(v); i++ {
+		s := v[i : i+1]
+		if v[i] == '%' && i+1 < len(v) {
+			i++
+			var ok bool
+			if s, ok = known[v[i]]; !ok {
+				all = false
+				pattern.WriteString(".*")
+				continue
+			}
+		}
+		unit.WriteString(s)
+		pattern.WriteString(regexp.QuoteMeta(s))
+	}
+	if all {
+		return unit.String(), nil
+	}
+	return "", regexp.MustCompile("^" + pattern.String() + "$")
 }
 
 func timersIn(dir string) ([]timer, error) {
@@ -91,7 +125,7 @@ func timersIn(dir string) ([]timer, error) {
 		data, link, err := readEntry(t.file)
 		t.link, t.bad = link, err != nil
 		if v := parseUnit(string(data)).last("Timer", "Unit"); v != "" {
-			t.unit = v
+			t.unit, t.pattern = timerUnit(v, name)
 		}
 		out = append(out, t)
 	}
@@ -235,11 +269,16 @@ func serviceEntry(u unitFile, home string, e *entry) error {
 			e.problems = append(e.problems, p)
 		}
 	}
+	// unread is a problem that leaves part of what is run unknown.
+	unread := func(p string) {
+		e.hidden = true
+		problem(p)
+	}
 	e.env = map[string]string{}
 	expand := func(w string) string {
 		out, known := specifiers(w, home)
 		if !known {
-			problem("it uses a % specifier that is not read")
+			unread("it uses a % specifier that is not read")
 		}
 		return out
 	}
@@ -253,7 +292,7 @@ func serviceEntry(u unitFile, home string, e *entry) error {
 		switch s.key {
 		case "EnvironmentFile":
 			if s.value != "" {
-				problem("it has an EnvironmentFile")
+				unread("it has an EnvironmentFile")
 			}
 		case "WorkingDirectory":
 			wd := expand(strings.TrimPrefix(s.value, "-"))
@@ -285,6 +324,7 @@ func serviceEntry(u unitFile, home string, e *entry) error {
 			}
 			var argv []string
 			for i, w := range words {
+				mark := ""
 				if w == ";" && !quoted[i] {
 					commands, argv = append(commands, argv), nil
 					continue
@@ -298,23 +338,26 @@ func serviceEntry(u unitFile, home string, e *entry) error {
 				} else {
 					// systemd takes $$ for $ and expands any other use of it.
 					if strings.Contains(strings.ReplaceAll(w, "$$", ""), "$") {
-						problem("its ExecStart uses a variable")
+						unread("its ExecStart uses a variable")
+						mark = unreadMark
 					}
 					w = strings.ReplaceAll(w, "$$", "$")
+					if _, known := specifiers(w, home); !known {
+						mark = unreadMark
+					}
 				}
-				argv = append(argv, expand(w))
+				argv = append(argv, expand(w)+mark)
 			}
 			commands = append(commands, argv)
 		}
 	}
-	// The command that runs rig-relay, if any, decides what the unit is.
+	// The commands that run rig-relay, if any, decide what the unit is.
 	for _, argv := range commands {
 		if _, _, ok := command(argv, e.wd); ok {
-			e.argv = argv
-			break
+			e.argvs = append(e.argvs, argv)
 		}
 	}
-	if e.argv != nil && len(commands) > 1 {
+	if len(e.argvs) > 0 && len(commands) > 1 {
 		problem("it has several commands")
 	}
 	return nil
