@@ -62,6 +62,7 @@ func TestOldServiceNeverOpensALoginFile(t *testing.T) {
 			"an option of another word": {"/bin/sh", "-c", "exec " + exe + "; rig-relay run" + exeFlags},
 			"an option in a script":     {script("q.sh", exe+"\nexec /opt/bin/rig-relay run"+exeFlags+"\n")},
 			"an option to a link":       {script("p.sh", "exec "+relayA+"\n"), "--store-file", otherName, exe},
+			"named later in argv":       {"/bin/sh", "-c", relayA + " --store-file " + exe, exe},
 			"a relative option":         {"/bin/sh", "-c", "rig-relay status", "--store-file", "exe-creds.sh", exe},
 			"in the folder":             {kept},
 			"in the folder, after sh":   {"/bin/sh", kept},
@@ -181,6 +182,18 @@ func TestOldServiceWhatIsOpened(t *testing.T) {
 				}
 			})
 		}
+		t.Run(goos+" a bare program", func(t *testing.T) {
+			os.RemoveAll(b.dir())
+			put("bare", text, 0o755)
+			extra := "\t<key>WorkingDirectory</key>\n\t<string>" + b.home + "</string>\n"
+			if goos == "linux" {
+				extra = "WorkingDirectory=" + b.home + "\n"
+			}
+			b.put(t, svc{name: "x", argv: []string{"bare"}, extra: extra})
+			if got := b.find(t, nil); len(got) != 0 {
+				t.Errorf("%+v", got)
+			}
+		})
 		// Without a suffix, an interpreter or a first line says the language.
 		inner := put("inner.sh", text, 0o755)
 		for name, argv := range map[string][]string{
@@ -195,6 +208,9 @@ func TestOldServiceWhatIsOpened(t *testing.T) {
 				got := reads(t)
 				b.find(t, nil)
 				noLogin(t, *got, inner)
+				if name == "given to python" && !slices.Contains(*got, argv[1]) {
+					t.Errorf("read %v", *got)
+				}
 			})
 		}
 	}
@@ -231,6 +247,12 @@ func TestOldServiceReportedBehindOptions(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestOldServiceShellPrefixIsReported(t *testing.T) {
+	b := newBox(t, "linux")
+	write(t, b.file("x"), "[Service]\nExecStart=|"+relayA+"\n", 0o644)
+	b.leftAlone(t, b.one(t), "prefix")
 }
 
 func TestOldServiceAtPrefixNamesTheProgram(t *testing.T) {
@@ -287,12 +309,14 @@ func TestOldServiceNamedButNotReadIsReturned(t *testing.T) {
 	}
 	// Beside a relay that is read, the list is not complete.
 	for name, line := range map[string]string{
-		"the name of another program": "@/h/relay rig-relay run",
-		"a variable":                  "/bin/sh -c '$CMD'",
+		"the name of another program": "ExecStartPost=@/h/relay rig-relay run",
+		"a variable":                  "ExecStartPost=/bin/sh -c '$CMD'",
+		"a second such start":         "ExecStart=@/h/relay rig-relay run",
+		"a second variable start":     "ExecStart=/bin/sh -c '$CMD'",
 	} {
 		t.Run("beside a relay, "+name, func(t *testing.T) {
 			b := newBox(t, "linux")
-			write(t, b.file("x"), "[Service]\nEnvironment=CMD=rig-relay\nExecStart="+c+"\nExecStartPost="+line+"\n", 0o644)
+			write(t, b.file("x"), "[Service]\nEnvironment=CMD=rig-relay\nExecStart="+c+"\n"+line+"\n", 0o644)
 			s := b.one(t)
 			if s.Understood() || !s.Partial || !slices.Equal(s.Pairs, pairs("/src/a", hq)) {
 				t.Errorf("%v %v partial %v", s.Problems, s.Pairs, s.Partial)
@@ -320,6 +344,13 @@ func TestOldServiceNamedButNotReadIsReturned(t *testing.T) {
 		b := newBox(t, "darwin")
 		write(t, b.file("x"), plist("x", args, nil, program("/h/relay")), 0o644)
 		b.leftAlone(t, b.one(t), namesRig)
+	})
+	t.Run("a Program that is rig-relay", func(t *testing.T) {
+		b := newBox(t, "darwin")
+		write(t, b.file("x"), plist("x", []string{"rig-relay", "serve"}, nil, program("/opt/bin/rig-relay")), 0o644)
+		if got := b.find(t, nil); len(got) != 0 {
+			t.Errorf("%+v", got)
+		}
 	})
 	t.Run("a plist variable", func(t *testing.T) {
 		b := newBox(t, "darwin")
@@ -361,6 +392,8 @@ func TestOldServiceWordsThatLookLikeSomethingElse(t *testing.T) {
 		"a folder of that name": "/bin/sh -c 'exec " + w + "' " + node,
 		"a script before $":     "/bin/sh -c 'echo $X; exec " + w + "'",
 		"a $ after the script":  "/bin/sh -c 'exec " + w + " $X'",
+		"a word like an option": "/bin/sh -c 'command config " + w + "'",
+		"a script in the repo":  "/bin/sh -c 'exec " + w + " --repo " + b.home + "'",
 		"a next command":        "@/bin/true ; " + relayA,
 		"a text in a text":      "/bin/sh -c \"sh -c 'exec " + w + "'\"",
 	} {

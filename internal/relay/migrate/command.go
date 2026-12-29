@@ -146,7 +146,7 @@ func texts(argv []string, wd string, never []os.FileInfo) (out []string) {
 				if filepath.IsAbs(w) {
 					open(w, before, depth)
 				}
-				if !other && depth < maxDepth && strings.ContainsAny(w, " \t\n;&|") {
+				if !other && depth < maxDepth {
 					look(segments(w), depth+1)
 				}
 				before = w
@@ -165,13 +165,8 @@ func texts(argv []string, wd string, never []os.FileInfo) (out []string) {
 		}
 		before = w
 	}
-	interpreted := slices.ContainsFunc(argv, isInterpreter)
-	for _, w := range argv {
-		out = append(out, w)
-		if !interpreted {
-			look(segments(w), 1)
-		}
-	}
+	out = append(out, argv...)
+	look([][]string{argv}, 0)
 	return out
 }
 
