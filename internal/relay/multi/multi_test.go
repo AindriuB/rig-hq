@@ -223,6 +223,19 @@ func TestServeGateReadsEverythingEachTime(t *testing.T) {
 	h.breakGit("fail", r, "")
 	open("git works")
 
+	// machine.json is read after the remotes: a deny written while git runs counts.
+	good, err = os.ReadFile(h.machine)
+	must(t, err)
+	h.update(func(f *machine.File) error { return f.Deny(owner + "/hush") })
+	denied, err := os.ReadFile(h.machine)
+	must(t, err)
+	write(t, h.machine+".denied", string(denied), 0o600)
+	write(t, h.machine, string(good), 0o600)
+	h.onGit(r, " remote get-url", "cp '"+h.machine+".denied' '"+h.machine+"'")
+	shut("denied while git ran")
+	write(t, h.machine, string(good), 0o600)
+	open("the deny is gone")
+
 	// A push URL the rules do not cover holds the repo.
 	r.git("remote", "set-url", "--push", "origin", "git@github.com:other/hush.git")
 	shut("a push URL that is not covered")
@@ -1144,7 +1157,7 @@ func (h *harness) attemptWith(s *hq, r *testRepo, tune func(*relay.Loop, func())
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	srv.cfg.Tune = func(l *relay.Loop) { tune(l, cancel) }
-	p.attempt(ctx)
+	h.how = p.attempt(ctx)
 	return p.status()
 }
 
@@ -1188,6 +1201,8 @@ func TestServeNamesWhyALoopStopped(t *testing.T) {
 		{"batch rejected", "", Retrying, "", "422", &client.Error{Class: client.Rejected, Status: 422}},
 		{"a local fault", "", Retrying, "", "disk full", errors.New("commit cursor: disk full")},
 		{"a password in a URL", "", Retrying, "", "://host/x", errors.New("fetch https://bob:hunter2@host/x")},
+		{"git failed after a renewal", "", Retrying, "", "git broke",
+			&client.Error{Class: client.Unauthorized, Cause: &gateError{errors.New("git broke")}}},
 	} {
 		p := &pair{w: &worker{s: &server{cfg: Config{Log: slog.New(slog.DiscardHandler)}, dirty: make(chan struct{}, 1),
 			sources: &loginpkg.Sources{}}}, server: s.url(), common: h.home}
@@ -2120,11 +2135,20 @@ func TestServeWaitsLongerWhileDifferencesKeepComing(t *testing.T) {
 	t.Parallel()
 	h, s := setup(t)
 	s.mode = "oidc"
-	var differ atomic.Int32
+	var refuse, differ atomic.Int32
+	refuse.Store(2)
 	differ.Store(3)
-	// A failed send, and by the next try the record's team is another.
+	// First plain refusals. Then a failed send, and by the next try the record's
+	// team is another.
 	s.hook = func(w http.ResponseWriter, _ *http.Request, body []byte) bool {
-		if !strings.Contains(string(body), "ev-app") || differ.Add(-1) < 0 {
+		if !strings.Contains(string(body), "ev-app") {
+			return false
+		}
+		if refuse.Add(-1) >= 0 {
+			w.WriteHeader(422)
+			return true
+		}
+		if differ.Add(-1) < 0 {
 			return false
 		}
 		h.update(func(f *machine.File) error {
@@ -2147,7 +2171,7 @@ func TestServeWaitsLongerWhileDifferencesKeepComing(t *testing.T) {
 	time.Sleep(time.Second)
 	differ.Store(1)
 	h.arrives(s, r.event(), 10*time.Second)
-	want := []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, time.Second}
+	want := []time.Duration{time.Second, 2 * time.Second, time.Second, 2 * time.Second, 4 * time.Second, time.Second}
 	if got := d.all(); !slices.Equal(got, want) {
 		t.Fatalf("delays %v", got)
 	}
@@ -2158,9 +2182,9 @@ func TestServeWaitsLongerWhileDifferencesKeepComing(t *testing.T) {
 func TestServeAsksTheGateAgainAfterALoginRenewal(t *testing.T) {
 	t.Parallel()
 	for _, c := range []struct {
-		name   string
-		joined bool
-	}{{"while joining", false}, {"while sending", true}} {
+		name           string
+		joined, events bool
+	}{{"while joining", false, true}, {"while sending", true, true}, {"while checking", true, false}} {
 		t.Run(c.name, func(t *testing.T) {
 			h, s := newHarness(t), newHQ(t)
 			s.mode = "oidc"
@@ -2188,8 +2212,14 @@ func TestServeAsksTheGateAgainAfterALoginRenewal(t *testing.T) {
 					return nil
 				})
 			}
-			r.event()
+			if c.events {
+				r.event()
+			}
 			p := h.attemptCycle(s, r)
+			// A refused batch is recorded as any failed send is.
+			if !c.events && !p.LastFailure.IsZero() {
+				t.Fatalf("the login is said to have failed: %+v", p)
+			}
 			if got := s.requests(); len(got) != 0 {
 				t.Fatalf("sent after the repo was denied: %v", got)
 			}
@@ -2332,5 +2362,82 @@ func TestServeAsksAgainAfterASlowTokenFetch(t *testing.T) {
 	must(t, err)
 	if asked != 2 {
 		t.Fatalf("asked %d times", asked)
+	}
+}
+
+// The team is the one read before the join's first request.
+func TestServeARuleChangedWhileJoiningRegistersNothing(t *testing.T) {
+	t.Parallel()
+	h, s := setup(t)
+	r := h.repo("app", origin("app"))
+	s.hook = func(_ http.ResponseWriter, req *http.Request, _ []byte) bool {
+		if req.URL.Path == "/v1/me" {
+			h.update(func(f *machine.File) error { f.Rules[0].Team = "t2"; return nil })
+		}
+		return false
+	}
+	p := h.attemptOn(s, r)
+	if n := s.count("/v1/repo-registrations") + s.count("/v1/relay-tokens"); n != 0 || h.how != changed {
+		t.Fatalf("%d requests, ended %d, pair %+v", n, h.how, p)
+	}
+}
+
+type scanFunc func(context.Context, string, bool, func(source.Item) error) error
+
+func (f scanFunc) Scan(ctx context.Context, cursor string, fromStart bool, fn func(source.Item) error) error {
+	return f(ctx, cursor, fromStart, fn)
+}
+
+func TestServeNoCursorIsSavedForARepoDeniedDuringTheScan(t *testing.T) {
+	t.Parallel()
+	h, s := setup(t)
+	r := h.repo("app", origin("app"))
+	h.record(s, r, func(rec *machine.Repo) { rec.Repo, rec.Account = "github.com/acme/app", s.url() })
+	p := h.attemptWith(s, r, func(l *relay.Loop, end func()) {
+		scan, wait := l.Scanner, l.Wait
+		l.Scanner = scanFunc(func(ctx context.Context, cursor string, fromStart bool, fn func(source.Item) error) error {
+			err := scan.Scan(ctx, cursor, fromStart, fn)
+			h.update(func(f *machine.File) error { return f.Deny(owner + "/app") })
+			return err
+		})
+		l.Wait = func(ctx context.Context, d time.Duration) error { end(); return wait(ctx, d) }
+	})
+	d, err := state.Open(r.commonDir, s.url())
+	must(t, err)
+	if d.Saved() || p.State != Held {
+		t.Fatalf("saved %v, pair %+v", d.Saved(), p)
+	}
+}
+
+// A view that git did not resolve may only spell the directory another way.
+func TestServeKeepsAPairWhileItsRepoCannotBeRead(t *testing.T) {
+	t.Parallel()
+	stopped := false
+	p := &pair{common: "/real", kick: make(chan struct{}, 1), done: make(chan struct{}), cancel: func() { stopped = true }}
+	w := &worker{pairs: map[string]*pair{"https://hq": p}}
+	w.apply(context.Background(), view{common: "/link"}, nil, map[string]string{"https://hq": ""})
+	if stopped || w.pairs["https://hq"] != p {
+		t.Fatal("the pair was replaced")
+	}
+}
+
+type refreshable struct {
+	slowTokens
+	refreshed int
+}
+
+func (r *refreshable) Refresh(context.Context) error { r.refreshed++; return nil }
+
+func TestServeAWrappedLoginIsStillRefreshed(t *testing.T) {
+	t.Parallel()
+	src := &refreshable{}
+	var tokens client.TokenSource = &askedTokens{TokenSource: src}
+	r, ok := tokens.(client.Refresher)
+	if !ok {
+		t.Fatal("no refresh")
+	}
+	must(t, r.Refresh(context.Background()))
+	if src.refreshed != 1 {
+		t.Fatalf("%d refreshes", src.refreshed)
 	}
 }

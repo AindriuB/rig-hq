@@ -320,13 +320,8 @@ func (p *pair) attempt(ctx context.Context) (how ending) {
 		// A record with a login and no key keeps its token; the key is noted, so
 		// that a later rename is seen.
 		written, err := p.write(common, start, func(r *machine.Repo) { r.Repo = start.key })
-		if errors.Is(err, errChanged) {
-			p.set(Retrying, err.Error())
-			return changed
-		}
 		if err != nil {
-			fail(err)
-			return
+			return p.stopped(ctx, err, account, start.path)
 		}
 		start.rec = written
 	}
@@ -453,7 +448,7 @@ type joining struct {
 var errNotJoined = errors.New("not joined")
 
 // join registers the repo, gets its token and records it. It returns the record
-// as written, or errChanged, or errNotJoined.
+// as written. On an error the status tells why the pair waits.
 func (p *pair) join(ctx context.Context, j joining) (machine.Repo, error) {
 	s := p.w.s
 	id := pairID{j.common, p.server}
@@ -515,10 +510,7 @@ func (p *pair) join(ctx context.Context, j joining) (machine.Repo, error) {
 		})
 		if err != nil {
 			p.set(Retrying, err.Error())
-			if errors.Is(err, errChanged) {
-				return machine.Repo{}, errChanged
-			}
-			return machine.Repo{}, errNotJoined
+			return machine.Repo{}, err
 		}
 		s.mu.Lock()
 		delete(s.lost, id)

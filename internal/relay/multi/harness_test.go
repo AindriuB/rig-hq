@@ -140,6 +140,8 @@ type harness struct {
 
 	mu      sync.Mutex
 	notices [][]string
+
+	how ending // of the last attempt run by hand
 }
 
 func must(t *testing.T, err error) {
