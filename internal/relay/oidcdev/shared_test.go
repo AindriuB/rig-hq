@@ -547,3 +547,90 @@ func TestSharedLoginAdoptedStoredReplacesUnsaved(t *testing.T) {
 	}
 	wantToken(t, s, "access-other")
 }
+
+// renewed returns a shared source holding a renewed login it could not save.
+func renewed(t *testing.T) (*login, *fake, *Source, *[]string) {
+	t.Helper()
+	f, l := newFake(t), newLogin(stale("1"))
+	sent := &[]string{}
+	issue(f, sent)
+	s := l.source(f)
+	s.RetryEvery = 20 * time.Millisecond
+	l.failSaves(errors.New("the store is full"))
+	if _, err := s.Token(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	return l, f, s, sent
+}
+
+// A Retire that cannot save keeps the login, the lock and the background save.
+func TestSharedLoginRetireKeepsAnUnsavedLogin(t *testing.T) {
+	l, _, s, sent := renewed(t)
+	// A failed Flush has let the lock and the background save go.
+	if err := s.Flush(context.Background()); err == nil {
+		t.Fatal("flushed")
+	}
+	// Another process holds the lock: nothing is saved over it.
+	release, err := l.lock(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.failSaves(nil)
+	if unsaved, err := s.Retire(context.Background()); !unsaved || err == nil || l.get().Refresh != "refresh-1" {
+		t.Fatalf("lock held elsewhere: %v %v, saved %q", unsaved, err, l.get().Refresh)
+	}
+	release()
+	l.failSaves(errors.New("the store is full: refresh-new"))
+	unsaved, err := s.Retire(context.Background())
+	if !unsaved || err == nil || strings.Contains(err.Error(), "refresh-new") {
+		t.Fatalf("%v %v", unsaved, err)
+	}
+	if l.free() {
+		t.Fatal("the renewal lock was released")
+	}
+	l.failSaves(nil)
+	for end := time.Now().Add(2 * time.Second); !l.free(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("not saved in the background")
+		}
+	}
+	if l.get().Refresh != "refresh-new" {
+		t.Fatalf("saved %q", l.get().Refresh)
+	}
+	if unsaved, err := s.Retire(context.Background()); unsaved || err != nil {
+		t.Fatalf("%v %v", unsaved, err)
+	}
+	if err := s.Refresh(context.Background()); !errors.Is(err, ErrRetired) || len(*sent) != 1 {
+		t.Fatalf("a retired source renewed: %v %q", err, *sent)
+	}
+	if tok, err := s.Token(context.Background()); err != nil || tok != "access-new" {
+		t.Fatalf("%q %v", tok, err)
+	}
+}
+
+func TestSharedLoginRetireDropsAReplacedLogin(t *testing.T) {
+	l, _, s, _ := renewed(t)
+	l.failLoads(ErrLoginReplaced)
+	if unsaved, err := s.Retire(context.Background()); unsaved || err != nil || !l.free() {
+		t.Fatalf("%v %v, lock free %v", unsaved, err, l.free())
+	}
+}
+
+func TestSharedLoginRetireWaitsForARenewal(t *testing.T) {
+	f, l := newFake(t), newLogin(stale("1"))
+	issue(f, &[]string{})
+	s := l.source(f)
+	stuck, unhang := l.hang()
+	done := make(chan error)
+	go func() { _, err := s.Token(context.Background()); done <- err }()
+	<-stuck
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if unsaved, err := s.Retire(ctx); !unsaved || !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("%v %v", unsaved, err)
+	}
+	unhang()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}

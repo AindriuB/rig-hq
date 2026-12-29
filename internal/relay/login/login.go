@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/AindriuB/rig-hq/internal/relay/client"
@@ -34,6 +35,8 @@ type Credential struct {
 	Access    string    `json:"access,omitempty"`
 	Refresh   string    `json:"refresh,omitempty"`
 	Expiry    time.Time `json:"expiry,omitzero"`
+	// Repo is the key a service token is for; "" in an entry that does not say.
+	Repo string `json:"repo,omitempty"`
 }
 
 // Static is a token source for a token that is never refreshed.
@@ -77,13 +80,15 @@ func TokenSource(st secret.Store, account string, cred Credential, o Options) (c
 	case "bearer":
 		return Static(cred.Token), nil, nil
 	case "oidc":
-		src := oidcSource(st, account, cred, o)
+		src := oidcSource(st, account, cred, o, func() (secret.Store, error) { return st, nil })
 		return src, src.Flush, nil
 	}
 	return nil, nil, ErrUnknownKind
 }
 
-func oidcSource(st secret.Store, account string, cred Credential, o Options) *oidcdev.Source {
+// oidcSource renews under st's renewal lock and reads and saves the login in
+// the store that current returns.
+func oidcSource(st secret.Store, account string, cred Credential, o Options, current func() (secret.Store, error)) *oidcdev.Source {
 	last := cred // the credential last read from the store
 	src := oidcdev.NewSource(
 		oidcdev.Config{Issuer: cred.Issuer, ClientID: cred.ClientID, Scopes: cred.Scopes},
@@ -95,10 +100,18 @@ func oidcSource(st secret.Store, account string, cred Credential, o Options) *oi
 			if err != nil {
 				return err
 			}
-			return st.Set(ctx, account, string(b))
+			to, err := current()
+			if err != nil {
+				return err
+			}
+			return to.Set(ctx, account, string(b))
 		})
 	src.Load = func(ctx context.Context) (oidcdev.Tokens, error) {
-		c, err := Read(ctx, st, account)
+		from, err := current()
+		if err != nil {
+			return oidcdev.Tokens{}, err
+		}
+		c, err := Read(ctx, from, account)
 		if err != nil {
 			return oidcdev.Tokens{}, err
 		}
@@ -127,11 +140,32 @@ type Sources struct {
 
 type sourceKey struct{ server, account string }
 
-// entry is one source; mu is held while it is made.
+// entry holds the source of one key; mu guards cur and is held while it is made.
 type entry struct {
-	mu    sync.Mutex
-	src   client.TokenSource
-	flush func(context.Context) error
+	mu  sync.Mutex
+	cur *source
+}
+
+type source struct {
+	tokens client.TokenSource
+	oidc   *oidcdev.Source // nil for a stored token
+	// dropped makes the source read through a freshly opened store.
+	dropped atomic.Bool
+}
+
+// forget lets go of old, unless a newer source has taken its place.
+func (e *entry) forget(old *source) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.cur == old {
+		e.cur = nil
+	}
+}
+
+func (e *entry) current() *source {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.cur
 }
 
 // Source returns the shared source of server and account. It reads nothing
@@ -140,15 +174,29 @@ func (s *Sources) Source(server, account string) client.TokenSource {
 	return &shared{s: s, key: sourceKey{server, account}}
 }
 
-// Drop forgets the source, so that the next use reads the store again. A
-// renewed login that was not saved yet is saved first.
+// Drop forgets the source once it holds nothing unsaved, so that the next use
+// reads the store again. A renewal that cannot be saved is kept and returned
+// as an error; it gives way to another login in the recorded store, or none.
 func (s *Sources) Drop(ctx context.Context, server, account string) error {
-	key := sourceKey{server, account}
 	s.mu.Lock()
-	e := s.m[key]
-	delete(s.m, key)
+	e := s.m[sourceKey{server, account}]
 	s.mu.Unlock()
-	return e.save(ctx)
+	if e == nil {
+		return nil
+	}
+	cur := e.current()
+	if cur == nil {
+		return nil
+	}
+	// Set first, so that a renewal in progress sees it.
+	cur.dropped.Store(true)
+	if cur.oidc != nil {
+		if unsaved, err := cur.oidc.Retire(ctx); unsaved {
+			return err
+		}
+	}
+	e.forget(cur)
+	return nil
 }
 
 // Flush saves the renewed logins of every source.
@@ -161,25 +209,15 @@ func (s *Sources) Flush(ctx context.Context) error {
 	s.mu.Unlock()
 	var errs []error
 	for _, e := range all {
-		errs = append(errs, e.save(ctx))
+		if cur := e.current(); cur != nil && cur.oidc != nil {
+			errs = append(errs, cur.oidc.Flush(ctx))
+		}
 	}
 	return errors.Join(errs...)
 }
 
-func (e *entry) save(ctx context.Context) error {
-	if e == nil {
-		return nil
-	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.flush == nil {
-		return nil
-	}
-	return e.flush(ctx)
-}
-
-// get returns the source of key, reading the store if there is none. A failure
-// is not kept.
+// get returns the source of key, reading the store if there is none or the
+// dropped one has nothing left to save.
 func (s *Sources) get(ctx context.Context, key sourceKey) (client.TokenSource, error) {
 	s.mu.Lock()
 	e := s.m[key]
@@ -192,10 +230,30 @@ func (s *Sources) get(ctx context.Context, key sourceKey) (client.TokenSource, e
 	}
 	s.mu.Unlock()
 
+	for {
+		cur, err := s.make(ctx, e, key)
+		if err != nil {
+			return nil, err
+		}
+		if !cur.dropped.Load() {
+			return cur.tokens, nil
+		}
+		if cur.oidc != nil {
+			if unsaved, _ := cur.oidc.Retire(ctx); unsaved {
+				return cur.tokens, nil
+			}
+		}
+		e.forget(cur)
+	}
+}
+
+// make returns e's source, reading the store if there is none. A failure is
+// not kept.
+func (s *Sources) make(ctx context.Context, e *entry, key sourceKey) (*source, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.src != nil {
-		return e.src, nil
+	if e.cur != nil {
+		return e.cur, nil
 	}
 	st, err := s.Store(key.server)
 	if err != nil {
@@ -205,15 +263,21 @@ func (s *Sources) get(ctx context.Context, key sourceKey) (client.TokenSource, e
 	if err != nil {
 		return nil, err
 	}
+	cur := &source{}
 	if cred.Kind != "oidc" {
-		src, _, err := TokenSource(st, key.account, cred, s.Options)
+		cur.tokens, _, err = TokenSource(st, key.account, cred, s.Options)
 		if err != nil {
 			return nil, err
 		}
-		e.src = src
-		return src, nil
+		e.cur = cur
+		return cur, nil
 	}
-	src := oidcSource(st, key.account, cred, s.Options)
+	src := oidcSource(st, key.account, cred, s.Options, func() (secret.Store, error) {
+		if cur.dropped.Load() {
+			return s.Store(key.server)
+		}
+		return st, nil
+	})
 	// A login that was removed is neither renewed nor written back.
 	load := src.Load
 	src.Load = func(ctx context.Context) (oidcdev.Tokens, error) {
@@ -223,8 +287,23 @@ func (s *Sources) get(ctx context.Context, key sourceKey) (client.TokenSource, e
 		}
 		return t, err
 	}
-	e.src, e.flush = src, src.Flush
-	return src, nil
+	cur.tokens, cur.oidc = src, src
+	e.cur = cur
+	return cur, nil
+}
+
+// withSource runs use on the source of key, and again on a new one if a Drop
+// retired it in between.
+func (s *Sources) withSource(ctx context.Context, key sourceKey, use func(client.TokenSource) error) error {
+	for {
+		src, err := s.get(ctx, key)
+		if err != nil {
+			return err
+		}
+		if err = use(src); !errors.Is(err, oidcdev.ErrRetired) || ctx.Err() != nil {
+			return err
+		}
+	}
 }
 
 // shared is the handle every user of one server and account holds.
@@ -234,25 +313,30 @@ type shared struct {
 }
 
 // Token returns the access token, renewing it first when needed.
-func (h *shared) Token(ctx context.Context) (string, error) {
-	src, err := h.s.get(ctx, h.key)
-	if err != nil {
-		return "", err
-	}
-	return src.Token(ctx)
+func (h *shared) Token(ctx context.Context) (tok string, err error) {
+	err = h.s.withSource(ctx, h.key, func(src client.TokenSource) error {
+		tok, err = src.Token(ctx)
+		return err
+	})
+	return tok, err
 }
 
 // Refresh renews the login after the server answered 401.
 func (h *shared) Refresh(ctx context.Context) error {
-	src, err := h.s.get(ctx, h.key)
-	if err != nil {
-		return err
-	}
+	return h.s.withSource(ctx, h.key, func(src client.TokenSource) error { return refresh(ctx, src) })
+}
+
+// refresh renews src. A retired one needs no renewal: the next use reads the
+// store.
+func refresh(ctx context.Context, src client.TokenSource) error {
 	r, ok := src.(client.Refresher)
 	if !ok {
 		return errors.New("a stored token cannot be refreshed")
 	}
-	return r.Refresh(ctx)
+	if err := r.Refresh(ctx); !errors.Is(err, oidcdev.ErrRetired) {
+		return err
+	}
+	return nil
 }
 
 // OpenStore opens the store that machine.json records for a server.

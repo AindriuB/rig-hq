@@ -251,6 +251,7 @@ type Source struct {
 	release    func()
 	stopRetry  chan struct{}
 	unlockable bool
+	retired    bool // see Retire
 
 	// held is the login to hand out while the background save runs, which
 	// keeps sem for as long as the store takes. mu guards it.

@@ -25,8 +25,8 @@ const server = "https://rig.example"
 
 // issuer accepts each refresh token once.
 type issuer struct {
-	srv       *httptest.Server
-	mu        sync.Mutex
+	srv        *httptest.Server
+	mu         sync.Mutex
 	n, refused int
 }
 
@@ -303,5 +303,182 @@ func TestLoginSharedErrorsCarryNoToken(t *testing.T) {
 		if err == nil || strings.Contains(err.Error(), "SECRET") {
 			t.Errorf("err %v", err)
 		}
+	}
+}
+
+// A Drop that cannot save keeps the renewal; the next use saves it and reads
+// the store again.
+func TestLoginDroppedSharedSourceKeepsAnUnsavedRenewal(t *testing.T) {
+	s, st := unsaved(t)
+	err := s.Drop(context.Background(), server, server)
+	if err == nil || strings.Contains(err.Error(), "refresh-1") || strings.Contains(err.Error(), "access-1") {
+		t.Fatalf("drop: %v", err)
+	}
+	if tok := token(t, s); tok != "access-1" {
+		t.Fatalf("got %q", tok)
+	}
+	st.fail.Store(false)
+	if tok := token(t, s); tok != "access-1" {
+		t.Fatalf("got %q", tok)
+	}
+	if c, err := Read(context.Background(), st, server); err != nil || c.Refresh != "refresh-1" {
+		t.Fatalf("stored %q %v", c.Refresh, err)
+	}
+	// Only a source made since can renew.
+	if err := s.Source(server, server).(client.Refresher).Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if tok := token(t, s); tok != "access-2" {
+		t.Fatalf("got %q", tok)
+	}
+}
+
+// failGet is a store whose Get fails while fail is true.
+type failGet struct {
+	secret.Store
+	fail atomic.Bool
+}
+
+func (f *failGet) Get(ctx context.Context, account string) (string, error) {
+	if f.fail.Load() {
+		return "", errors.New("store is locked")
+	}
+	return f.Store.Get(ctx, account)
+}
+
+// After a failed Drop, the renewal wins only while the recorded store still
+// holds the login it renewed, or cannot be read.
+func TestLoginDroppedSharedRenewalYieldsToTheRecordedStore(t *testing.T) {
+	// st.Store writes past the failing Set.
+	for name, c := range map[string]struct {
+		change func(t *testing.T, s *Sources, st *failSet, is Credential)
+		want   string // "" means no login
+		kept   bool
+	}{
+		"new login": {change: func(t *testing.T, _ *Sources, st *failSet, c Credential) {
+			c.Access, c.Refresh = "access-7", "refresh-7"
+			put(t, st.Store, server, c)
+		}, want: "access-7"},
+		"pasted token": {change: func(t *testing.T, _ *Sources, st *failSet, _ Credential) {
+			put(t, st.Store, server, Credential{Kind: "bearer", Token: "pasted"})
+		}, want: "pasted"},
+		"another client": {change: func(t *testing.T, _ *Sources, st *failSet, c Credential) {
+			c.ClientID = "other"
+			put(t, st.Store, server, c)
+		}, want: "access-0"},
+		"another store": {change: func(t *testing.T, s *Sources, _ *failSet, c Credential) {
+			other := fileStore(t)
+			c.Access, c.Refresh = "access-7", "refresh-7"
+			put(t, other, server, c)
+			s.Store = func(string) (secret.Store, error) { return other, nil }
+		}, want: "access-7"},
+		"logout": {change: func(t *testing.T, _ *Sources, st *failSet, _ Credential) {
+			if err := st.Delete(context.Background(), server); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		"no store recorded": {change: func(_ *testing.T, s *Sources, _ *failSet, _ Credential) {
+			s.Store = func(string) (secret.Store, error) { return nil, secret.ErrNotFound }
+		}},
+		"store cannot be opened": {change: func(_ *testing.T, s *Sources, _ *failSet, _ Credential) {
+			s.Store = func(string) (secret.Store, error) { return nil, errors.New("no keychain") }
+		}, want: "access-1", kept: true},
+		"store cannot be read": {change: func(_ *testing.T, s *Sources, st *failSet, _ Credential) {
+			locked := &failGet{Store: st}
+			locked.fail.Store(true)
+			s.Store = func(string) (secret.Store, error) { return locked, nil }
+		}, want: "access-1", kept: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, st := unsaved(t)
+			old, err := Read(context.Background(), st, server)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Drop(context.Background(), server, server); err == nil {
+				t.Fatal("dropped")
+			}
+			old.Expiry = time.Now().Add(time.Hour)
+			c.change(t, s, st, old)
+			tok, err := s.Source(server, server).Token(context.Background())
+			if c.want == "" && !errors.Is(err, secret.ErrNotFound) || c.want != "" && (err != nil || tok != c.want) {
+				t.Fatalf("got %q %v", tok, err)
+			}
+			if c.kept {
+				return
+			}
+			st.fail.Store(false)
+			if err := s.Flush(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if got, _ := Read(context.Background(), st, server); got.Refresh == "refresh-1" {
+				t.Fatal("the renewal was written back")
+			}
+		})
+	}
+}
+
+// A Drop can retire a source between a caller getting it and using it.
+func TestLoginSharedSourceRetiredInUse(t *testing.T) {
+	st, is := fileStore(t), newIssuer(t)
+	put(t, st, server, is.cred(0, time.Hour))
+	s := sources(st, nil)
+	ctx := context.Background()
+	key := sourceKey{server, server}
+	drop := func() {
+		if err := s.Drop(ctx, server, server); err != nil {
+			t.Fatal(err)
+		}
+	}
+	calls := 0
+	err := s.withSource(ctx, key, func(src client.TokenSource) error {
+		if calls++; calls == 1 {
+			drop()
+		}
+		return src.(client.Refresher).Refresh(ctx)
+	})
+	if err != nil || calls != 2 || is.n != 1 {
+		t.Fatalf("%v, %d calls, %d renewals", err, calls, is.n)
+	}
+	// A 401 on the retired source renews nothing: the next use reads the store.
+	old, err := s.get(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	drop()
+	if err := refresh(ctx, old); err != nil || is.n != 1 {
+		t.Fatalf("%v, %d renewals", err, is.n)
+	}
+	// An ended context does not try again.
+	ended, cancel := context.WithCancel(ctx)
+	cancel()
+	calls = 0
+	_ = s.withSource(ended, key, func(client.TokenSource) error {
+		if calls++; calls > 2 {
+			return nil
+		}
+		return oidcdev.ErrRetired
+	})
+	if calls != 1 {
+		t.Errorf("%d calls", calls)
+	}
+}
+
+// Forgetting a dropped source leaves the one made since.
+func TestLoginDroppedSharedSourceLeavesItsSuccessor(t *testing.T) {
+	st := fileStore(t)
+	put(t, st, server, Credential{Kind: "bearer", Token: "tok"})
+	s := sources(st, nil)
+	token(t, s)
+	e := s.m[sourceKey{server, server}]
+	old := e.cur
+	if err := s.Drop(context.Background(), server, server); err != nil {
+		t.Fatal(err)
+	}
+	token(t, s)
+	next := e.cur
+	e.forget(old)
+	if next == nil || e.cur != next {
+		t.Fatal("the newer source was forgotten")
 	}
 }

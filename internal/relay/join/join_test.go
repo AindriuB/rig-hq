@@ -48,6 +48,8 @@ type hq struct {
 	// stuck keeps a registration from changing the repo.
 	stuck bool
 	log   []string
+	// onMint and onDelete run before the answer.
+	onMint, onDelete func()
 }
 
 func newHQ(t *testing.T) *hq {
@@ -112,8 +114,14 @@ func (h *hq) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		reply(202, map[string]any{})
 	case "POST /v1/relay-tokens":
+		if h.onMint != nil {
+			h.onMint()
+		}
 		reply(201, map[string]any{"id": h.mintID, "token": newTok, "expires_at": time.Now().Add(time.Hour)})
 	case "DELETE /v1/relay-tokens/":
+		if h.onDelete != nil {
+			h.onDelete()
+		}
 		w.WriteHeader(204)
 	default:
 		w.WriteHeader(404)
@@ -189,7 +197,7 @@ func stored(t *testing.T, st secret.Store) login.Credential {
 // clean fails when a token is anywhere in what the caller got back.
 func clean(t *testing.T, res Result, err error) {
 	t.Helper()
-	out := fmt.Sprintf("%+v %v %v", res, err, res.Unreachable)
+	out := fmt.Sprintf("%+v %v %v %v", res, err, res.Unreachable, res.Refused)
 	if res.Me != nil {
 		out += fmt.Sprintf("%+v", *res.Me)
 	}
@@ -247,7 +255,9 @@ func TestJoinStates(t *testing.T) {
 		{name: "repo pending only", repo: "pending", status: Waiting, posts: []string{joinReq}},
 		{name: "still pending, team unnamed", repo: "pending", member: true, stuck: true, posts: []string{register}, status: Waiting},
 		{name: "still pending elsewhere", repo: "pending", pendingTo: "t2", member: true, stuck: true, posts: []string{register, mint}, status: Ready},
-		{name: "join pending, repo visible", repo: "visible", pendingJoin: true, status: Waiting},
+		{name: "join pending, repo visible", repo: "visible", pendingJoin: true, posts: []string{mint}, status: Ready},
+		{name: "join pending, repo empty", repo: "registered_empty", pendingJoin: true, posts: []string{mint}, status: Ready},
+		{name: "join pending, repo still new", repo: "not_registered", pendingJoin: true, stuck: true, posts: []string{register}, status: Waiting},
 		{name: "visible, member", repo: "visible", member: true, posts: []string{mint}, status: Ready},
 		{name: "visible, not member", repo: "visible", posts: []string{mint}, status: Ready},
 		{name: "empty", repo: "registered_empty", member: true, posts: []string{mint}, status: Ready},
@@ -360,6 +370,76 @@ func TestJoinTokenOnlyWhenNeeded(t *testing.T) {
 			}
 			clean(t, res, err)
 		})
+	}
+}
+
+// The stored token names its repo: one for another repo is not sent for this one.
+func TestJoinTokenNamesItsRepo(t *testing.T) {
+	for _, c := range []struct {
+		name, repo    string
+		noToken, mint bool
+	}{
+		{name: "no repo stored"},
+		{name: "this repo", repo: key},
+		{name: "another repo", repo: "github.com/org/other", mint: true},
+		{name: "another repo, forbidden", repo: "github.com/org/other", noToken: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHQ(t)
+			h.repo = "visible"
+			r := request(t, h)
+			r.NoToken = c.noToken
+			put(t, r.Store, login.Credential{Kind: "bearer", Token: oldTok, ID: "old-id", Repo: c.repo})
+			res, err := Join(context.Background(), r)
+			if err != nil || res.Status != Ready || res.Account != account {
+				t.Fatalf("%+v %v", res, err)
+			}
+			var writes []string
+			for _, l := range h.requests() {
+				if !strings.HasPrefix(l, "GET") {
+					writes = append(writes, l)
+				}
+			}
+			var want []string
+			wantRepo := c.repo
+			if c.mint {
+				want = []string{
+					`POST /v1/relay-tokens {"clone_id":"clone1","repo":"github.com/org/repo"}`,
+					"DELETE /v1/relay-tokens/old-id as " + oldTok,
+				}
+				wantRepo = key
+			}
+			if !slices.Equal(writes, want) || res.TokenPresent == c.noToken {
+				t.Fatalf("requests %q, present %v", writes, res.TokenPresent)
+			}
+			if got := stored(t, r.Store).Repo; got != wantRepo {
+				t.Errorf("stored repo %q", got)
+			}
+		})
+	}
+}
+
+// Relays at v0.11.2 read the same entry, into this struct.
+func TestJoinStoredEntryIsReadByOlderRelays(t *testing.T) {
+	h := newHQ(t)
+	h.repo = "visible"
+	r := request(t, h)
+	if _, err := Join(context.Background(), r); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := r.Store.Get(context.Background(), account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var old struct {
+		Kind      string    `json:"kind"`
+		Token     string    `json:"token,omitempty"`
+		ID        string    `json:"id,omitempty"`
+		ExpiresAt time.Time `json:"expires_at,omitzero"`
+	}
+	if err := json.Unmarshal([]byte(raw), &old); err != nil || old.Kind != "bearer" || old.Token != newTok ||
+		old.ID != "new-id" || old.ExpiresAt.IsZero() || !strings.Contains(raw, `"repo":"`+key+`"`) {
+		t.Fatalf("%v", err)
 	}
 }
 
@@ -500,23 +580,41 @@ func TestJoinRevokesATokenItCannotStore(t *testing.T) {
 	}
 }
 
-// A token minted as the context ends is still stored: the old one is dead.
+// A mint that was sent is finished: the server has ended the old token.
 func TestJoinStoresTheTokenWhenTheContextEnds(t *testing.T) {
-	h := newHQ(t)
-	h.repo = "visible"
-	r := request(t, h)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	inner := r.Store
-	r.Store = cancelOnSet{inner, cancel}
-	if _, err := Join(ctx, r); err != nil {
-		t.Fatal(err)
-	}
-	if stored(t, inner).Token != newTok {
-		t.Fatal("not stored")
+	for _, when := range []string{"while HQ answers the mint", "at the store"} {
+		t.Run(when, func(t *testing.T) {
+			h := newHQ(t)
+			h.repo = "visible"
+			r := request(t, h)
+			r.NewToken = true
+			put(t, r.Store, login.Credential{Kind: "bearer", Token: oldTok, ID: "old-id"})
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			inner := r.Store
+			if when == "at the store" {
+				r.Store = cancelOnSet{inner, cancel}
+			} else {
+				h.onMint = func() { cancel(); time.Sleep(50 * time.Millisecond) }
+				r.Store = brokenStore{Store: inner}
+			}
+			res, err := Join(ctx, r)
+			if err != nil || !res.Minted {
+				t.Fatalf("%+v %v", res, err)
+			}
+			if stored(t, inner).Token != newTok {
+				t.Fatal("not stored")
+			}
+			want := "DELETE /v1/relay-tokens/old-id as " + oldTok
+			if got := h.requests(); got[len(got)-1] != want {
+				t.Errorf("requests %q", got)
+			}
+		})
 	}
 }
 
+// cancelOnSet ends the context as the token is stored, and refuses a write that
+// still hangs on it.
 type cancelOnSet struct {
 	secret.Store
 	cancel func()
@@ -524,7 +622,118 @@ type cancelOnSet struct {
 
 func (c cancelOnSet) Set(ctx context.Context, a, v string) error {
 	c.cancel()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return c.Store.Set(ctx, a, v)
+}
+
+// The gate and the login fetch keep the caller's context, and a context that
+// has ended sends nothing.
+func TestJoinSendsNoMintOnceTheContextEnds(t *testing.T) {
+	for _, where := range []string{"gate", "gate that does not fail", "login"} {
+		t.Run(where, func(t *testing.T) {
+			h := newHQ(t)
+			h.repo = "visible"
+			r := request(t, h)
+			r.NewToken = true
+			put(t, r.Store, login.Credential{Kind: "bearer", Token: oldTok, ID: "old-id"})
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			// The second call of each is the one for the mint.
+			calls := 0
+			end := func(got context.Context) error {
+				if calls++; calls != 2 {
+					return nil
+				}
+				cancel()
+				if got.Err() == nil {
+					t.Error("not the caller's context")
+				}
+				return got.Err()
+			}
+			switch where {
+			case "gate":
+				r.Client.Gate = func(c context.Context) (string, error) { return key, end(c) }
+			case "gate that does not fail":
+				r.Client.Gate = func(c context.Context) (string, error) { _ = end(c); return key, nil }
+			case "login":
+				r.Client.Token = func(c context.Context) (string, error) { _ = end(c); return devToken, nil }
+			}
+			res, err := Join(ctx, r)
+			if !errors.Is(err, context.Canceled) || res.Status != "" || h.sent("POST", "") != 0 {
+				t.Fatalf("%+v %v %q", res, err, h.requests())
+			}
+		})
+	}
+}
+
+// Once the mint is sent the old token is not reported, whatever the answer.
+func TestJoinReportsNoTokenAfterAFailedMint(t *testing.T) {
+	h := newHQ(t)
+	h.repo = "visible"
+	h.status[mint] = 500
+	r := request(t, h)
+	r.NewToken = true
+	put(t, r.Store, login.Credential{Kind: "bearer", Token: oldTok, ID: "old-id", ExpiresAt: time.Now().Add(time.Hour)})
+	res, err := Join(context.Background(), r)
+	if err == nil || res.TokenPresent || res.TokenID != "" || !res.TokenExpires.IsZero() {
+		t.Fatalf("%+v %v", res, err)
+	}
+}
+
+// The mint, the store write and the revoke each have a time limit of their own.
+func TestJoinLimitsWhatOutlivesTheContext(t *testing.T) {
+	short := func(t *testing.T, limit *time.Duration) {
+		was := *limit
+		t.Cleanup(func() { *limit = was })
+		*limit = 100 * time.Millisecond
+	}
+	late := func() { time.Sleep(time.Second) }
+	t.Run("mint", func(t *testing.T) {
+		short(t, &mintTimeout)
+		h := newHQ(t)
+		h.repo, h.onMint = "visible", late
+		res, err := Join(context.Background(), request(t, h))
+		if err != nil || res.Status != Unreachable {
+			t.Fatalf("%+v %v", res, err)
+		}
+	})
+	t.Run("store, then revoke", func(t *testing.T) {
+		short(t, &storeTimeout)
+		h := newHQ(t)
+		h.repo = "visible"
+		r := request(t, h)
+		r.Store = slowStore{r.Store}
+		_, err := Join(context.Background(), r)
+		if err == nil || !strings.Contains(err.Error(), "deadline exceeded; the new token was revoked") {
+			t.Fatalf("%v", err)
+		}
+	})
+	t.Run("revoke", func(t *testing.T) {
+		short(t, &revokeTimeout)
+		h := newHQ(t)
+		h.repo, h.onDelete = "visible", late
+		r := request(t, h)
+		r.NewToken = true
+		put(t, r.Store, login.Credential{Kind: "bearer", Token: oldTok, ID: "old-id"})
+		res, err := Join(context.Background(), r)
+		if err != nil || res.UnrevokedID != "old-id" {
+			t.Fatalf("%+v %v", res, err)
+		}
+	})
+}
+
+// slowStore never finishes a write.
+type slowStore struct{ secret.Store }
+
+func (slowStore) Set(ctx context.Context, _, _ string) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(2 * time.Second):
+		return errors.New("the write had no time limit")
+	}
 }
 
 func TestJoinSharedLoginOnly(t *testing.T) {
@@ -676,6 +885,14 @@ func TestJoinOutcomes(t *testing.T) {
 		"register forbidden": {answer(register, 403, ""), "", onboard.CredOK, []string{me, register}},
 		"register 403 code":  {answer(register, 403, "REPO_NOT_REGISTERED"), "", onboard.CredOK, []string{me, register}},
 		"server error":       {answer(me, 500, ""), "", onboard.CredOK, []string{me}},
+		"scope on me":        {answer(me, 403, "INSUFFICIENT_SCOPE"), NoAccess, onboard.CredNoRead, []string{me}},
+		"scope at register":  {answer(register, 403, "INSUFFICIENT_SCOPE"), NoAccess, onboard.CredOK, []string{me, register}},
+		"scope at join": {func(h *hq, r *Request) {
+			h.teams = nil
+			answer(joinReq, 403, "INSUFFICIENT_SCOPE")(h, r)
+		}, NoAccess, onboard.CredOK, []string{me, register, joinReq}},
+		"scope at the mint": {answer(mint, 403, "INSUFFICIENT_SCOPE"), NoAccess, onboard.CredOK, []string{me, register, me, mint}},
+		"scope code, 500":   {answer(register, 500, "INSUFFICIENT_SCOPE"), "", onboard.CredOK, []string{me, register}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			h := newHQ(t)
@@ -690,6 +907,11 @@ func TestJoinOutcomes(t *testing.T) {
 			}
 			if (res.Unreachable != nil) != (c.status == Unreachable) || res.MintRefused != (name == "mint refused") || res.Account != "" {
 				t.Errorf("result %+v", res)
+			}
+			// A missing scope keeps the step's error for install to print.
+			refused := c.status == NoAccess && strings.HasPrefix(name, "scope at")
+			if (res.Refused != nil) != refused || refused && !strings.Contains(res.Refused.Error(), ": HQ answered 403 INSUFFICIENT_SCOPE") {
+				t.Errorf("refused %v", res.Refused)
 			}
 			if c.status == "" && !strings.Contains(err.Error(), "HQ answered") {
 				t.Errorf("err %v", err)

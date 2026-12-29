@@ -16,6 +16,32 @@ import (
 // kind of credential, or for another issuer or client.
 var ErrLoginReplaced = errors.New("oidcdev: the saved login was replaced with another credential")
 
+// ErrRetired means a retired source was asked to renew its login.
+var ErrRetired = errors.New("oidcdev: the source was retired")
+
+var errLockHeld = errors.New("oidcdev: another process holds the renewal lock")
+
+// Retire saves unsaved tokens, waiting for a renewal in progress, and once none
+// are unsaved stops the source renewing. Unlike Flush, a save that fails keeps
+// the renewal lock and the background save.
+func (s *Source) Retire(ctx context.Context) (unsaved bool, err error) {
+	if err := s.lock(ctx); err != nil {
+		return true, err
+	}
+	defer s.unlock()
+	if s.dirty && !s.holdForSave(ctx) {
+		return true, errLockHeld
+	}
+	if err := s.persistLocked(ctx); err != nil && !errors.Is(err, ErrLoginReplaced) {
+		s.startRetry()
+		return true, s.hide(err)
+	}
+	s.failing = false
+	s.settle()
+	s.retired = true
+	return false, nil
+}
+
 const (
 	defaultRefusedWait = 3 * time.Second
 	refusedPoll        = 250 * time.Millisecond
@@ -63,6 +89,9 @@ func (s *Source) warn(msg string, args ...any) {
 
 // renewLocked replaces the token in memory, taking turns when the login is shared.
 func (s *Source) renewLocked(ctx context.Context) error {
+	if s.retired {
+		return ErrRetired
+	}
 	if s.Load == nil {
 		return s.refreshLocked(ctx)
 	}

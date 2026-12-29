@@ -29,8 +29,9 @@ const (
 	Unreachable Status = "unreachable"
 )
 
-// storeTimeout bounds what must finish once a token is minted.
-const storeTimeout = 30 * time.Second
+// A mint that was sent is finished, so these outlive the caller's context.
+// Tests shorten them.
+var mintTimeout, storeTimeout, revokeTimeout = 30 * time.Second, 30 * time.Second, 30 * time.Second
 
 // Request is one repo to join.
 type Request struct {
@@ -63,8 +64,10 @@ type Result struct {
 	Me      *onboard.Me // the last /v1/me answer
 	Team    string
 	// Cred is how HQ left the developer login.
-	Cred                               onboard.CredState
-	Unreachable                        error
+	Cred        onboard.CredState
+	Unreachable error
+	// Refused is the step HQ refused for a missing scope, with NoAccess.
+	Refused                            error
 	RegistrationAttempted, MintRefused bool
 	// TokenPresent says a valid repo token is stored; Minted that it is new.
 	TokenPresent, Minted bool
@@ -163,7 +166,8 @@ func Join(ctx context.Context, r Request) (Result, error) {
 		res.Me = &again
 	}
 	state, pendingTeam = repoState(me)
-	if joinPending(me, team) || (state == "pending" && (pendingTeam == "" || pendingTeam == team)) {
+	visible := state == "visible" || state == "registered_empty"
+	if (!visible && joinPending(me, team)) || (state == "pending" && (pendingTeam == "" || pendingTeam == team)) {
 		res.Status = Waiting
 		return res, nil
 	}
@@ -192,7 +196,8 @@ func Join(ctx context.Context, r Request) (Result, error) {
 	if err != nil && !errors.Is(err, secret.ErrNotFound) && !errors.Is(err, login.ErrUnreadable) {
 		return res, &StepError{"read the stored token", err}
 	}
-	valid := err == nil && old.Kind == "bearer" && old.Token != "" &&
+	// An entry that names no repo is trusted; one for another repo is replaced.
+	valid := err == nil && old.Kind == "bearer" && old.Token != "" && (old.Repo == "" || old.Repo == pinned) &&
 		(old.ExpiresAt.IsZero() || old.ExpiresAt.After(time.Now()))
 	if valid {
 		res.TokenPresent, res.TokenID, res.TokenExpires = true, old.ID, old.ExpiresAt
@@ -201,22 +206,23 @@ func Join(ctx context.Context, r Request) (Result, error) {
 		res.Status, res.Account = Ready, account
 		return res, nil
 	}
-	tok, err := c.MintServiceToken(ctx, r.Repo, r.CloneID)
+	res.TokenPresent, res.TokenID, res.TokenExpires = false, "", time.Time{}
+	tok, err := mintToken(ctx, c, r.Repo, r.CloneID)
 	if err != nil {
 		return fail("service token", err)
 	}
-	// The mint ended the old token, so the new one is kept even if ctx ends.
-	res.TokenPresent, res.TokenID, res.TokenExpires = false, "", time.Time{}
-	after, cancel := context.WithTimeout(context.WithoutCancel(ctx), storeTimeout)
-	defer cancel()
 	revoke := func(token, id string) error {
+		rctx, cancel := detached(ctx, revokeTimeout)
+		defer cancel()
 		rc := c
 		rc.Token = login.Static(token).Token
-		return rc.RevokeServiceToken(after, id)
+		return rc.RevokeServiceToken(rctx, id)
 	}
-	b, err := json.Marshal(login.Credential{Kind: "bearer", Token: tok.Token, ID: tok.ID, ExpiresAt: tok.ExpiresAt})
+	b, err := json.Marshal(login.Credential{Kind: "bearer", Token: tok.Token, ID: tok.ID, ExpiresAt: tok.ExpiresAt, Repo: pinned})
 	if err == nil {
-		err = r.Store.Set(after, account, string(b))
+		sctx, cancel := detached(ctx, storeTimeout)
+		defer cancel()
+		err = r.Store.Set(sctx, account, string(b))
 	}
 	if err != nil {
 		msg := onboard.Redact(err.Error(), tok.Token)
@@ -242,6 +248,29 @@ func Join(ctx context.Context, r Request) (Result, error) {
 	return res, nil
 }
 
+// detached outlives ctx, for at most d.
+func detached(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), d)
+}
+
+// mintToken asks for a token. A request that was sent is finished even if ctx ends,
+// since the server ends the old token. The gate and the login fetch still obey
+// ctx, and nothing is sent once it has ended.
+func mintToken(ctx context.Context, c onboard.Client, repo, cloneID string) (onboard.ServiceToken, error) {
+	gate, token := c.Gate, c.Token
+	c.Gate = func(context.Context) (string, error) { return gate(ctx) }
+	c.Token = func(context.Context) (string, error) {
+		tok, err := token(ctx)
+		if err == nil {
+			err = ctx.Err()
+		}
+		return tok, err
+	}
+	mctx, cancel := detached(ctx, mintTimeout)
+	defer cancel()
+	return c.MintServiceToken(mctx, repo, cloneID)
+}
+
 // classify sets the status an HQ call's error names and reports whether it
 // names one.
 func (res *Result) classify(step string, err error) bool {
@@ -264,6 +293,8 @@ func (res *Result) classify(step string, err error) bool {
 		res.Status, res.Unreachable = Unreachable, err
 	case st == http.StatusForbidden && step == "me":
 		res.Status, res.Cred = NoAccess, onboard.CredNoRead
+	case st == http.StatusForbidden && code == "INSUFFICIENT_SCOPE":
+		res.Status, res.Refused = NoAccess, &StepError{step, err}
 	case st == http.StatusForbidden && step == "service token" && code == "REPO_NOT_REGISTERED":
 		res.Status, res.MintRefused = NoAccess, true
 	default:
