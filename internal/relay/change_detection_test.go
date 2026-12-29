@@ -217,7 +217,7 @@ func TestChangeKeptCheckNeverAges(t *testing.T) {
 			worst = max(worst, c.wall.Sub(last))
 		}
 	})
-	if worst >= 90*time.Second || len(c.sends()) < 15 || c.checks > 3 {
+	if worst >= 90*time.Second || len(c.sends()) < 15 || len(c.sends()) > 25 || c.checks > 3 {
 		t.Fatalf("worst age %s, %d sends, %d checks", worst, len(c.sends()), c.checks)
 	}
 }

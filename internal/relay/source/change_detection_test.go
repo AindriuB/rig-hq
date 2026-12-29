@@ -52,6 +52,18 @@ func TestChangeSlowScanThatPrintsOrSendsIsNotStopped(t *testing.T) {
 	}
 }
 
+func TestChangeCommandPastItsLimitFailsThoughAChildHoldsTheOutput(t *testing.T) {
+	// The wrapper does not exec, so the kill leaves sleep holding the pipes.
+	bin := script(t, `echo '{"workflow":{"name":"w","version":2}}'`+"\nsleep 10\ntrue")
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := Runner{Bin: bin, Repo: "/r"}.WorkflowRead(ctx)
+	if err == nil || time.Since(start) > 5*time.Second {
+		t.Fatalf("err=%v after %v", err, time.Since(start))
+	}
+}
+
 func TestChangeCheckCPUIsMetered(t *testing.T) {
 	// The CPU is a grandchild's, and the command fails.
 	bin := script(t, "sh -c 'i=0; while [ $i -lt 200000 ]; do i=$((i+1)); done'\nexit 1")

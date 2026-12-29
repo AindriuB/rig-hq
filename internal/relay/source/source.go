@@ -358,6 +358,7 @@ func (r Runner) CommonDir(ctx context.Context) (string, error) {
 
 func (r Runner) run(ctx context.Context, name string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.WaitDelay = time.Second // as in Scan, so a child holding the pipes cannot outlast ctx
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()

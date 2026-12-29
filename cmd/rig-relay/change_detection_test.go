@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
@@ -381,6 +382,26 @@ func lastVersion(in *ingest) any {
 	return wf["version"]
 }
 
+// lastDefinition is the last posted definition and its version; only posts
+// with events carry one.
+func lastDefinition(t *testing.T, in *ingest) (any, string) {
+	t.Helper()
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	for i := len(in.reqs) - 1; i >= 0; i-- {
+		wf, _ := in.reqs[i].source["workflow"].(map[string]any)
+		if wf["definition"] == nil {
+			continue
+		}
+		b, err := json.Marshal(wf["definition"])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return wf["version"], string(b)
+	}
+	return nil, ""
+}
+
 // AC7
 func TestChangeWorkflowVersionIsUsedWithoutARestart(t *testing.T) {
 	home := isolate(t)
@@ -388,7 +409,7 @@ func TestChangeWorkflowVersionIsUsedWithoutARestart(t *testing.T) {
 	do := realClone(t, e, "files")
 	wf := filepath.Join(t.TempDir(), "wf.json")
 	version := func(v int) {
-		e.write(wf, fmt.Sprintf(`{"name":"own","version":%d,"initial":"open","states":{"open":{"action":"start"},"done":{"final":true}},"transitions":[{"from":["open"],"to":"done"}]}`, v), 0o644)
+		e.write(wf, fmt.Sprintf(`{"name":"own","version":%d,"initial":"open","states":{"open":{"action":"start"},"done-%d":{"final":true}},"transitions":[{"from":["open"],"to":"done-%d"}]}`, v, v, v), 0o644)
 	}
 	version(1)
 	if err := os.Mkdir(filepath.Join(home, ".rig"), 0o755); err != nil {
@@ -412,6 +433,9 @@ func TestChangeWorkflowVersionIsUsedWithoutARestart(t *testing.T) {
 	s.step(10 * time.Second)
 	if len(in.all()) <= n || lastVersion(in) != float64(12) {
 		t.Fatalf("event: version %v", lastVersion(in))
+	}
+	if v, def := lastDefinition(t, in); v != float64(12) || !strings.Contains(def, "done-12") {
+		t.Fatalf("event: version %v with definition %s", v, def)
 	}
 
 	// The settings file now names a second workflow file, which is then edited.
