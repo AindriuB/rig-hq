@@ -116,6 +116,27 @@ func command(t *testing.T, dir, name string, args ...string) (string, *os.Proces
 	return out.String(), cmd.ProcessState
 }
 
+// allowDropping lets the workflow finish a task without passing its gates.
+func allowDropping(t *testing.T, path string) {
+	t.Helper()
+	var wf map[string]any
+	b, err := os.ReadFile(path)
+	if err == nil {
+		err = json.Unmarshal(b, &wf)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	wf["states"].(map[string]any)["dropped"] = map[string]any{"final": true, "drop": true}
+	wf["transitions"] = append(wf["transitions"].([]any), map[string]any{"from": "*", "to": "dropped", "takes": "reason"})
+	if b, err = json.Marshal(wf); err == nil {
+		err = os.WriteFile(path, b, 0o600)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRelayCPU(t *testing.T) {
 	rig, err := exec.LookPath("rig")
 	if err != nil {
@@ -143,6 +164,7 @@ func TestRelayCPU(t *testing.T) {
 	}
 	wf := filepath.Join(home, ".rig", "bench-workflow.json")
 	command(t, root, rig, "init", "--template", "kit-loop", "--out", wf)
+	allowDropping(t, wf)
 	if err := os.WriteFile(filepath.Join(home, ".rig", "config.json"), []byte(fmt.Sprintf(`{"workflow":%q}`, wf)), 0o600); err != nil {
 		t.Fatal(err)
 	}
