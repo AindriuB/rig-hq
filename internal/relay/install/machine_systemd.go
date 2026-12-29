@@ -13,7 +13,8 @@ import (
 const machineUnit = "rig-relay-" + machineID + ".service"
 
 func machineServiceText(s MachineSpec) string {
-	words := []string{quoteExec(s.RigRelay)}
+	// systemd collapses $$ in later words but not in the program path, so $ stays single there.
+	words := []string{quoteEnv(s.RigRelay)}
 	for _, a := range MachineArgs(s) {
 		words = append(words, quoteExec(a))
 	}
@@ -76,11 +77,13 @@ func (systemd) StopService(ctx context.Context, unit string, _ Env) error {
 	return nil
 }
 
-func (systemd) DisableService(ctx context.Context, unit string, _ Env) error {
-	if err := systemctl(ctx, "disable", "--now", unit); err != nil && !unitAbsent(err) {
-		return err
+func (d systemd) DisableService(ctx context.Context, unit string, env Env) error {
+	err := systemctl(ctx, "disable", "--now", unit)
+	if err != nil && unitAbsent(err) {
+		// Only the unit file is known to be gone: the unit may still be running.
+		return d.StopService(ctx, unit, env)
 	}
-	return nil
+	return err
 }
 
 func (systemd) StartService(ctx context.Context, unit string, _ Env) error {

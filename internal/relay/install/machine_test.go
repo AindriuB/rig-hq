@@ -129,6 +129,7 @@ func TestMachineUnitService(t *testing.T) {
 	b := newMachineBox(t, "")
 	s := machineSpec()
 	s.Rig, s.Config = `/a b/%h $HOME "q"/rig`, `/a b/%h $HOME "q"/config.json`
+	s.RigRelay = "/a b/%h $HOME/rig-relay"
 	if err := (systemd{}).InstallMachine(context.Background(), s, b.env); err != nil {
 		t.Fatal(err)
 	}
@@ -145,7 +146,11 @@ func TestMachineUnitService(t *testing.T) {
 			got = parseExec(t, v)
 		}
 	}
-	want := []string{"/x/rig-relay", "serve", "--rig", s.Rig, "--interval", "2s", "--config", s.Config}
+	// systemd does not collapse $$ in the program path, only in later words.
+	if want := "\nExecStart=\"/a b/%%h $HOME/rig-relay\" "; !strings.Contains(text, want) {
+		t.Errorf("program word: want %q in:\n%s", want, text)
+	}
+	want := []string{s.RigRelay, "serve", "--rig", s.Rig, "--interval", "2s", "--config", s.Config}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("ExecStart\n got %q\nwant %q", got, want)
 	}
@@ -287,6 +292,18 @@ func TestMachineUnitAbsentServiceIsNotAnError(t *testing.T) {
 		if err := m.DisableMachine(ctx, b.env); err != nil {
 			t.Errorf("%T disable: %v", m, err)
 		}
+	}
+}
+
+// systemd says "does not exist" about the unit file; the unit may still run.
+func TestMachineUnitDisableStopsUnitWithNoFile(t *testing.T) {
+	b := newMachineBox(t, `*disable*) echo 'Failed to disable unit: Unit x.service does not exist' >&2; exit 1;;`)
+	if err := (systemd{}).DisableMachine(context.Background(), b.env); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"--user disable --now " + testUnit, "--user stop " + testUnit}
+	if got := b.calls(t); !reflect.DeepEqual(got, want) {
+		t.Errorf("calls %q want %q", got, want)
 	}
 }
 
