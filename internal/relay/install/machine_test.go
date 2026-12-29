@@ -111,6 +111,9 @@ func TestMachineUnitPlist(t *testing.T) {
 	}
 	m := parsePlist(t, []byte(read(t, b.plist())))
 	log := filepath.Join(b.home, "Library", "Logs", "rig-relay", "machine.log")
+	if !exists(filepath.Dir(log)) {
+		t.Errorf("log folder was not created")
+	}
 	for k, want := range map[string]any{
 		"Label":             testLabel,
 		"ProcessType":       "Background",
@@ -348,6 +351,13 @@ func TestMachineUnitFailedStopAndDisableAreErrors(t *testing.T) {
 			t.Errorf("%T start succeeded", m)
 		}
 	}
+	// Only disable fails: a later stop must not hide it.
+	b = newMachineBox(t, `disable*|*\ disable\ *) echo boom >&2; exit 1;;`)
+	for _, m := range []Machine{launchd{}, systemd{}} {
+		if err := m.DisableMachine(ctx, b.env); err == nil {
+			t.Errorf("%T: failing disable accepted", m)
+		}
+	}
 }
 
 func TestMachineUnitStartByName(t *testing.T) {
@@ -421,6 +431,9 @@ func TestMachineUnitStatus(t *testing.T) {
 	}{
 		{"not installed", false, "", Status{}},
 		{"stopped", true, `print\ *) echo 'Could not find service' >&2; exit 113;;
+*is-active*) echo inactive; exit 3;;`, Status{Installed: true}},
+		// A clean exit leaves the job loaded.
+		{"loaded, not running", true, `print\ *) echo ' state = not running';;
 *is-active*) echo inactive; exit 3;;`, Status{Installed: true}},
 		{"running", true, `print\ *) echo ' state = running';;
 *is-active*) echo active;;`, Status{Installed: true, Running: true}},
