@@ -1,0 +1,270 @@
+package migrate
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"github.com/AindriuB/rig-hq/internal/relay/install"
+	"github.com/AindriuB/rig-hq/internal/relay/machine"
+	"github.com/AindriuB/rig-hq/internal/relay/relayconf"
+	"github.com/AindriuB/rig-hq/internal/relay/source"
+	"github.com/AindriuB/rig-hq/internal/relay/state"
+)
+
+// maxFile bounds what is read of a service file or a wrapper script.
+const maxFile = 1 << 20
+
+// entry is one service file as its platform reader saw it.
+type entry struct {
+	file, name  string
+	argv        []string // argv[0] is the program that is run
+	env         map[string]string
+	wd          string // folder relative paths start from
+	problems    []string
+	timers      []string
+	timerFiles  []string
+	installable bool
+	unreadable  string // set when the file names rig-relay but cannot be read or parsed
+	scheduled   bool
+}
+
+// Find reads the services of goos ("darwin" or "linux"). chosen is the login
+// store machine.json already holds for each server.
+func Find(ctx context.Context, goos string, env install.Env, chosen map[string]machine.Store) ([]Service, error) {
+	var entries []entry
+	var err error
+	switch goos {
+	case "darwin":
+		entries, err = launchdEntries(env)
+	case "linux":
+		entries, err = systemdEntries(env)
+	default:
+		return nil, fmt.Errorf("there are no old services to read on %s", goos)
+	}
+	if err != nil {
+		return nil, err
+	}
+	stores := map[string]machine.Store{}
+	for server, st := range chosen {
+		stores[server] = canonicalStore(st)
+	}
+	var out []Service
+	for _, e := range entries {
+		s, ok := describe(ctx, goos, env, e)
+		if !ok {
+			continue
+		}
+		if s.Server != "" && s.Store.Kind != "" {
+			if first, ok := stores[s.Server]; ok {
+				if first != s.Store {
+					s.Problems = append(s.Problems, "its login store is not the one chosen for "+s.Server)
+				}
+			} else if s.Understood() {
+				stores[s.Server] = s.Store
+			}
+		}
+		out = append(out, s)
+	}
+	return out, nil
+}
+
+// describe turns an entry into a service; ok is false when it is not one.
+func describe(ctx context.Context, goos string, env install.Env, e entry) (Service, bool) {
+	s := Service{File: e.file, Name: e.name, Timers: e.timers, TimerFiles: e.timerFiles, installable: e.installable}
+	if e.unreadable != "" {
+		s.Problems = []string{e.unreadable}
+		return s, true
+	}
+	args, wrapped, ok := command(e.argv, e.wd)
+	if !ok {
+		return Service{}, false
+	}
+	f := parseArgs(args)
+	if wrapped {
+		s.Problems = append(s.Problems, "a wrapper script or shell is around the command")
+	} else {
+		s.Problems = append(s.Problems, f.problems...)
+	}
+	s.Problems = append(s.Problems, e.problems...)
+	for name := range e.env {
+		if strings.HasPrefix(name, "RIGHQ_RELAY_") {
+			s.Problems = append(s.Problems, "it sets the variable "+name)
+		}
+	}
+	slices.Sort(s.Problems)
+
+	s.ReviewHeads, s.WorkflowChecks = f.set["review-heads"], f.set["workflow-checks"]
+	if f.set["from-start"] {
+		s.NotKept = append(s.NotKept, "--from-start")
+	}
+	if f.value["interval"] != "" {
+		s.NotKept = append(s.NotKept, "--interval")
+	}
+	if f.set["once"] {
+		s.NotKept = append(s.NotKept, "--once")
+	}
+	if len(e.timers) > 0 || e.scheduled {
+		s.NotKept = append(s.NotKept, "timer mode")
+	}
+
+	repo, given := f.value["repo"]
+	if !given && !wrapped {
+		repo = "."
+	}
+	switch {
+	case filepath.IsAbs(repo):
+		s.Repo = filepath.Clean(repo)
+	case !wrapped:
+		s.Problems = append(s.Problems, "--repo is not an absolute path")
+	}
+	resolve(ctx, goos, env, e, f, &s)
+	return s, true
+}
+
+// resolve fills in what `rig-relay run` would take from its flags, its
+// variables and its config file.
+func resolve(ctx context.Context, goos string, env install.Env, e entry, f flags, s *Service) {
+	getenv := func(k string) string { return e.env[k] }
+	abs := func(p string) string {
+		if p == "" || filepath.IsAbs(p) {
+			return p
+		}
+		return filepath.Join(e.wd, p)
+	}
+	dir := configDir(goos, env, e.env)
+	cfgPath := abs(f.value["config"])
+	if cfgPath == "" && dir != "" {
+		cfgPath = filepath.Join(dir, "config.json")
+	}
+	if cfgPath == "" {
+		s.Problems = append(s.Problems, "no config folder can be worked out")
+		return
+	}
+	cfgPath = canonical(cfgPath)
+
+	o := relayconf.Overrides{
+		Server: f.value["server"], Rig: f.value["rig"], Interval: f.value["interval"],
+		Store: f.value["store"], StoreFile: abs(f.value["store-file"]), Environment: f.value["environment"],
+	}
+	// Load's default credential file is that of this process, not of the service.
+	if o.StoreFile == "" && getenv("RIGHQ_RELAY_STORE_FILE") == "" && !setsStoreFile(cfgPath) && dir != "" {
+		o.StoreFile = filepath.Join(dir, "credentials.json")
+	}
+	cfg, err := relayconf.Load(cfgPath, o, getenv, "")
+	if err != nil {
+		s.Problems = append(s.Problems, "its settings cannot be read: "+err.Error())
+		if n, err := relayconf.NormaliseServer(o.Server); err == nil {
+			s.Server = n
+		}
+		return
+	}
+	s.Config, s.Server, s.Rig = cfgPath, cfg.Server, cfg.Rig
+	s.Environment, s.EnvironmentSource = cfg.Environment, cfg.EnvironmentSource
+	s.Store = canonicalStore(machine.Store{Kind: cfg.Store, File: abs(cfg.StoreFile)})
+	s.Account = f.value["credential"]
+	if s.Account == "" {
+		s.Account = cfg.Server
+	}
+	s.Remote = f.value["remote"]
+	if s.Remote == "" {
+		s.Remote, err = savedRemote(ctx, cfgPath, s.Repo)
+		if err != nil {
+			s.Problems = append(s.Problems, "its saved remote cannot be read: "+err.Error())
+		}
+	}
+}
+
+// savedRemote is the remote run takes without --remote: the clone record's,
+// then origin.
+func savedRemote(ctx context.Context, cfgPath, repo string) (string, error) {
+	saved, err := relayconf.ReadSaved(cfgPath, "")
+	if err != nil || len(saved.Clones) == 0 || repo == "" {
+		return "origin", nil
+	}
+	common, err := source.Runner{Repo: repo}.CommonDir(ctx)
+	if err != nil {
+		return "", err
+	}
+	id, err := state.NewReader(common, "").CloneID()
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	if r := saved.Clones[id].Remote; r != "" {
+		return r, nil
+	}
+	return "origin", nil
+}
+
+func setsStoreFile(cfgPath string) bool {
+	data, err := os.ReadFile(cfgPath)
+	if err != nil {
+		return false
+	}
+	var f struct {
+		StoreFile *string `json:"storeFile"`
+	}
+	return json.Unmarshal(data, &f) == nil && f.StoreFile != nil
+}
+
+// configDir is the folder of goos's default config.json for a service whose own
+// variables are own.
+func configDir(goos string, env install.Env, own map[string]string) string {
+	get := func(k string) string {
+		if v, ok := own[k]; ok {
+			return v
+		}
+		return env.Getenv(k)
+	}
+	if goos == "linux" {
+		if x := get("XDG_CONFIG_HOME"); filepath.IsAbs(x) {
+			return filepath.Join(x, "rig-relay")
+		}
+	}
+	h := get("HOME")
+	if !filepath.IsAbs(h) {
+		return ""
+	}
+	if goos == "darwin" {
+		return filepath.Join(h, "Library", "Application Support", "rig-relay")
+	}
+	return filepath.Join(h, ".config", "rig-relay")
+}
+
+// canonical resolves the symlinks of the longest existing part of p.
+func canonical(p string) string {
+	if r, err := filepath.EvalSymlinks(p); err == nil {
+		return r
+	}
+	parent := filepath.Dir(p)
+	if parent == p {
+		return p
+	}
+	return filepath.Join(canonical(parent), filepath.Base(p))
+}
+
+// canonicalStore makes two spellings of one store compare equal.
+func canonicalStore(st machine.Store) machine.Store {
+	if st.Kind != "file" {
+		return machine.Store{Kind: st.Kind}
+	}
+	return machine.Store{Kind: st.Kind, File: canonical(st.File)}
+}
+
+// readRegular reads a regular file, following symlinks. Anything else, such as
+// a pipe that would block, is an error.
+func readRegular(path string) ([]byte, error) {
+	st, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !st.Mode().IsRegular() || st.Size() > maxFile {
+		return nil, errors.New("not a regular file of a readable size")
+	}
+	return os.ReadFile(path)
+}
