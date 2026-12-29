@@ -38,9 +38,12 @@ func command(argv []string, wd string, logins []string) (runs []invocation, ok b
 		}
 	}
 	add(argv)
-	named := false
-	for _, text := range texts(argv, wd, never) {
-		named = named || strings.Contains(text, binary)
+	scripts, words := texts(argv, wd, never)
+	// A program named like it, such as rig-relay.sh, that is given `run` counts too.
+	named := namedInWords(words) || strings.HasPrefix(filepath.Base(argv[0]), binary) && slices.Contains(argv[1:], "run")
+	for i, text := range slices.Concat(scripts, words) {
+		// A script counts by what it holds, a word of argv only by namedInWords.
+		named = named || i < len(scripts) && strings.Contains(text, binary)
 		for _, words := range segments(text) {
 			add(words)
 		}
@@ -80,10 +83,27 @@ func from(wd, path string) string {
 	return filepath.Join(wd, path)
 }
 
-// texts is what argv runs as text: its own words, and the scripts that they and
-// those scripts name. What is opened goes by what the file is, never by what an
+// assignment is how a word that sets a variable starts.
+var assignment = regexp.MustCompile(`^\w+=`)
+
+// namedInWords reports whether a word that holds the name may lead to a relay:
+// it sets a variable, or a shell or interpreter is given it. A log's path or a
+// folder to make may not; `rig-relay run` itself is found by afterRun.
+func namedInWords(words []string) bool {
+	given := false
+	for _, w := range words {
+		if strings.Contains(w, binary) && (given || assignment.MatchString(w)) {
+			return true
+		}
+		given = given || isOne(shells, w) || isInterpreter(w)
+	}
+	return false
+}
+
+// texts is what argv runs as text: the scripts that its words and those scripts
+// name, and the words themselves. What is opened goes by what the file is, never by what an
 // option means, and never is it a login.
-func texts(argv []string, wd string, never []os.FileInfo) (out []string) {
+func texts(argv []string, wd string, never []os.FileInfo) (out, words []string) {
 	// systemd's mark would become part of the word it ends.
 	argv = slices.Clone(argv)
 	for i := range argv {
@@ -116,7 +136,8 @@ func texts(argv []string, wd string, never []os.FileInfo) (out []string) {
 		ext := filepath.Ext(path)
 		given := isOne(shells, before) || isInterpreter(before)
 		st, err := os.Stat(path)
-		if err != nil || !given && st.Mode()&0o111 == 0 && !slices.Contains(shellNames, ext) && !slices.Contains(otherNames, ext) {
+		// A folder is no script, though it is executable and may hold logins.
+		if err != nil || st.IsDir() || !given && st.Mode()&0o111 == 0 && !slices.Contains(shellNames, ext) && !slices.Contains(otherNames, ext) {
 			return
 		}
 		text, ok := scriptText(path, never)
@@ -165,9 +186,8 @@ func texts(argv []string, wd string, never []os.FileInfo) (out []string) {
 		}
 		before = w
 	}
-	out = append(out, argv...)
 	look([][]string{argv}, 0)
-	return out
+	return out, argv
 }
 
 // afterRun finds `rig-relay run` in words and returns what follows it.

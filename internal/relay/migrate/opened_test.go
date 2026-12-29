@@ -415,3 +415,40 @@ func TestOldServiceScriptAmongTheLogins(t *testing.T) {
 	b.leftAlone(t, b.one(t), "wrapper script or shell")
 	noLogin(t, *got, kept)
 }
+
+// Holding the name does not make a word a relay.
+func TestOldServiceNamedInAWord(t *testing.T) {
+	// A log is tailed under a folder of the name, with a space in the path.
+	t.Run("a log", func(t *testing.T) {
+		for _, goos := range platforms {
+			b := newBox(t, goos)
+			for _, log := range []string{filepath.Join(b.home, "My Logs", "rig-relay", "x.log"), filepath.Join(b.home, "rig-relay logs", "x.log")} {
+				write(t, log, "x\n", 0o644)
+				b.put(t, svc{name: "x", argv: []string{"/usr/bin/tail", "-f", log}})
+				if got := b.find(t, nil); len(got) != 0 {
+					t.Errorf("%s: %+v", goos, got)
+				}
+			}
+		}
+	})
+	// The folder is there already, and is where the logins are kept.
+	t.Run("a folder made before the start", func(t *testing.T) {
+		b := newBox(t, "linux")
+		write(t, filepath.Join(b.configDir(), "keep"), "", 0o644)
+		write(t, b.file("x"), "[Service]\nExecStartPre=/bin/mkdir -p "+b.configDir()+"\nExecStart="+relayA+"\n", 0o644)
+		if s := b.one(t); !s.Understood() || s.Partial {
+			t.Errorf("%v partial %v", s.Problems, s.Partial)
+		}
+	})
+	for name, argv := range map[string][]string{
+		"given to a shell":        {"/usr/bin/flock", "/tmp/l", "/bin/sh", "/gone/rig-relay-start"},
+		"given to an interpreter": {"/usr/bin/python3", "-u", "/gone/rig-relay.py"},
+		"set as a variable":       {"/usr/bin/env", "CMD=/opt/bin/rig-relay", "/gone/start"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := newBox(t, "linux")
+			b.put(t, svc{name: "x", argv: argv})
+			b.leftAlone(t, b.one(t), "wrapper script or shell")
+		})
+	}
+}
