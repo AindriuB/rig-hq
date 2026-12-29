@@ -322,10 +322,6 @@ func (p *pair) attempt(ctx context.Context) (how ending) {
 		return
 	}
 
-	// Nothing read before this attempt is used: the store recorded for the
-	// server, the account and what the store holds may all differ.
-	s.drop(ctx, p.server, p.server)
-
 	// Step 4: join.
 	account := start.rec.Account
 	renamed := start.rec.Repo != "" && start.rec.Repo != start.key
@@ -347,11 +343,13 @@ func (p *pair) attempt(ctx context.Context) (how ending) {
 		// that a later rename is seen.
 		written, err := p.write(common, start, func(r *machine.Repo) { r.Repo = start.key })
 		if err != nil {
-			return p.stopped(err, account, start.path)
+			return p.stopped(ctx, err, account, start.path)
 		}
 		start.rec = written
 	}
 	ask := gate(read(start.path), start, locked)
+	// A repo token is this pair's alone: a new one, of a join or an install, is
+	// read. The developer login is shared and stays.
 	if account != p.server {
 		s.drop(ctx, p.server, account)
 	}
@@ -364,7 +362,7 @@ func (p *pair) attempt(ctx context.Context) (how ending) {
 	runner := runnerFor(s.cfg, start.path, s.slots)
 	loop, err := NewLoop(ctx, LoopSpec{
 		Runner: runner, CommonDir: common, State: dir, CloneID: cloneID, RepoKey: start.key, Server: p.server,
-		Tokens: &askedTokens{TokenSource: s.token(p.server, account), gate: ask}, Gate: ask, Environment: environment,
+		Tokens: &askedTokens{TokenSource: s.token(ctx, p.server, account, start.store), gate: ask}, Gate: ask, Environment: environment,
 		MaxEvents: s.cfg.MaxEvents, MaxBytes: s.cfg.MaxBytes, Interval: s.cfg.Interval, CheckEvery: s.cfg.CheckEvery,
 		UserAgent: "rig-relay/" + s.cfg.Version, WorkflowChecks: true, ReviewHeads: start.rec.ReviewHeads, Log: log,
 	})
@@ -406,15 +404,15 @@ func (p *pair) attempt(ctx context.Context) (how ending) {
 	}
 	switch {
 	case watch.refused != nil:
-		return p.stopped(watch.refused, account, start.path)
+		return p.stopped(ctx, watch.refused, account, start.path)
 	case code != 0:
-		return p.stopped(loop.Err(), account, start.path)
+		return p.stopped(ctx, loop.Err(), account, start.path)
 	}
 	return
 }
 
 // stopped records why a loop ended.
-func (p *pair) stopped(err error, account, path string) ending {
+func (p *pair) stopped(ctx context.Context, err error, account, path string) ending {
 	s := p.w.s
 	s.cfg.Log.Warn("pair stopped; will retry", "repo", p.common, "server", p.server, "err", err)
 	var held *refusal
@@ -439,7 +437,10 @@ func (p *pair) stopped(err error, account, path string) ending {
 		text += ": " + ce.Cause.Error()
 	}
 	switch {
-	case ce.Class == client.Unauthorized && !errors.Is(ce.Cause, oidcdev.ErrIssuerUnreachable):
+	// A token that could not be had in time was not refused.
+	case ce.Class == client.Unauthorized && !errors.Is(ce.Cause, oidcdev.ErrIssuerUnreachable) && !errors.Is(ce.Cause, context.DeadlineExceeded):
+		// The next attempt reads the login again.
+		s.drop(ctx, p.server, account)
 		command := "rig-relay login --server " + quote(p.server)
 		if strings.HasPrefix(account, "svc:") {
 			command = "rig-relay install --repo " + quote(path)
@@ -485,7 +486,7 @@ func (p *pair) join(ctx context.Context, j joining) (machine.Repo, error) {
 	asked := false
 	res, err := join.Join(ctx, join.Request{
 		Client: &onboard.Client{Server: p.server, HTTP: &http.Client{Timeout: 30 * time.Second},
-			Token: (&askedTokens{TokenSource: s.token(p.server, p.server), gate: j.gate}).Token, Gate: j.gate},
+			Token: (&askedTokens{TokenSource: s.token(ctx, p.server, p.server, j.start.store), gate: j.gate}).Token, Gate: j.gate},
 		Repo: j.start.key, CloneID: j.cloneID, Store: j.store, Account: svc,
 		NewToken: j.renamed || j.lost,
 		// The team the gate compares with.
@@ -517,6 +518,7 @@ func (p *pair) join(ctx context.Context, j joining) (machine.Repo, error) {
 	case res.Status == join.Waiting:
 		p.set(ApprovalRequired, "waiting for approval for team "+res.Team)
 	case res.Status == join.SignIn:
+		s.drop(ctx, p.server, p.server)
 		p.failed(j.dir)
 		p.set(SignInRequired, "the server needs a new sign-in", j.login)
 	case res.Status == join.NoAccess:
@@ -650,6 +652,11 @@ func (s observedPoster) Post(ctx context.Context, src client.Source, items []cli
 	if !errors.As(err, &asked) && ce.Class != client.Held && (ce.Class != client.Retryable || ce.Cause == nil) {
 		s.o.p.failed(s.o.dir)
 	}
+	// Cut by its own time limit, a send was not refused: the loop goes on.
+	if ctx.Err() != nil {
+		s.o.p.set(Retrying, "the send did not finish in time")
+		return res, err
+	}
 	switch ce.Class {
 	case client.Unauthorized:
 		// A check or head send only warns of this: end the loop. A refused
@@ -690,6 +697,9 @@ func (s observedState) Commit() error {
 	s.o.committed = err == nil
 	return err
 }
+
+// WriteLastFail records nothing: the poster does, and knows what failed.
+func (s observedState) WriteLastFail(time.Time) error { return nil }
 
 // Abort leaves the scratch cursor of another relay alone.
 func (s observedState) Abort() error {

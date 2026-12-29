@@ -78,9 +78,10 @@ type server struct {
 	slots   *source.Slots
 	dirty   chan struct{} // something in the status may have changed
 
-	mu     sync.Mutex
-	logins map[[2]string]bool // server and account of every token source used
-	lost   map[pairID]bool    // the last token request got no usable answer
+	mu sync.Mutex
+	// logins holds, by server and account, the store of every token source used.
+	logins map[[2]string]machine.Store
+	lost   map[pairID]bool // the last token request got no usable answer
 }
 
 // Run serves until ctx ends. It then stops every pair and saves renewed logins.
@@ -109,7 +110,7 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 	s := &server{
 		cfg: cfg, home: home, slots: source.NewSlots(rigSlots), dirty: make(chan struct{}, 1),
-		logins: map[[2]string]bool{}, lost: map[pairID]bool{},
+		logins: map[[2]string]machine.Store{}, lost: map[pairID]bool{},
 		sources: &login.Sources{Store: login.MachineStores(cfg.MachinePath), Options: login.Options{Log: cfg.Log, LockWait: loginWait}},
 	}
 	s.supervise(ctx)
@@ -292,10 +293,19 @@ func (sv *supervisor) watchMarker(ctx context.Context) {
 	}()
 }
 
-// token is a new handle on the shared token source of server and account.
-func (s *server) token(server, account string) client.TokenSource {
+// token is a new handle on the shared token source of server and account. A
+// source made from another store than the one now recorded is dropped first.
+func (s *server) token(ctx context.Context, server, account string, store machine.Store) client.TokenSource {
+	key := [2]string{server, account}
 	s.mu.Lock()
-	s.logins[[2]string{server, account}] = true
+	old, used := s.logins[key]
+	s.mu.Unlock()
+	if used && old != store {
+		s.drop(ctx, server, account)
+	}
+	// Recorded after the drop, so that no other pair goes ahead of it.
+	s.mu.Lock()
+	s.logins[key] = store
 	s.mu.Unlock()
 	return s.sources.Source(server, account)
 }

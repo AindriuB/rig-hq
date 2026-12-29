@@ -1151,8 +1151,8 @@ func (h *harness) attemptWith(s *hq, r *testRepo, tune func(*relay.Loop, func())
 	cfg.Log = slog.New(slog.DiscardHandler)
 	cfg.After = time.After
 	srv := &server{cfg: cfg, home: h.home, slots: source.NewSlots(1), dirty: make(chan struct{}, 1),
-		logins: map[[2]string]bool{}, lost: map[pairID]bool{},
-		sources: &login.Sources{Store: login.MachineStores(h.machine)}}
+		logins: map[[2]string]machine.Store{}, lost: map[pairID]bool{},
+		sources: &login.Sources{Store: login.MachineStores(h.machine), Options: login.Options{LockWait: h.lockWait}}}
 	p := &pair{w: &worker{s: srv}, server: s.url(), common: r.commonDir, kick: make(chan struct{}, 1)}
 	// The deadline only ends a hang; an attempt that reaches its loop is ended there.
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -1207,7 +1207,7 @@ func TestServeNamesWhyALoopStopped(t *testing.T) {
 	} {
 		p := &pair{w: &worker{s: &server{cfg: Config{Log: slog.New(slog.DiscardHandler)}, dirty: make(chan struct{}, 1),
 			sources: &loginpkg.Sources{}}}, server: s.url(), common: h.home}
-		p.stopped(c.err, c.account, "/it's here")
+		p.stopped(context.Background(), c.err, c.account, "/it's here")
 		got := p.status()
 		var commands []string
 		if c.command != "" {
@@ -2510,10 +2510,6 @@ func TestServeANewAttemptReadsTheLoginAgain(t *testing.T) {
 			// No login marker: only machine.json says so.
 			must(t, login.Record(h.machine, s.url(), machine.Store{Kind: "file", File: other}))
 		}},
-		{"another developer token", "oidc", func(t *testing.T, h *harness, s *hq) {
-			put(t, h.creds, s.url(), login.Credential{Kind: "bearer", Token: "new-token"})
-			restart(h)
-		}},
 		{"another repo token", "builtin", func(t *testing.T, h *harness, s *hq) {
 			f, err := machine.Load(h.machine)
 			must(t, err)
@@ -2537,22 +2533,6 @@ func TestServeANewAttemptReadsTheLoginAgain(t *testing.T) {
 			}
 		})
 	}
-	// The developer login also asks for the repo token.
-	t.Run("the login of a join", func(t *testing.T) {
-		h, s := setup(t)
-		r := h.repo("app", origin("app"))
-		h.start()
-		h.arrives(s, r.event(), 10*time.Second)
-		put(t, h.creds, s.url(), login.Credential{Kind: "bearer", Token: "new-token"})
-		r.git("remote", "set-url", "origin", origin("renamed"))
-		id := r.event()
-		h.arrives(s, id, 10*time.Second)
-		for _, q := range s.requests() {
-			if strings.Contains(q.uri, "renamed") && q.token != "new-token" {
-				t.Fatalf("joined with the old login: %+v", q)
-			}
-		}
-	})
 }
 
 type postFunc func() error
@@ -2898,5 +2878,229 @@ func TestServeAJoinFailureIsTheServersOnlyAtARequest(t *testing.T) {
 	// The token was minted and could not be saved here.
 	if serverFailed(errors.New("store service token: read-only file system")) {
 		t.Error("a local fault is the server's")
+	}
+}
+
+type sendFunc func(context.Context, client.Source, []client.Item) (client.Result, error)
+
+func (f sendFunc) Post(ctx context.Context, src client.Source, items []client.Item) (client.Result, error) {
+	return f(ctx, src, items)
+}
+
+// Each way a send can fail, through a real attempt: what the pair shows, whether
+// the failure is recorded and whether the loop ends.
+func TestServeShowsEachWayASendFails(t *testing.T) {
+	t.Parallel()
+	const check, batch = false, true
+	type row struct {
+		name   string
+		events bool
+		// answer serves /v1/events.
+		answer func(w http.ResponseWriter, r *http.Request, end func())
+		// issuer, if set, makes the login one that is due: "hangs", "gone", or
+		// "held" for a renewal another process holds.
+		issuer string
+		limit  time.Duration                 // of a check send; 0 is the loop's own
+		before func(h *harness, r *testRepo) // runs just before the send
+		state  string
+		failed bool
+		ends   bool
+	}
+	code := func(n int) func(http.ResponseWriter, *http.Request, func()) {
+		return func(w http.ResponseWriter, _ *http.Request, _ func()) { w.WriteHeader(n) }
+	}
+	hang := func(_ http.ResponseWriter, r *http.Request, _ func()) { <-r.Context().Done() }
+	cancelled := func(_ http.ResponseWriter, r *http.Request, end func()) { end(); <-r.Context().Done() }
+	broken := func(http.ResponseWriter, *http.Request, func()) { panic(http.ErrAbortHandler) }
+	deny := func(h *harness, _ *testRepo) { h.update(func(f *machine.File) error { return f.Deny(owner + "/app") }) }
+	damage := func(h *harness, _ *testRepo) { write(h.t, h.machine, "{", 0o600) }
+	const limit = 500 * time.Millisecond
+	var rows []row
+	for _, events := range []bool{check, batch} {
+		for _, r := range []row{
+			{name: "refused", answer: code(401), state: SignInRequired, failed: true, ends: true},
+			{name: "forbidden", answer: code(403), state: Retrying, failed: true, ends: true},
+			// A batch is retried; a rejected one stops the loop.
+			{name: "rejected", answer: code(422), state: Retrying, failed: true, ends: events},
+			{name: "server error", answer: code(500), state: Retrying, failed: true},
+			{name: "transport error", answer: broken, state: Retrying, failed: true},
+			{name: "cancelled by the pair", answer: cancelled, ends: true},
+			{name: "issuer unreachable", issuer: "gone", state: Retrying, failed: true, ends: true},
+			{name: "held by the gate", before: deny, state: Held, ends: true},
+			{name: "the gate cannot read", before: damage, state: Retrying, ends: true},
+		} {
+			r.events = events
+			rows = append(rows, r)
+		}
+	}
+	// Only a check or head send has a limit of its own.
+	rows = append(rows,
+		row{name: "timed out at the server", answer: hang, limit: limit, state: Retrying, failed: true},
+		row{name: "timed out in a renewal another process holds", issuer: "held", limit: limit, state: Retrying, failed: true},
+		row{name: "timed out at an issuer that hangs", issuer: "hangs", limit: limit, state: Retrying, failed: true},
+		row{name: "timed out in the gate", limit: -1, state: Retrying},
+		row{name: "gave up waiting for a renewal", events: batch, issuer: "held", state: Retrying, failed: true, ends: true},
+	)
+	for _, c := range rows {
+		kind := "check"
+		if c.events {
+			kind = "batch"
+		}
+		t.Run(kind+" "+c.name, func(t *testing.T) {
+			h, s := setup(t)
+			r := h.repo("app", origin("app"))
+			h.record(s, r, func(rec *machine.Repo) { rec.Account = s.url() })
+			if c.events {
+				r.event()
+			}
+			if c.issuer != "" {
+				quit := make(chan struct{})
+				issuer := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, req *http.Request) {
+					select {
+					case <-req.Context().Done():
+					case <-quit:
+					}
+				}))
+				t.Cleanup(issuer.Close)
+				t.Cleanup(func() { close(quit) })
+				if c.issuer == "gone" {
+					issuer.Close()
+				}
+				b, _ := json.Marshal(login.Credential{Kind: "oidc", Issuer: issuer.URL, ClientID: "relay",
+					Access: "access-0", Refresh: "refresh-0", Expiry: time.Now().Add(-time.Hour)})
+				must(t, secret.File(h.creds).Set(context.Background(), s.url(), string(b)))
+			}
+			if c.issuer == "held" {
+				release, err := secret.RenewLock(context.Background(), secret.File(h.creds), s.url())
+				must(t, err)
+				t.Cleanup(release)
+				if c.events {
+					h.lockWait = limit
+				}
+			}
+			var end func()
+			if c.answer != nil {
+				s.hook = func(w http.ResponseWriter, req *http.Request, _ []byte) bool {
+					if req.URL.Path != "/v1/events" {
+						return false
+					}
+					c.answer(w, req, end)
+					return true
+				}
+			}
+			wentOn := false
+			p := h.attemptWith(s, r, func(l *relay.Loop, cancel func()) {
+				end = cancel
+				send, wait := l.Poster, l.Wait
+				l.Poster = sendFunc(func(ctx context.Context, src client.Source, items []client.Item) (client.Result, error) {
+					if c.before != nil {
+						c.before(h, r)
+					}
+					if c.limit != 0 && len(items) == 0 {
+						var done context.CancelFunc
+						ctx, done = context.WithTimeout(ctx, c.limit)
+						defer done()
+					}
+					return send.Post(ctx, src, items)
+				})
+				l.Wait = func(ctx context.Context, d time.Duration) error {
+					if ctx.Err() == nil { // the loop goes on: that is enough
+						wentOn = true
+						cancel()
+					}
+					return wait(ctx, d)
+				}
+			})
+			_, failed := state.NewReader(r.commonDir, s.url()).LastFail()
+			if p.State != c.state || failed != c.failed || wentOn == c.ends {
+				t.Fatalf("state %q (%s), failure recorded %v, loop ended %v", p.State, p.Reason, failed, !wentOn)
+			}
+			if (p.State == SignInRequired) != (len(p.Commands) == 1) {
+				t.Fatalf("commands %v", p.Commands)
+			}
+		})
+	}
+}
+
+// oidcLogin saves a developer login whose access token is good for an hour. Its
+// issuer is never asked.
+func (h *harness) oidcLogin(s *hq, access string) {
+	h.t.Helper()
+	b, _ := json.Marshal(login.Credential{Kind: "oidc", Issuer: "http://127.0.0.1:1", ClientID: "relay",
+		Access: access, Refresh: "refresh-of-" + access, Expiry: time.Now().Add(time.Hour)})
+	must(h.t, secret.File(h.creds).Set(context.Background(), s.url(), string(b)))
+}
+
+// The pairs of a server share one login. One that waits and tries again leaves
+// it to the others.
+func TestServeAWaitingPairLeavesTheSharedLogin(t *testing.T) {
+	t.Parallel()
+	h, s := setup(t)
+	s.mode = "oidc"
+	var asked atomic.Int32
+	s.hook = func(w http.ResponseWriter, req *http.Request, _ []byte) bool {
+		if req.URL.Path != "/v1/me" || req.URL.Query().Get("repo") != owner+"/waits" {
+			return false
+		}
+		asked.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{"subject": "dev", "mode": "oidc", "scopes": []string{"rig.read"},
+			"teams": []string{"t1"}, "repo": map[string]any{"state": "pending", "pendingTeam": "t1"}})
+		return true
+	}
+	h.cfg.After = func(time.Duration) <-chan time.Time { return time.After(100 * time.Millisecond) }
+	app, waits := h.repo("app", origin("app")), h.repo("waits", origin("waits"))
+	h.start()
+	h.arrives(s, app.event(), 10*time.Second)
+	h.state(app, s.url(), Delivering, 5*time.Second)
+	h.state(waits, s.url(), ApprovalRequired, 10*time.Second)
+	good, err := os.ReadFile(h.creds)
+	must(t, err)
+	write(t, h.creds, "{", 0o600) // the store cannot be read
+	time.Sleep(2 * time.Second)   // several retries of the waiting pair
+	id := app.event()
+	h.arrives(s, id, 5*time.Second)
+	if p, _ := h.pair(app, s.url()); p.State != Delivering {
+		t.Fatalf("pair %+v", p)
+	}
+	// The other one tried again meanwhile, and does so once the store is mended.
+	before := asked.Load()
+	write(t, h.creds, string(good), 0o600)
+	eventually(t, 10*time.Second, "another try of the waiting pair", func() bool { return asked.Load() > before })
+}
+
+func TestServeALogoutTakesEffect(t *testing.T) {
+	t.Parallel()
+	h, s := setup(t)
+	s.mode = "oidc"
+	h.oidcLogin(s, "access-1")
+	r := h.repo("app", origin("app"))
+	h.start()
+	h.arrives(s, r.event(), 10*time.Second)
+	h.state(r, s.url(), Delivering, 5*time.Second)
+	must(t, secret.File(h.creds).Delete(context.Background(), s.url()))
+	must(t, login.Touch(h.machine))
+	time.Sleep(time.Second) // the marker is seen
+	id := r.event()
+	h.state(r, s.url(), SignInRequired, 10*time.Second)
+	if s.has(id) {
+		t.Fatal("sent after the logout")
+	}
+}
+
+// Another process renews the login, and the server refuses the token before it.
+func TestServeARenewalByAnotherProcessTakesEffect(t *testing.T) {
+	t.Parallel()
+	h, s := setup(t)
+	s.mode = "oidc"
+	h.oidcLogin(s, "access-1")
+	r := h.repo("app", origin("app"))
+	h.start()
+	h.arrives(s, r.event(), 10*time.Second)
+	h.oidcLogin(s, "access-2")
+	s.set(func() { s.refuse["access-1"] = true })
+	id := r.event()
+	h.arrives(s, id, 10*time.Second)
+	if !used(s, id, "access-2") {
+		t.Fatalf("sent with the old login: %+v", s.requests())
 	}
 }
