@@ -2069,22 +2069,33 @@ func TestServeSendsThroughAChosenRemoteNamedLikeAURL(t *testing.T) {
 	}
 }
 
-func TestServeAJoinDoesNotBringBackARemovedRecord(t *testing.T) {
+func TestServeAJoinLeavesARecordChangedUnderItAlone(t *testing.T) {
 	t.Parallel()
-	h, s := setup(t)
-	r := h.repo("app", origin("app"))
-	h.record(s, r, nil)
-	s.hook = func(_ http.ResponseWriter, req *http.Request, _ []byte) bool {
-		if req.URL.Path == "/v1/relay-tokens" {
-			h.update(func(f *machine.File) error { f.Repos = nil; return nil })
-		}
-		return false
-	}
-	h.attemptOn(s, r)
-	f, err := machine.Load(h.machine)
-	must(t, err)
-	if len(f.Repos) != 0 {
-		t.Fatalf("the record is back: %+v", f.Repos)
+	for _, c := range []struct {
+		name   string
+		change func(*machine.File)
+	}{
+		{"removed", func(f *machine.File) { f.Repos = nil }},
+		{"edited", func(f *machine.File) { f.Repos[0].Environment = "lab" }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h, s := setup(t)
+			r := h.repo("app", origin("app"))
+			h.record(s, r, nil)
+			var want machine.File
+			s.hook = func(_ http.ResponseWriter, req *http.Request, _ []byte) bool {
+				if req.URL.Path == "/v1/relay-tokens" {
+					h.update(func(f *machine.File) error { c.change(f); want = *f; return nil })
+				}
+				return false
+			}
+			h.attemptOn(s, r)
+			f, err := machine.Load(h.machine)
+			must(t, err)
+			if !slices.Equal(f.Repos, want.Repos) || h.how != changed {
+				t.Fatalf("records %+v, ended %d", f.Repos, h.how)
+			}
+		})
 	}
 }
 
@@ -2412,8 +2423,8 @@ func TestServeNoCursorIsSavedForARepoDeniedDuringTheScan(t *testing.T) {
 // A view that git did not resolve may only spell the directory another way.
 func TestServeKeepsAPairWhileItsRepoCannotBeRead(t *testing.T) {
 	t.Parallel()
-	stopped := false
-	p := &pair{common: "/real", kick: make(chan struct{}, 1), done: make(chan struct{}), cancel: func() { stopped = true }}
+	stopped, done := false, make(chan struct{})
+	p := &pair{common: "/real", kick: make(chan struct{}, 1), done: done, cancel: func() { stopped = true; close(done) }}
 	w := &worker{pairs: map[string]*pair{"https://hq": p}}
 	w.apply(context.Background(), view{common: "/link"}, nil, map[string]string{"https://hq": ""})
 	if stopped || w.pairs["https://hq"] != p {
