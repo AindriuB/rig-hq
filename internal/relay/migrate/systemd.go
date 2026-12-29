@@ -216,7 +216,10 @@ func userUnitDirs(env install.Env, h, config string) []string {
 // those of its dash prefixes and that of its type. No file in one is read.
 func hasDropIn(dirs []string, unit string) bool {
 	ext := filepath.Ext(unit)
-	folders := []string{unit + ".d", strings.TrimPrefix(ext, ".") + ".d"}
+	typeWide := strings.TrimPrefix(ext, ".") + ".d"
+	// A distribution ships type-wide drop-ins (Fedora's service.d), so under /usr they do not count.
+	usr := filepath.Join(systemRoot, "usr") + string(filepath.Separator)
+	folders := []string{unit + ".d", typeWide}
 	base := strings.TrimSuffix(unit, ext)
 	for i, r := range base {
 		if r == '-' {
@@ -225,6 +228,9 @@ func hasDropIn(dirs []string, unit string) bool {
 	}
 	return slices.ContainsFunc(dirs, func(dir string) bool {
 		return slices.ContainsFunc(folders, func(f string) bool {
+			if f == typeWide && strings.HasPrefix(dir, usr) {
+				return false
+			}
 			conf, err := filesIn(filepath.Join(dir, f), ".conf")
 			return err != nil || len(conf) > 0
 		})

@@ -134,6 +134,30 @@ func TestOldServiceReadsAPlistWrittenAnotherWay(t *testing.T) {
 	}
 }
 
+func TestOldServiceTypeDropInOfTheDistribution(t *testing.T) {
+	for _, d := range []string{"usr/local/share", "usr/share", "usr/local/lib", "usr/lib"} {
+		t.Run(d, func(t *testing.T) {
+			b := newBox(t, "linux")
+			write(t, b.file("x"), service, 0o644)
+			write(t, filepath.Join(b.sys, d, "systemd", "user", "service.d", "10-timeout-abort.conf"), "[Service]\n", 0o644)
+			if s := b.one(t); !s.Understood() {
+				t.Errorf("%q", s.Problems)
+			}
+		})
+	}
+	for name, path := range map[string]string{
+		"type wide under etc": "etc/systemd/user/service.d",
+		"own name under usr":  "usr/lib/systemd/user/x.service.d",
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := newBox(t, "linux")
+			write(t, b.file("x"), service, 0o644)
+			write(t, filepath.Join(b.sys, path, "10-timeout-abort.conf"), "[Service]\n", 0o644)
+			b.refused(t, "it has a drop-in")
+		})
+	}
+}
+
 func TestOldServiceDropInFromAnyFolderSystemdReads(t *testing.T) {
 	runtime := func(b box) string { return filepath.Join(b.sys, "run", "user", strconv.Itoa(os.Getuid())) }
 	at := func(parts ...string) func(box) string {
