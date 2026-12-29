@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -55,13 +56,19 @@ func TestRulesAllowIsExactExceptTheHost(t *testing.T) {
 	if d := decide(t, f, home, rem("origin", "github.com/Me/a")); !d.Allowed {
 		t.Errorf("host case: %+v", d)
 	}
-	for _, key := range []string{"github.com/me/a", "github.com/Me/a/b", "github.com/Me", "github.com/Me/..", "gitlab.com/Me/a"} {
+	for _, key := range []string{"github.com/me/a", "github.com/Me/a/b", "github.com/Me", "github.com/Me/..", "github.com/Me/.", "github.com/Me/", "gitlab.com/Me/a"} {
 		if d := decide(t, f, home, rem("origin", key)); d.Allowed {
 			t.Errorf("%s allowed", key)
 		}
 	}
 	if d := decide(t, f, work, rem("origin", "github.com/Me/a")); d.Allowed {
 		t.Errorf("another server allowed: %+v", d)
+	}
+	f = File{V: 1, Rules: []Rule{allow("github.com/me/a", home, "T")}}
+	for _, key := range []string{"github.com/me/A", "github.com/me/a/b"} {
+		if d := decide(t, f, home, rem("origin", key)); d.Allowed {
+			t.Errorf("exact rule allowed %s", key)
+		}
 	}
 }
 
@@ -91,12 +98,19 @@ func TestRulesDenyWins(t *testing.T) {
 		{"github.com/me/notes", "github.com/me/notes.GIT"},
 		{"github.com/me/*", "github.com/me/notes"},
 		{"github.com/me/g/*", "github.com/me/g/h/i"},
+		{"github.com/me/notes", "GitHub.com/me/notes"},
+		{"github.com/Me/*", "github.com/me/notes"},
 	} {
 		f := File{V: 1, Rules: append([]Rule{deny(c.deny)}, rules...)}
 		d := decide(t, f, home, rem("other", c.key), rem("origin", "github.com/me/ok"))
 		if d.Allowed || d.Why != Denied || d.Remote != "other" {
 			t.Errorf("deny %s, key %s: %+v", c.deny, c.key, d)
 		}
+	}
+	// A deny holds for every server, even one written by hand with a server.
+	handDeny := Rule{Action: ActionDeny, Match: "github.com/me/notes", Server: work}
+	if d := decide(t, File{V: 1, Rules: append([]Rule{handDeny}, rules...)}, home, rem("origin", "github.com/me/notes")); d.Why != Denied {
+		t.Errorf("deny with a server: %+v", d)
 	}
 	f := File{V: 1, Rules: append([]Rule{deny("github.com/me/notes")}, rules...)}
 	for name, remotes := range map[string][]Remote{
@@ -130,6 +144,25 @@ func TestRulesTwoServersEachWithItsTeam(t *testing.T) {
 	if d := decide(t, f, home, rem("origin", "github.com/me/a")); d.Teams["github.com/me/a"] != "record-team" {
 		t.Errorf("record team: %+v", d)
 	}
+	// Servers leaves out each server that holds the repo.
+	mine, client := allow("github.com/me/*", home, "T"), allow("github.com/client/*", work, "W")
+	for name, c := range map[string]struct {
+		f    File
+		want []string
+	}{
+		"not covered": {File{V: 1, Rules: []Rule{mine, client}}, []string{home}},
+		"denied":      {File{V: 1, Rules: []Rule{mine, allow("github.com/me/*", work, "W"), deny("github.com/me/a")}}, nil},
+		"turned off":  {File{V: 1, Rules: []Rule{mine, allow("github.com/me/*", work, "W")}, Repos: []Repo{{CommonDir: dir, Server: home}}}, []string{work}},
+	} {
+		got, err := c.f.Servers(dir, []Remote{rem("origin", "github.com/me/a")})
+		var servers []string
+		for _, a := range got {
+			servers = append(servers, a.Server)
+		}
+		if err != nil || !reflect.DeepEqual(servers, c.want) {
+			t.Errorf("%s: %v %v, want %v", name, servers, err, c.want)
+		}
+	}
 }
 
 func TestRulesEachKeyHasTheTeamOfItsOwnRule(t *testing.T) {
@@ -162,6 +195,18 @@ func TestRulesOnlyTheRecordOfThisRepoAndServerApplies(t *testing.T) {
 	if !d.Allowed || d.Teams["github.com/me/a"] != "T" {
 		t.Fatalf("another record applied: %+v", d)
 	}
+	// By hand, two records for one repo and server: an off one still holds.
+	f.Repos = []Repo{{CommonDir: dir, Server: home, On: true}, {CommonDir: dir, Server: home}}
+	if d := decide(t, f, home, rem("origin", "github.com/me/a")); d.Why != TurnedOff {
+		t.Errorf("second record off: %+v", d)
+	}
+	// Either spelling of the directory finds the record.
+	f.Repos = []Repo{{CommonDir: dir + "/", Server: home}}
+	for _, commonDir := range []string{dir, dir + "/."} {
+		if d, err := f.Decide(commonDir, home, []Remote{rem("origin", "github.com/me/a")}); err != nil || d.Why != TurnedOff {
+			t.Errorf("%s: %+v %v", commonDir, d, err)
+		}
+	}
 }
 
 func TestRulesAllowTurnsOnOnlyItsOwnRepo(t *testing.T) {
@@ -169,11 +214,12 @@ func TestRulesAllowTurnsOnOnlyItsOwnRepo(t *testing.T) {
 		{CommonDir: dir, Repo: "github.com/me/a", Server: home},
 		{CommonDir: "/repos/y/.git", Repo: "github.com/me/b", Server: home},
 		{CommonDir: dir, Repo: "github.com/me/a", Server: work},
+		{CommonDir: "/repos/z/.git", Repo: "github.com/me/A", Server: home},
 	}}
 	if err := f.Allow("github.com/me/a", home, "T"); err != nil {
 		t.Fatal(err)
 	}
-	if got := []bool{f.Repos[0].On, f.Repos[1].On, f.Repos[2].On}; !reflect.DeepEqual(got, []bool{true, false, false}) {
+	if got := []bool{f.Repos[0].On, f.Repos[1].On, f.Repos[2].On, f.Repos[3].On}; !reflect.DeepEqual(got, []bool{true, false, false, false}) {
 		t.Fatalf("on: %v", got)
 	}
 }
@@ -192,6 +238,42 @@ func TestRulesAllowAndRemoveTellServersApart(t *testing.T) {
 	found, err := f.Remove(ActionAllow, "github.com/me/*", work)
 	if err != nil || !found || !reflect.DeepEqual(f.Rules, want[:1]) {
 		t.Fatalf("remove: %v %v %+v", found, err, f.Rules)
+	}
+	// Each of these is a rule of its own, beside the ones before it.
+	for _, err := range []error{
+		f.Allow("github.com/me/a", home, "T"),
+		f.Deny("github.com/me/a"),
+		f.Allow("github.com/me/A", home, "upper"),
+		f.Deny("github.com/me/g/*"),
+		f.Deny("github.com/me/g"),
+		f.Allow("github.com/me/*", home, "new"),
+	} {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	want = []Rule{
+		allow("github.com/me/*", home, "new"),
+		allow("github.com/me/a", home, "T"), deny("github.com/me/a"),
+		allow("github.com/me/A", home, "upper"),
+		deny("github.com/me/g/*"), deny("github.com/me/g"),
+	}
+	if !reflect.DeepEqual(f.Rules, want) {
+		t.Fatalf("added: %+v", f.Rules)
+	}
+	for _, key := range []string{"github.com/me/a", "github.com/me/g"} {
+		if d := decide(t, f, home, rem("origin", key)); d.Why != Denied {
+			t.Errorf("%s: %+v", key, d)
+		}
+	}
+	found, err = f.Remove(ActionDeny, "github.com/me/a", "")
+	if want = slices.Delete(want, 2, 3); err != nil || !found || !reflect.DeepEqual(f.Rules, want) {
+		t.Fatalf("remove deny: %v %v %+v", found, err, f.Rules)
+	}
+	// A rule written twice by hand is removed altogether.
+	f.Rules = []Rule{allow("github.com/me/a", home, "T"), allow("github.com/me/a", home, "T")}
+	if found, err = f.Remove(ActionAllow, "github.com/me/a", home); err != nil || !found || len(f.Rules) != 0 {
+		t.Fatalf("remove twice: %v %v %+v", found, err, f.Rules)
 	}
 }
 
@@ -222,8 +304,9 @@ func TestRulesDecideRefusesAFileItCannotTrust(t *testing.T) {
 	for name, f := range map[string]File{
 		"version":    {V: 2},
 		"bad deny":   {V: 1, Rules: []Rule{deny("notes")}},
-		"bad action": {V: 1, Rules: []Rule{{Action: "Deny", Match: "github.com/me/a"}}},
+		"bad action": {V: 1, Rules: []Rule{{Action: "Deny", Match: "github.com/me/a", Server: home, Team: "T"}}},
 		"no team":    {V: 1, Rules: []Rule{allow("github.com/me/a", home, "")}},
+		"no server":  {V: 1, Rules: []Rule{allow("github.com/me/a", "", "T")}},
 	} {
 		if d, err := f.Decide(dir, home, []Remote{rem("origin", "github.com/me/a")}); err == nil || d.Allowed {
 			t.Errorf("%s: %+v, %v", name, d, err)

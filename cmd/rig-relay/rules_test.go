@@ -28,7 +28,10 @@ func rulesCLI(t *testing.T) (dir string, cli func(args ...string) (int, string))
 func TestRulesCLIBadPatternExits2AndWritesNothing(t *testing.T) {
 	dir, cli := rulesCLI(t)
 	for _, p := range []string{"*", "*/x", "github.com", "github.com/*", "github.com/Aind*", "github.com/*/x",
-		"github.com/a/b.git", "https://github.com/a/b", "github.com/a/b/"} {
+		"github.com/a/b.git", "https://github.com/a/b", "github.com/a/b/",
+		// Accepted, each would be a deny that matches nothing.
+		"github.com/a/b.GIT", "github.com:22/a/b", "git@github.com/a/b", "git hub.com/a/b",
+		"github.com/./a/b", "github.com/a/./b", "github.com/a/../b", "github.com/a/b\n"} {
 		for _, args := range [][]string{
 			{"allow", p, "--server", "https://rig.example", "--team", "T"},
 			{"deny", p},

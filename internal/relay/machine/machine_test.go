@@ -72,6 +72,14 @@ func TestRulesDamagedFileIsAnErrorAndStays(t *testing.T) {
 			t.Errorf("%s: file changed to %q", name, got)
 		}
 	}
+	// A file that cannot be read is not an empty one: its deny rules would be lost.
+	path := scratch(t)
+	if err := os.MkdirAll(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); err == nil {
+		t.Error("unreadable: loaded")
+	}
 }
 
 func TestRulesEveryFieldSurvivesAnUpdate(t *testing.T) {
