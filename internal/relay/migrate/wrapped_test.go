@@ -65,49 +65,20 @@ func TestOldServiceWrappedIsReportedAndNeverComplete(t *testing.T) {
 	}
 }
 
+// Another Exec line is not one install writes; a relay on it is still given.
 func TestOldServiceRelayOnAnotherExecLine(t *testing.T) {
 	const a, c = "/opt/bin/rig-relay run --repo /src/a --server " + hq, "/opt/bin/rig-relay run --once --repo /src/c --server " + other
 	both := pairs("/src/a", hq, "/src/c", other)
 	for _, key := range []string{"ExecCondition", "ExecStartPre", "ExecStartPost", "ExecReload", "ExecStop", "ExecStopPost"} {
 		t.Run(key, func(t *testing.T) {
 			b := newBox(t, "linux")
-			write(t, b.file("x"), "[Service]\n"+key+"="+c+"\nExecStart="+a+"\n", 0o644)
+			write(t, b.file("x"), "[Service]\n"+key+"=-"+c+"\nExecStart="+a+"\n[Install]\nWantedBy=default.target\n", 0o644)
 			s := b.one(t)
-			b.leftAlone(t, s, "several commands")
-			if !slices.Equal(s.Pairs, both) || s.Partial || s.Repo != "/src/a" {
+			b.leftAlone(t, s, "[Service] "+key+noWrite, "its [Service] "+key+" has a prefix")
+			if !slices.Equal(s.Pairs, both) || !s.Partial || s.Repo != "/src/a" {
 				t.Errorf("%v partial %v repo %q", s.Pairs, s.Partial, s.Repo)
 			}
 		})
-	}
-	for name, c2 := range map[string]struct {
-		text    string
-		want    []Pair
-		partial bool
-	}{
-		"only there":   {"ExecStartPre=" + c + "\nExecStart=/bin/true\n", pairs("/src/c", other), false},
-		"wrapped":      {"ExecStart=" + a + "\nExecStartPost=/bin/sh -c '" + c + "'\n", both, true},
-		"not parsed":   {"ExecStart=" + a + "\nExecStop=" + c + " \\q\n", pairs("/src/a", hq), true},
-		"a variable":   {"ExecStart=" + a + "\nExecStop=/opt/bin/rig-relay run --repo /src/c --server $S\n", pairs("/src/a", hq, "/src/c", ""), true},
-		"after a sign": {"ExecStart=" + a + "\nExecStop=-" + c + "\n", both, false},
-	} {
-		t.Run(name, func(t *testing.T) {
-			b := newBox(t, "linux")
-			write(t, b.file("x"), "[Service]\n"+c2.text, 0o644)
-			s := b.one(t)
-			if s.Understood() || !slices.Contains(s.Problems, "it has several commands") {
-				t.Errorf("%v", s.Problems)
-			}
-			if !slices.Equal(s.Pairs, c2.want) || s.Partial != c2.partial {
-				t.Errorf("%v partial %v", s.Pairs, s.Partial)
-			}
-		})
-	}
-	// Other lines that start no relay change nothing.
-	b := newBox(t, "linux")
-	write(t, b.file("x"), "[Service]\nExecStartPre=/usr/bin/find /tmp -exec rm {} \\;\nExecStartPre=:/bin/true %i\nExecStart="+a+
-		"\nExecStop=/bin/kill -HUP $MAINPID\nExecStopPost=/opt/bin/rig-relay status\nExecReload="+c+"\nExecReload=\n", 0o644)
-	if s := b.one(t); !s.Understood() || s.Partial || !slices.Equal(s.Pairs, pairs("/src/a", hq)) {
-		t.Errorf("%v %v partial %v", s.Problems, s.Pairs, s.Partial)
 	}
 }
 
@@ -130,7 +101,8 @@ func TestOldServiceRestoreOneServiceAtATime(t *testing.T) {
 	t.Run("a timer since dropped", func(t *testing.T) {
 		b := newBox(t, "linux")
 		file, timer := b.put(t, svc{name: "x", argv: run()}), filepath.Join(b.dir(), "x.timer")
-		write(t, timer, "[Timer]\nOnBootSec=1\n", 0o644)
+		write(t, timer, timerUnitText, 0o644)
+		write(t, file, "[Service]\nExecStart="+quoted(run())+"\n", 0o644)
 		move(t, b)
 		b.put(t, svc{name: "x", argv: run()})
 		move(t, b)

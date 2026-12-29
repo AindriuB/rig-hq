@@ -234,16 +234,6 @@ func TestOldServiceFoundByItsCommand(t *testing.T) {
 	}
 }
 
-func TestOldServiceFoundWhenTheProgramKeyNamesIt(t *testing.T) {
-	b := newBox(t, "darwin")
-	text := plist("x", []string{"relay", "run", "--repo", "/src/app", "--server", "https://hq.example"}, nil,
-		"\t<key>Program</key>\n\t<string>/opt/bin/rig-relay</string>\n")
-	write(t, b.file("x"), text, 0o644)
-	if s := b.one(t); !s.Understood() || s.Repo != "/src/app" {
-		t.Errorf("%+v", s)
-	}
-}
-
 func TestOldServiceValuesFromItsFlags(t *testing.T) {
 	for _, goos := range platforms {
 		t.Run(goos, func(t *testing.T) {
@@ -260,7 +250,7 @@ func TestOldServiceValuesFromItsFlags(t *testing.T) {
 				Pairs: []Pair{{"/src/app", "https://hq.example"}},
 			}
 			if goos == "linux" {
-				want.Name, want.installable = "x.service", true
+				want.Name = "x.service"
 			}
 			if got := b.one(t); !reflect.DeepEqual(got, want) {
 				t.Errorf("got  %+v\nwant %+v", got, want)
@@ -340,35 +330,22 @@ func TestOldServiceValuesFromTheDefaultConfig(t *testing.T) {
 	}
 }
 
-// A service's own HOME and XDG_CONFIG_HOME, and its working folder, decide
-// which files it reads.
-func TestOldServiceValuesFromItsOwnFoldersAndVariables(t *testing.T) {
+// A relative path starts from the folder the service manager starts it in.
+func TestOldServiceValuesFromRelativePaths(t *testing.T) {
 	for _, goos := range platforms {
-		t.Run(goos, func(t *testing.T) {
-			b := newBox(t, goos)
-			other := filepath.Join(b.home, "other")
-			env := map[string]string{"HOME": other}
-			dir := filepath.Join(other, "Library", "Application Support", "rig-relay")
-			if goos == "linux" {
-				env = map[string]string{"XDG_CONFIG_HOME": other}
-				dir = filepath.Join(other, "rig-relay")
-			}
-			config(t, filepath.Join(dir, "config.json"), map[string]any{"server": "https://own.example"})
-			b.put(t, svc{name: "x", argv: []string{"/opt/bin/rig-relay", "run", "--repo", "/src/app"}, env: env})
-			if s := b.one(t); s.Server != "https://own.example" {
-				t.Errorf("server %q, %v", s.Server, s.Problems)
-			}
-
-			extra := "\t<key>WorkingDirectory</key>\n\t<string>" + other + "</string>\n"
-			if goos == "linux" {
-				extra = "WorkingDirectory=-" + other + "\n"
-			}
-			config(t, filepath.Join(other, "rel.json"), map[string]any{"server": "https://rel.example"})
-			b.put(t, svc{name: "x", argv: []string{"/opt/bin/rig-relay", "run", "--repo", "/src/app", "--config", "rel.json", "--store", "file", "--store-file", "c.json"}, extra: extra})
-			if s := b.one(t); s.Server != "https://rel.example" || s.Store.File != filepath.Join(other, "c.json") {
-				t.Errorf("server %q store %q, %v", s.Server, s.Store.File, s.Problems)
-			}
-		})
+		b := newBox(t, goos)
+		wd := "/"
+		if goos == "linux" {
+			wd = b.home
+			config(t, filepath.Join(wd, "rel.json"), map[string]any{"server": "https://rel.example"})
+		}
+		b.put(t, svc{name: "x", argv: []string{"/opt/bin/rig-relay", "run", "--repo", "/src/app", "--server", hq,
+			"--config", "rel.json", "--store", "file", "--store-file", "c.json"}})
+		s := b.one(t)
+		got := []string{s.Config, s.Store.File}
+		if want := []string{canonical(filepath.Join(wd, "rel.json")), canonical(filepath.Join(wd, "c.json"))}; !slices.Equal(got, want) {
+			t.Errorf("%s: %q want %q (%v)", goos, got, want, s.Problems)
+		}
 	}
 }
 
@@ -384,72 +361,42 @@ func TestOldServiceOptionsNotKept(t *testing.T) {
 			if got := b.one(t).NotKept; len(got) != 0 {
 				t.Errorf("got %v", got)
 			}
-			extras := []string{""}
-			if goos == "darwin" {
-				extras = []string{"\t<key>StartInterval</key>\n\t<integer>300</integer>\n",
-					"\t<key>StartCalendarInterval</key>\n\t<dict><key>Minute</key><integer>1</integer></dict>\n"}
+			once := run("--once")
+			write(t, b.file("x"), strings.Replace(plist("x", once, nil, "\t<key>StartInterval</key>\n\t<integer>300</integer>\n"),
+				"\t<key>RunAtLoad</key>\n\t<true/>\n", "", 1), 0o644)
+			if goos == "linux" {
+				write(t, b.file("x"), "[Service]\nType=oneshot\nExecStart="+quoted(once)+"\n", 0o644)
+				write(t, filepath.Join(b.dir(), "x.timer"), timerUnitText, 0o644)
 			}
-			for _, extra := range extras {
-				b.put(t, svc{name: "x", argv: run("--once"), extra: extra})
-				if goos == "linux" {
-					write(t, filepath.Join(b.dir(), "x.timer"), "[Timer]\nOnUnitActiveSec=60s\n", 0o644)
-				}
-				s := b.one(t)
-				if want := []string{"--once", "timer mode"}; !slices.Equal(s.NotKept, want) || !s.Understood() {
-					t.Errorf("got %v want %v (%v)", s.NotKept, want, s.Problems)
-				}
+			s := b.one(t)
+			if want := []string{"--once", "timer mode"}; !slices.Equal(s.NotKept, want) || !s.Understood() {
+				t.Errorf("got %v want %v (%v)", s.NotKept, want, s.Problems)
 			}
 		})
 	}
 }
 
-// A hand-made unit is read as systemd reads it.
+// A hand-written unit in the plain form is read as systemd reads it.
 func TestOldServiceReadsAHandMadeUnit(t *testing.T) {
 	b := newBox(t, "linux")
-	write(t, b.file("x"), `[Unit]
-Description=mine
+	write(t, b.file("x"), `# mine \
+; and this
+[Unit]
+  Description = 100%% mine
 
 [Service]
-# an old line \
-Environment="RIGHQ_RELAY_SERVER=https://old.example"
-Environment=
-Environment=XDG_CONFIG_HOME=%h/cfg
-ExecStart=/bin/false
-ExecStart=
-ExecStart=-/opt/bin/rig-relay run \
-# a comment inside
-  --repo "%h/a\sb\'c" \
-  --environment x$$y --server https://hq.example --credential ";"
+ExecStart=/opt/bin/rig-relay run --repo "/src/50%%/a\sb\'c" --environment x$$y --server https://hq.example --credential ";"
+Environment=PATH=/a%%b:/usr/bin
+
+[Install]
+WantedBy=default.target
 `, 0o644)
 	s := b.one(t)
 	if !s.Understood() {
 		t.Fatal(s.Problems)
 	}
-	got := []string{s.Repo, s.Environment, s.Config, s.Account}
-	want := []string{filepath.Join(b.home, "a b'c"), "x$y", filepath.Join(b.home, "cfg", "rig-relay", "config.json"), ";"}
-	if !slices.Equal(got, want) {
+	got := []string{s.Repo, s.Environment, s.Account}
+	if want := []string{"/src/50%/a b'c", "x$y", ";"}; !slices.Equal(got, want) {
 		t.Errorf("got  %q\nwant %q", got, want)
-	}
-
-	// Another command before rig-relay is still several commands.
-	write(t, b.file("x"), "[Service]\nType=oneshot\nExecStart=/bin/true\nExecStart=/opt/bin/rig-relay run --repo /src/app --server https://hq.example\n", 0o644)
-	b.leftAlone(t, b.one(t), "several commands")
-}
-
-// A working folder that is not absolute, such as systemd's "~", leaves the
-// platform's default.
-func TestOldServiceRelativeWorkingFolder(t *testing.T) {
-	for goos, c := range map[string]struct {
-		extra string
-		base  func(box) string
-	}{
-		"darwin": {"\t<key>WorkingDirectory</key>\n\t<string>rel</string>\n", func(box) string { return "/" }},
-		"linux":  {"WorkingDirectory=~\n", func(b box) string { return b.home }},
-	} {
-		b := newBox(t, goos)
-		b.put(t, svc{name: "x", argv: run("--store", "file", "--store-file", "c.json"), extra: c.extra})
-		if s := b.one(t); s.Store.File != filepath.Join(c.base(b), "c.json") {
-			t.Errorf("%s: %q %v", goos, s.Store.File, s.Problems)
-		}
 	}
 }

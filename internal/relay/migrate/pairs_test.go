@@ -4,7 +4,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"testing"
 )
 
@@ -24,35 +23,6 @@ func reads(t *testing.T) *[]string {
 	}
 	t.Cleanup(func() { readFile, readHead = old, oldHead })
 	return &got
-}
-
-func TestOldServiceTimerNamedWithASpecifier(t *testing.T) {
-	for _, unit := range []string{"%p.service", "%N.service"} {
-		b := newBox(t, "linux")
-		b.put(t, svc{name: "x", argv: run()})
-		write(t, filepath.Join(b.dir(), "x.timer"), "[Timer]\nUnit="+unit+"\n", 0o644)
-		s := b.one(t)
-		if !slices.Equal(s.Timers, []string{"x.timer"}) || !slices.Equal(s.NotKept, []string{"timer mode"}) || !s.Understood() {
-			t.Errorf("%s: %v %v %v", unit, s.Timers, s.NotKept, s.Problems)
-		}
-	}
-	// %p of an instance stops at the "@"; %N does not.
-	i := newBox(t, "linux")
-	i.put(t, svc{name: "x", argv: run()})
-	write(t, filepath.Join(i.dir(), "x@y.timer"), "[Timer]\nUnit=%p.service\n", 0o644)
-	if s := i.one(t); !slices.Equal(s.Timers, []string{"x@y.timer"}) {
-		t.Errorf("%v %v", s.Timers, s.Problems)
-	}
-	// One that cannot be expanded leaves alone what it may start, and no other.
-	b := newBox(t, "linux")
-	b.put(t, svc{name: "x-relay", argv: run()})
-	b.put(t, svc{name: "other", argv: run()})
-	write(t, filepath.Join(b.dir(), "t.timer"), "[Timer]\nUnit=%u-relay.service\n", 0o644)
-	got := b.find(t, nil)
-	if len(got) != 2 || !got[0].Understood() {
-		t.Fatalf("%+v", got)
-	}
-	b.leftAlone(t, got[1], "specifier")
 }
 
 func pairs(repoServer ...string) []Pair {
@@ -101,8 +71,8 @@ func TestOldServiceGivesEveryPair(t *testing.T) {
 		b := newBox(t, "linux")
 		write(t, b.file("x"), "[Service]\nType=oneshot\nExecStart="+a+"\nExecStart="+c+"\n", 0o644)
 		s := b.one(t)
-		b.leftAlone(t, s, "several commands")
-		if !slices.Equal(s.Pairs, both) || s.Partial {
+		b.leftAlone(t, s, "[Service] ExecStart twice", "writes only with a timer", "it has no [Install]")
+		if !slices.Equal(s.Pairs, both) || !s.Partial {
 			t.Errorf("%v partial %v", s.Pairs, s.Partial)
 		}
 	})
@@ -168,22 +138,22 @@ func TestOldServiceSaysWhenItsPairsAreNotComplete(t *testing.T) {
 		line string
 		want []Pair
 	}{
-		"environment file":  {"EnvironmentFile=/etc/x", one},
-		"specifier in repo": {"ExecStart=\nExecStart=/opt/bin/rig-relay run --repo /src/%i --server " + hq, pairs("", hq)},
-		"variable server":   {"ExecStart=\nExecStart=/opt/bin/rig-relay run --repo /src/a --server ${S}", pairs("/src/a", "")},
-		"variable options":  {"ExecStart=\nExecStart=/opt/bin/rig-relay run --repo /src/a $OPTS", pairs("/src/a", "")},
-		"drop-in":           {"", one},
-		"variable account":  {"ExecStart=\nExecStart=/opt/bin/rig-relay run --repo /src/a --server " + hq + " --credential a-${E}", one},
+		"environment file":  {"ExecStart=" + a + "\nEnvironmentFile=/etc/x", one},
+		"specifier in repo": {"ExecStart=/opt/bin/rig-relay run --repo /src/%i --server " + hq, pairs("", hq)},
+		"variable server":   {"ExecStart=/opt/bin/rig-relay run --repo /src/a --server ${S}", pairs("/src/a", "")},
+		"variable options":  {"ExecStart=/opt/bin/rig-relay run --repo /src/a $OPTS", pairs("/src/a", "")},
+		"drop-in":           {"ExecStart=" + a, one},
+		"variable account":  {"ExecStart=/opt/bin/rig-relay run --repo /src/a --server " + hq + " --credential a-${E}", one},
 	} {
 		t.Run("linux "+name, func(t *testing.T) {
 			b := newBox(t, "linux")
 			config(t, filepath.Join(b.configDir(), "config.json"), map[string]any{"server": "https://default.example"})
-			write(t, b.file("x"), "[Service]\nExecStart="+a+"\n"+c.line+"\n", 0o644)
+			write(t, b.file("x"), "[Service]\n"+c.line+"\n", 0o644)
 			if name == "drop-in" {
 				write(t, filepath.Join(b.dir(), "x.service.d", "o.conf"), "[Service]\n", 0o644)
 			}
 			s := b.one(t)
-			if !slices.Equal(s.Pairs, c.want) || !s.Partial || strings.ContainsRune(s.Repo+s.Server+s.Account, 0) {
+			if !slices.Equal(s.Pairs, c.want) || !s.Partial || s.Understood() {
 				t.Errorf("%v partial %v %v", s.Pairs, s.Partial, s.Problems)
 			}
 		})

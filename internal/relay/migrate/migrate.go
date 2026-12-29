@@ -43,12 +43,11 @@ type Service struct {
 	// repo or server.
 	Pairs []Pair
 	// Partial means something was not read, so Pairs must not be taken as all
-	// the service sends. It is set for every wrapped service, and for one whose
-	// program could not be seen. A caller must not
-	// assume that false means nothing else on the machine sends for the repo.
+	// the service sends. It is set for every wrapped service, for one whose
+	// program could not be seen and for one whose file is not as install writes
+	// it. A caller must not assume that false means nothing else on the machine
+	// sends for the repo.
 	Partial bool
-
-	installable bool // the systemd service has an [Install] section
 }
 
 // Understood reports whether the service may be moved.
@@ -74,10 +73,10 @@ func Stop(ctx context.Context, m install.Services, s Service, env install.Env) e
 }
 
 // Start enables and starts the service again. A service a timer runs is left
-// to its timer unless it also starts by itself.
+// to its timer.
 func Start(ctx context.Context, m install.Services, s Service, env install.Env) error {
 	units := slices.Clone(s.Timers)
-	if len(units) == 0 || s.installable {
+	if len(units) == 0 {
 		units = append(units, s.Name)
 	}
 	for _, unit := range units {

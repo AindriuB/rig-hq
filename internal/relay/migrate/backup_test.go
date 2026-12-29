@@ -61,11 +61,10 @@ func TestOldServiceBackupAndRestore(t *testing.T) {
 			before := tree(t, one.Dir())
 
 			// A second run, with the same file name among others.
-			write(t, first, "new contents of a", 0o640)
 			write(t, first, plist("a", run("--once"), nil, ""), 0o640)
 			if goos == "linux" {
-				write(t, first, unit(run("--once"), nil, ""), 0o640)
-				write(t, filepath.Join(b.dir(), "a.timer"), "[Timer]\nOnBootSec=1\n", 0o604)
+				write(t, first, "[Service]\nExecStart="+quoted(run("--once"))+"\n", 0o640)
+				write(t, filepath.Join(b.dir(), "a.timer"), timerUnitText, 0o604)
 			}
 			secondData := read(t, first)
 			other := b.put(t, svc{name: "b", argv: run("--repo", "/src/b")})
@@ -100,7 +99,7 @@ func TestOldServiceBackupAndRestore(t *testing.T) {
 			want := []string{first, other}
 			if goos == "linux" {
 				want = []string{first, filepath.Join(b.dir(), "a.timer"), other}
-				if read(t, want[1]) != "[Timer]\nOnBootSec=1\n" || mode(t, want[1]) != 0o604 {
+				if read(t, want[1]) != timerUnitText || mode(t, want[1]) != 0o604 {
 					t.Error("timer not restored")
 				}
 			}

@@ -6,9 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/AindriuB/rig-hq/internal/relay/install"
@@ -17,6 +20,8 @@ import (
 const (
 	namesRig  = "it names rig-relay but cannot be read or parsed"
 	isSymlink = "its file is a symbolic link"
+	noWrite   = ", which rig-relay install does not write"
+	notAs     = " is not as rig-relay install writes it"
 )
 
 // launchdEntries reads every LaunchAgent plist.
@@ -33,7 +38,7 @@ func launchdEntries(env install.Env) ([]entry, error) {
 	var out []entry
 	for _, name := range names {
 		path := filepath.Join(dir, name)
-		e := entry{file: path, wd: "/"}
+		e := entry{file: path}
 		data, link, err := readEntry(path)
 		if link {
 			e.problems = append(e.problems, isSymlink)
@@ -45,13 +50,14 @@ func launchdEntries(env install.Env) ([]entry, error) {
 		if err == nil {
 			err = launchdEntry(d, &e)
 		}
+		named := namesRelay(data, path)
 		if err != nil {
-			if bytes.Contains(data, []byte(binary)) || namesBinary(path) {
-				e.names = true
-				out = append(out, e)
-			}
+			e.unread, e.problems = named, append(e.problems, namesRig)
+			out = append(out, e)
 			continue
 		}
+		launchdSettings(d, &e)
+		e.unread = named && len(e.problems) > 0
 		switch {
 		case e.name == "":
 			e.problems = append(e.problems, "it has no label")
@@ -118,11 +124,12 @@ func readEntry(path string) (data []byte, link bool, err error) {
 	return data, st.Mode()&os.ModeSymlink != 0, err
 }
 
-// namesBinary reports whether the name of an unread file, or of the file it
-// links to, names rig-relay.
-func namesBinary(path string) bool {
+// namesRelay reports whether a file, its name or the name it links to names
+// rig-relay. A binary plist may hold it as UTF-16, so NUL bytes are passed over.
+func namesRelay(data []byte, path string) bool {
 	target, _ := os.Readlink(path)
-	return strings.Contains(filepath.Base(path), binary) || strings.Contains(target, binary)
+	return bytes.Contains(bytes.ReplaceAll(data, []byte{0}, nil), []byte(binary)) ||
+		strings.Contains(filepath.Base(path), binary) || strings.Contains(target, binary)
 }
 
 func launchdEntry(d map[string]any, e *entry) error {
@@ -130,32 +137,60 @@ func launchdEntry(d map[string]any, e *entry) error {
 	if err != nil {
 		return err
 	}
-	renamed := false
-	if p, ok := d["Program"].(string); ok {
-		if len(argv) == 0 {
-			argv = []string{p}
-		} else {
-			// argv[0] is then only the name the program is given.
-			renamed = filepath.Base(p) != binary && strings.Contains(argv[0], binary) &&
-				len(argv) > 1 && argv[1] == "run"
-			argv[0] = p
-		}
+	// Refused, and followed only to give the pair.
+	if p, ok := d["Program"].(string); ok && len(argv) > 0 {
+		argv[0] = p
 	}
 	e.argvs = [][]string{argv}
 	e.name, _ = d["Label"].(string)
-	if wd, ok := d["WorkingDirectory"].(string); ok && filepath.IsAbs(wd) {
-		e.wd = wd
-	}
-	e.env = map[string]string{}
-	if vars, ok := d["EnvironmentVariables"].(map[string]any); ok {
-		for k, v := range vars {
-			e.env[k], _ = v.(string)
-		}
-	}
-	e.names = renamed || e.byVariable(argv)
-	e.scheduled = d["StartInterval"] != nil || d["StartCalendarInterval"] != nil
+	e.scheduled = d["StartInterval"] != nil
 	return nil
 }
+
+// launchdSettings reports each setting that is not one install writes, with a
+// value it writes.
+func launchdSettings(d map[string]any, e *entry) {
+	for _, key := range slices.Sorted(maps.Keys(d)) {
+		ok := false
+		switch v := d[key]; key {
+		case "Label", "StandardOutPath", "StandardErrorPath":
+			_, ok = v.(string)
+		case "ProgramArguments":
+			ok = true // stringList has checked it
+		case "RunAtLoad":
+			ok = v == true
+		case "KeepAlive":
+			keep, _ := v.(map[string]any)
+			ok = len(keep) == 1 && keep["SuccessfulExit"] == false
+		case "StartInterval":
+			n, _ := v.(plistInteger)
+			_, err := strconv.ParseUint(string(n), 10, 63)
+			ok = err == nil
+		case "EnvironmentVariables":
+			var vars map[string]any
+			vars, ok = v.(map[string]any)
+			for name, value := range vars {
+				if name != "PATH" {
+					e.problems = append(e.problems, "it sets the variable "+name)
+				} else if _, text := value.(string); !text {
+					ok = false
+				}
+			}
+		default:
+			e.problems = append(e.problems, "it has "+key+noWrite)
+			continue
+		}
+		if !ok {
+			e.problems = append(e.problems, "its "+key+notAs)
+		}
+	}
+	if d["StartInterval"] != nil && (d["RunAtLoad"] != nil || d["KeepAlive"] != nil) {
+		e.problems = append(e.problems, "it has StartInterval beside RunAtLoad or KeepAlive")
+	}
+}
+
+// plistInteger is the text of an <integer>.
+type plistInteger string
 
 func stringList(v any) ([]string, error) {
 	if v == nil {
@@ -232,6 +267,10 @@ func plistValue(dec *xml.Decoder, start xml.StartElement) (any, error) {
 				return nil, fmt.Errorf("an element inside <%s>", kind)
 			case t.Name.Local == "key":
 				key, hasKey = v.(string), true
+				// Which of the two launchd takes is not known.
+				if _, twice := dict[key]; twice {
+					return nil, errors.New("a key written twice")
+				}
 			case hasKey:
 				dict[key], hasKey = v, false
 			default:
@@ -247,8 +286,10 @@ func plistValue(dec *xml.Decoder, start xml.StartElement) (any, error) {
 				return kind == "true", nil
 			case "string", "key":
 				return text.String(), nil
-			case "integer", "real", "date", "data":
-				return struct{ scalar string }{text.String()}, nil
+			case "integer":
+				return plistInteger(text.String()), nil
+			case "real", "date", "data":
+				return struct{}{}, nil
 			}
 			return nil, fmt.Errorf("unknown element <%s>", kind)
 		}

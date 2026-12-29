@@ -129,27 +129,18 @@ func TestOldServiceProgramThatMayBeAScript(t *testing.T) {
 				}
 			})
 		}
-		t.Run(goos+" a binary, also by a relative path", func(t *testing.T) {
-			extra := "\t<key>WorkingDirectory</key>\n\t<string>" + b.home + "</string>\n"
-			if goos == "linux" {
-				extra = "WorkingDirectory=" + b.home + "\n"
-			}
-			for _, program := range []string{at("binary"), "binary/rig-relay"} {
-				os.RemoveAll(b.dir())
-				b.put(t, svc{name: "x", argv: append([]string{program}, args...), extra: extra})
-				if s := b.one(t); !s.Understood() || s.Partial {
-					t.Errorf("%s: %v partial %v", program, s.Problems, s.Partial)
-				}
+		t.Run(goos+" a binary", func(t *testing.T) {
+			os.RemoveAll(b.dir())
+			b.put(t, svc{name: "x", argv: append([]string{at("binary")}, args...)})
+			if s := b.one(t); !s.Understood() || s.Partial {
+				t.Errorf("%v partial %v", s.Problems, s.Partial)
 			}
 		})
-		// A bare name is not the file of that name in the working folder.
-		t.Run(goos+" bare beside a binary", func(t *testing.T) {
-			extra := "\t<key>WorkingDirectory</key>\n\t<string>" + filepath.Dir(at("binary")) + "</string>\n"
-			if goos == "linux" {
-				extra = "WorkingDirectory=" + filepath.Dir(at("binary")) + "\n"
-			}
+		// A path that is not full is not looked up, even where it would be found.
+		t.Run(goos+" relative", func(t *testing.T) {
 			os.RemoveAll(b.dir())
-			b.put(t, svc{name: "x", argv: append([]string{"rig-relay"}, args...), extra: extra})
+			t.Chdir(b.home)
+			b.put(t, svc{name: "x", argv: append([]string{"binary/rig-relay"}, args...)})
 			b.leftAlone(t, b.one(t), unread)
 		})
 		// The new service is not one, whatever its program is.
@@ -166,80 +157,45 @@ func TestOldServiceProgramThatMayBeAScript(t *testing.T) {
 		b := newBox(t, "linux")
 		write(t, b.file("x"), "[Service]\nExecStart="+relayA+"\nExecStop=/gone/rig-relay run --repo /src/c --server "+hq+"\n", 0o644)
 		s := b.one(t)
-		b.leftAlone(t, s, "several commands", unread)
+		b.leftAlone(t, s, "[Service] ExecStop"+noWrite, "it has no [Install]", unread)
 		if !slices.Equal(s.Pairs, pairs("/src/a", hq, "/src/c", hq)) || !s.Partial {
 			t.Errorf("%v partial %v", s.Pairs, s.Partial)
 		}
 	})
 }
 
-// A variable counts only when the program or a shell's or interpreter's text
-// uses that very one, and its value names rig-relay.
-func TestOldServiceCountsOnlyTheVariableThatIsUsed(t *testing.T) {
-	const log = "/h/.local/state/rig-relay/x.log"
-	path := map[string]string{"PATH": "/h/rig-relay/bin:/usr/bin"}
+// A variable set in the file is not one install writes, so a file that names
+// rig-relay in one is reported, whatever uses it.
+func TestOldServiceSetsAVariable(t *testing.T) {
 	for _, goos := range platforms {
 		b := newBox(t, goos)
-		for name, c := range map[string]struct {
-			argv []string
-			env  map[string]string
-		}{
-			"a tail of ${LOG}":        {[]string{"/usr/bin/tail", "-f", "${LOG}"}, map[string]string{"LOG": log}},
-			"mkdir $D":                {[]string{"/bin/mkdir", "-p", "$D"}, map[string]string{"D": filepath.Dir(log)}},
-			"another variable":        {[]string{"/bin/sh", "-c", "$OTHER"}, map[string]string{"CMD": "rig-relay"}},
-			"a longer name":           {[]string{"/bin/sh", "-c", "$CMDX ${CMD2}"}, map[string]string{"CMD": "rig-relay"}},
-			"a value without it":      {[]string{"/bin/sh", "-c", "$CMD"}, map[string]string{"CMD": "/x", "PATH": "/h/rig-relay"}},
-			"an argument of another":  {[]string{"/usr/bin/syncthing", "${LOG}"}, map[string]string{"LOG": log}},
-			"a variable with no name": {[]string{"/bin/sh", "-c", "$x"}, map[string]string{"": "rig-relay"}},
-			"the new service":         {[]string{"${BIN}/rig-relay", "serve"}, map[string]string{"BIN": "/h/rig-relay"}},
-		} {
-			t.Run(goos+" not "+name, func(t *testing.T) {
-				os.RemoveAll(b.dir())
-				b.put(t, svc{name: "x", argv: c.argv, env: c.env})
-				if got := b.find(t, nil); len(got) != 0 {
-					t.Errorf("%+v", got)
-				}
-			})
-		}
-		cmd := map[string]string{"CMD": "/opt/bin/rig-relay"}
 		for name, argv := range map[string][]string{
-			"the program":        {"$CMD"},
-			"in braces":          {"${CMD}", "go"},
-			"a shell's text":     {"/bin/sh", "-c", "exec ${CMD}"},
-			"a python text":      {"/usr/bin/python3", "-c", "system('$CMD')"},
-			"before run, behind": {"/usr/bin/env", "${CMD}", "run"},
+			"the program":    {"$CMD"},
+			"a shell's text": {"/bin/sh", "-c", "exec ${CMD}"},
 		} {
 			t.Run(goos+" "+name, func(t *testing.T) {
 				os.RemoveAll(b.dir())
-				b.put(t, svc{name: "x", argv: argv, env: cmd})
+				b.put(t, svc{name: "x", argv: argv, env: map[string]string{"CMD": "/opt/bin/rig-relay"}})
 				if goos == "linux" {
 					// As written by hand, where systemd fills the variable in.
-					write(t, b.file("x"), "[Service]\nEnvironment=CMD=/opt/bin/rig-relay\nExecStart="+quoted(argv)+"\n", 0o644)
+					write(t, b.file("x"), "[Service]\nEnvironment=CMD=/opt/bin/rig-relay\nExecStart="+quoted(argv)+
+						"\n[Install]\nWantedBy=default.target\n", 0o644)
 				}
-				b.leftAlone(t, b.one(t), namesRig)
+				s := b.one(t)
+				if s.Understood() || !s.Partial || !slices.Contains(s.Problems, "it sets the variable CMD") {
+					t.Errorf("%q partial %v", s.Problems, s.Partial)
+				}
 			})
 		}
-		t.Run(goos+" a direct relay beside them", func(t *testing.T) {
+		// Another program with no variable of its own is not reported.
+		t.Run(goos+" another program", func(t *testing.T) {
 			os.RemoveAll(b.dir())
-			env := map[string]string{"PATH_": path["PATH"], "D": filepath.Dir(log)}
-			b.put(t, svc{name: "x", argv: strings.Fields(relayA), env: env})
-			if goos == "linux" {
-				write(t, b.file("x"), "[Service]\nEnvironment=PATH="+path["PATH"]+" D="+env["D"]+"\nExecStartPre=/bin/mkdir -p $D\nExecStart="+relayA+
-					"\nExecReload=/bin/kill -HUP $MAINPID\n", 0o644)
-			}
-			if s := b.one(t); !s.Understood() || s.Partial {
-				t.Errorf("%v partial %v", s.Problems, s.Partial)
+			b.put(t, svc{name: "x", argv: []string{"/usr/bin/tail", "-f", "/h/.local/state/rig-relay/x.log"}})
+			if got := b.find(t, nil); len(got) != 0 {
+				t.Errorf("%+v", got)
 			}
 		})
 	}
-	t.Run("another program's reload", func(t *testing.T) {
-		b := newBox(t, "linux")
-		write(t, b.file("x"), "[Service]\nEnvironment=PATH="+path["PATH"]+" LOG="+log+
-			"\nExecStartPre=/bin/mkdir -p "+filepath.Dir(log)+"\nExecStart=/usr/bin/syncthing\nExecReload=/bin/kill -HUP $MAINPID\n", 0o644)
-		if got := b.find(t, nil); len(got) != 0 {
-			t.Errorf("%+v", got)
-		}
-	})
 }
 
 func quoted(argv []string) string { return "'" + strings.Join(argv, "' '") + "'" }
@@ -247,7 +203,7 @@ func quoted(argv []string) string { return "'" + strings.Join(argv, "' '") + "'"
 // systemd expands a variable in the word; the `run` at its end still counts.
 func TestOldServiceRunBesideAVariable(t *testing.T) {
 	b := newBox(t, "linux")
-	write(t, b.file("x"), "[Service]\nExecStart=/usr/bin/screen -X 'cd $D; rig-relay run'\n", 0o644)
+	write(t, b.file("x"), "[Service]\nExecStart=/usr/bin/screen -X 'cd $D; rig-relay run'\n[Install]\nWantedBy=default.target\n", 0o644)
 	b.leftAlone(t, b.one(t), "wrapper script or shell", "uses a variable")
 }
 
@@ -302,149 +258,37 @@ func TestOldServiceReportedBehindOptions(t *testing.T) {
 	}
 }
 
-func TestOldServiceShellPrefixIsReported(t *testing.T) {
-	b := newBox(t, "linux")
-	write(t, b.file("x"), "[Service]\nExecStart=|"+relayA+"\n", 0o644)
-	b.leftAlone(t, b.one(t), "prefix")
-}
-
-func TestOldServiceAtPrefixNamesTheProgram(t *testing.T) {
-	const at = "@/opt/bin/rig-relay rig-relay run --repo /src/a --server " + hq
-	const bRun = "/opt/bin/rig-relay run --repo /src/b --server " + hq
-	for _, prefix := range []string{"", "-", "+", "!", "!!", ":", "|"} {
-		t.Run(prefix, func(t *testing.T) {
-			b := newBox(t, "linux")
-			write(t, b.file("x"), "[Service]\nExecStart="+prefix+at+"\n", 0o644)
-			s := b.one(t)
-			b.leftAlone(t, s, "prefix")
-			if !slices.Equal(s.Pairs, pairs("/src/a", hq)) || s.Partial {
-				t.Errorf("%q partial %v", s.Pairs, s.Partial)
-			}
-		})
-	}
-	for _, key := range []string{"ExecStart", "ExecCondition", "ExecStartPre", "ExecStartPost", "ExecReload", "ExecStop", "ExecStopPost"} {
-		t.Run(key, func(t *testing.T) {
-			b := newBox(t, "linux")
-			write(t, b.file("x"), "[Service]\nExecStart="+bRun+"\n"+key+"=-"+at+"\n", 0o644)
-			s := b.one(t)
-			if s.Understood() || !strings.Contains(strings.Join(s.Problems, ";"), "prefix") {
-				t.Errorf("%v", s.Problems)
-			}
-			if !slices.Equal(s.Pairs, pairs("/src/b", hq, "/src/a", hq)) || s.Partial {
-				t.Errorf("%q partial %v", s.Pairs, s.Partial)
-			}
-		})
-	}
-}
-
 // A file that names rig-relay where it cannot be followed is still returned.
 func TestOldServiceNamedButNotReadIsReturned(t *testing.T) {
 	const c = "/opt/bin/rig-relay run --repo /src/a --server " + hq
-	units := map[string]string{
-		"not parsed beside another":   "ExecStart=/bin/sleep infinity\nExecStartPost=/bin/sh -c \"sleep 1\\; " + c + "\"\n",
-		"not parsed beside true":      "ExecStart=/bin/true\nExecStartPost=" + c + " \\q\n",
+	for name, text := range map[string]string{
+		"a shell text not parsed":     "ExecStart=/bin/sleep infinity\nExecStartPost=/bin/sh -c \"sleep 1\\; " + c + "\"\n",
+		"an escape":                   "ExecStart=/bin/true\nExecStartPost=" + c + " \\q\n",
 		"the name of another program": "ExecStart=@/h/relay rig-relay run --repo /src/a\n",
-		"named so on another line":    "ExecStart=/bin/true\nExecStartPre=@/h/relay rig-relay run\n",
 		"the command is a variable":   "ExecStart=/bin/sh -c '$CMD'\nEnvironment=\"CMD=" + c + "\"\n",
-		"a variable on another line":  "ExecStart=/bin/true\nExecStop=/bin/sh -c '${CMD}'\nEnvironment=\"CMD=" + c + "\"\n",
-	}
-	for name, text := range units {
+		"an argument systemd fills":   "ExecStart=/opt/bin/rig-relay $ARGS\n",
+		"a variable from a file":      "ExecStart=/bin/sh -c '$$CMD'\nEnvironmentFile=%h/.config/rig-relay/env\n",
+	} {
 		t.Run(name, func(t *testing.T) {
 			b := newBox(t, "linux")
 			write(t, b.file("x"), "[Service]\n"+text, 0o644)
 			s := b.one(t)
-			b.leftAlone(t, s, namesRig)
-			if !s.Partial {
-				t.Error("complete")
+			// The renamed program's own repo is written out after its new name.
+			want := []Pair(nil)
+			if name == "the name of another program" {
+				want = pairs("/src/a", "")
+			}
+			if s.Understood() || !s.Partial || !slices.Equal(s.Pairs, want) {
+				t.Errorf("%q %q partial %v", s.Problems, s.Pairs, s.Partial)
 			}
 		})
 	}
-	// A variable set only in a file that is not read is not known.
-	t.Run("a variable from a file", func(t *testing.T) {
-		b := newBox(t, "linux")
-		write(t, b.file("x"), "[Service]\nExecStart=/bin/sh -c '$$CMD'\nEnvironmentFile=%h/.config/rig-relay/env\n", 0o644)
-		if got := b.find(t, nil); len(got) != 0 {
-			t.Errorf("%+v", got)
-		}
-	})
-	// The name of another program given no `run` starts no relay.
-	t.Run("another program named so", func(t *testing.T) {
-		b := newBox(t, "linux")
-		write(t, b.file("x"), "[Service]\nExecStart=@/h/relay rig-relay serve\n", 0o644)
-		write(t, b.file("y"), "[Service]\nExecStart=@/h/relay rig-relay\n", 0o644)
-		d := newBox(t, "darwin")
-		write(t, d.file("x"), plist("x", []string{"rig-relay", "serve"}, nil, "\t<key>Program</key>\n\t<string>/h/relay</string>\n"), 0o644)
-		write(t, d.file("y"), plist("y", []string{"rig-relay"}, nil, "\t<key>Program</key>\n\t<string>/h/relay</string>\n"), 0o644)
-		if got := append(b.find(t, nil), d.find(t, nil)...); len(got) != 0 {
-			t.Errorf("%+v", got)
-		}
-	})
-	t.Run("a command after another name", func(t *testing.T) {
-		b := newBox(t, "linux")
-		write(t, b.file("x"), "[Service]\nExecStart=@/bin/true ; "+c+"\n", 0o644)
-		if s := b.one(t); !slices.Equal(s.Pairs, pairs("/src/a", hq)) {
-			t.Errorf("%v", s.Pairs)
-		}
-	})
-	// Beside a relay that is read, the list is not complete.
-	for name, line := range map[string]string{
-		"the name of another program": "ExecStartPost=@/h/relay rig-relay run",
-		"a variable":                  "ExecStartPost=/bin/sh -c '$CMD'",
-		"a second such start":         "ExecStart=@/h/relay rig-relay run",
-		"a second variable start":     "ExecStart=/bin/sh -c '$$CMD'",
-	} {
-		t.Run("beside a relay, "+name, func(t *testing.T) {
-			b := newBox(t, "linux")
-			write(t, b.file("x"), "[Service]\nEnvironment=CMD=rig-relay\nExecStart="+c+"\n"+line+"\n", 0o644)
-			s := b.one(t)
-			if s.Understood() || !s.Partial || !slices.Equal(s.Pairs, pairs("/src/a", hq)) {
-				t.Errorf("%v %v partial %v", s.Problems, s.Pairs, s.Partial)
-			}
-		})
-	}
-	t.Run("an argument systemd fills in", func(t *testing.T) {
-		b := newBox(t, "linux")
-		write(t, b.file("x"), "[Service]\nExecStart=/opt/bin/rig-relay $ARGS\n", 0o644)
-		s := b.one(t)
-		if s.Understood() || !s.Partial {
-			t.Errorf("%v partial %v", s.Problems, s.Partial)
-		}
-	})
-	t.Run("a byte order mark", func(t *testing.T) {
-		b := newBox(t, "linux")
-		write(t, b.file("x"), "\ufeff[Service]\nExecStart="+c+"\n", 0o644)
-		if s := b.one(t); !slices.Equal(s.Pairs, pairs("/src/a", hq)) {
-			t.Errorf("%v", s.Pairs)
-		}
-	})
-	program := func(p string) string { return "\t<key>Program</key>\n\t<string>" + p + "</string>\n" }
-	args := []string{"rig-relay", "run", "--repo", "/src/a", "--server", hq}
 	t.Run("a Program of another name", func(t *testing.T) {
 		b := newBox(t, "darwin")
-		write(t, b.file("x"), plist("x", args, nil, program("/h/relay")), 0o644)
-		b.leftAlone(t, b.one(t), namesRig)
-	})
-	t.Run("a Program that is rig-relay", func(t *testing.T) {
-		b := newBox(t, "darwin")
-		write(t, b.file("x"), plist("x", []string{"rig-relay", "serve"}, nil, program("/opt/bin/rig-relay")), 0o644)
-		if got := b.find(t, nil); len(got) != 0 {
-			t.Errorf("%+v", got)
-		}
-	})
-	t.Run("a plist variable", func(t *testing.T) {
-		b := newBox(t, "darwin")
-		b.put(t, svc{name: "x", argv: []string{"/bin/sh", "-c", "$CMD"}, env: map[string]string{"CMD": c}})
-		b.leftAlone(t, b.one(t), namesRig)
-	})
-	// A variable that names it is nothing without a command that uses one, and
-	// rig-relay's own variables say nothing about what it runs.
-	t.Run("not run", func(t *testing.T) {
-		b := newBox(t, "linux")
-		write(t, b.file("x"), "[Service]\nEnvironment=CMD=rig-relay\nExecStart=/bin/true\n", 0o644)
-		write(t, b.file("y"), "[Service]\nEnvironment=CMD=/x\nExecStart=/bin/sh -c '$CMD'\n", 0o644)
-		write(t, b.file("z"), "[Service]\nEnvironment=CMD=rig-relay\nExecStart=/opt/bin/rig-relay serve --rig $$HOME\n", 0o644)
-		if got := b.find(t, nil); len(got) != 0 {
-			t.Errorf("%+v", got)
+		write(t, b.file("x"), plist("x", []string{"rig-relay", "run", "--repo", "/src/a", "--server", hq}, nil,
+			"\t<key>Program</key>\n\t<string>/h/relay</string>\n"), 0o644)
+		if s := b.one(t); s.Understood() || !slices.Contains(s.Problems, "it has Program"+noWrite) {
+			t.Errorf("%q", s.Problems)
 		}
 	})
 }

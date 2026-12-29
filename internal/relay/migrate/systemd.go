@@ -1,15 +1,45 @@
 package migrate
 
 import (
-	"bytes"
 	"errors"
-	"maps"
+	"fmt"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/AindriuB/rig-hq/internal/relay/install"
+)
+
+// written holds each setting install writes in a kind of unit, and the values
+// it writes: any, where they come from the clone or the command's flags.
+type written map[string]*regexp.Regexp
+
+func values(settings map[string]string) written {
+	w := written{}
+	for name, v := range settings {
+		w[name] = regexp.MustCompile("^(?:" + v + ")$")
+	}
+	return w
+}
+
+var (
+	writtenService = values(map[string]string{
+		"[Unit] Description":    ".*",
+		"[Service] Type":        "oneshot",
+		"[Service] ExecStart":   ".*",
+		"[Service] Environment": ".*",
+		"[Service] Restart":     "on-failure",
+		"[Service] RestartSec":  "30",
+		"[Install] WantedBy":    `default\.target`,
+	})
+	writtenTimer = values(map[string]string{
+		"[Unit] Description":      ".*",
+		"[Timer] OnBootSec":       "1min",
+		"[Timer] OnUnitActiveSec": "[0-9]+s",
+		"[Install] WantedBy":      `timers\.target`,
+	})
 )
 
 // systemdEntries reads every service unit of the user folder, with its timers.
@@ -34,85 +64,72 @@ func systemdEntries(env install.Env) ([]entry, error) {
 	var out []entry
 	for _, name := range names {
 		path := filepath.Join(dir, name)
-		e := entry{file: path, name: name, wd: h}
+		e := entry{file: path, name: name}
 		data, link, err := readEntry(path)
 		if link {
 			e.problems = append(e.problems, isSymlink)
 		}
-		var u unitFile
-		if err == nil {
-			u = parseUnit(string(data))
-			err = serviceEntry(u, h, &e)
-		}
+		named := namesRelay(data, path)
 		if err != nil {
-			if bytes.Contains(data, []byte(binary)) || namesBinary(path) {
-				e.names = true
-				out = append(out, e)
-			}
+			e.unread, e.problems = named, append(e.problems, namesRig)
+			out = append(out, e)
 			continue
 		}
-		if strings.Contains(name, "@.") {
-			e.problems = append(e.problems, "it is a template unit")
+		u := readUnit(string(data), writtenService, &e.problems)
+		serviceEntry(u, &e)
+		if strings.Contains(name, "@") {
+			e.problems = append(e.problems, "it is a template or instance unit")
 		}
 		if hasDropIn(dir, name) {
-			e.hidden = true
 			e.problems = append(e.problems, "it has a drop-in")
 		}
 		for _, t := range timers {
-			if t.pattern != nil && t.pattern.MatchString(name) {
-				e.problems = append(e.problems, "a timer may start it, named with a % specifier that is not read")
-			}
-			if t.unit != name {
-				continue
-			}
-			e.timers, e.timerFiles = append(e.timers, t.name), append(e.timerFiles, t.file)
-			if t.link {
-				e.problems = append(e.problems, "its timer file is a symbolic link")
-			}
-			if t.bad {
-				e.problems = append(e.problems, "its timer cannot be read")
-			}
-			if hasDropIn(dir, t.name) {
-				e.problems = append(e.problems, "its timer has a drop-in")
+			switch {
+			case slices.Contains(t.units, name):
+				e.timers, e.timerFiles = append(e.timers, t.name), append(e.timerFiles, t.file)
+				e.problems = append(e.problems, t.problems...)
+			case t.unknown:
+				e.problems = append(e.problems, "a timer may start it, and what that timer starts cannot be read")
 			}
 		}
+		// What checkMode reports says nothing about what the unit runs.
+		e.unread = named && len(e.problems) > 0
+		checkMode(u, &e)
 		out = append(out, e)
 	}
 	return out, nil
 }
 
-type timer struct {
-	name, file, unit string
-	pattern          *regexp.Regexp // set in place of unit when it cannot be expanded
-	link, bad        bool
+// checkMode reports what install writes only for a service with a timer, or
+// only for one without.
+func checkMode(u []setting, e *entry) {
+	has := func(name string) bool {
+		return slices.ContainsFunc(u, func(s setting) bool { return s.name == name })
+	}
+	if len(e.timers) == 0 {
+		// Without it a unit linked by hand cannot be enabled again.
+		if !slices.ContainsFunc(u, func(s setting) bool { return s.name == "[Install] WantedBy" && s.value == "default.target" }) {
+			e.problems = append(e.problems, "it has no [Install] WantedBy=default.target")
+		}
+		if has("[Service] Type") {
+			e.problems = append(e.problems, "it has [Service] Type, which rig-relay install writes only with a timer")
+		}
+		return
+	}
+	for _, name := range []string{"[Service] Restart", "[Service] RestartSec", "[Install] WantedBy"} {
+		if has(name) {
+			e.problems = append(e.problems, "it has "+name+noWrite+" with a timer")
+		}
+	}
 }
 
-// timerUnit is what Unit= names in the timer called name. With a specifier that
-// cannot be expanded it gives a pattern of the names it may stand for.
-func timerUnit(v, name string) (string, *regexp.Regexp) {
-	stem := strings.TrimSuffix(name, ".timer")
-	prefix, _, _ := strings.Cut(stem, "@")
-	known := map[byte]string{'%': "%", 'N': stem, 'p': prefix}
-	var unit, pattern strings.Builder
-	all := true
-	for i := 0; i < len(v); i++ {
-		s := v[i : i+1]
-		if v[i] == '%' && i+1 < len(v) {
-			i++
-			var ok bool
-			if s, ok = known[v[i]]; !ok {
-				all = false
-				pattern.WriteString(".*")
-				continue
-			}
-		}
-		unit.WriteString(s)
-		pattern.WriteString(regexp.QuoteMeta(s))
-	}
-	if all {
-		return unit.String(), nil
-	}
-	return "", regexp.MustCompile("^" + pattern.String() + "$")
+type timer struct {
+	name, file string
+	// units are the services it may start: that of its own name, and each that
+	// a Unit= names.
+	units    []string
+	unknown  bool // it may start another, which cannot be read
+	problems []string
 }
 
 func timersIn(dir string) ([]timer, error) {
@@ -122,11 +139,28 @@ func timersIn(dir string) ([]timer, error) {
 	}
 	var out []timer
 	for _, name := range names {
-		t := timer{name: name, file: filepath.Join(dir, name), unit: strings.TrimSuffix(name, ".timer") + ".service"}
+		t := timer{name: name, file: filepath.Join(dir, name), units: []string{strings.TrimSuffix(name, ".timer") + ".service"}}
 		data, link, err := readEntry(t.file)
-		t.link, t.bad = link, err != nil
-		if v := parseUnit(string(data)).last("Timer", "Unit"); v != "" {
-			t.unit, t.pattern = timerUnit(v, name)
+		if link {
+			t.problems = append(t.problems, "its timer file is a symbolic link")
+		}
+		if err != nil {
+			t.problems = append(t.problems, "its timer cannot be read")
+		}
+		var refused []string
+		for _, s := range readUnit(string(data), writtenTimer, &refused) {
+			if s.name == "[Timer] Unit" {
+				t.units = append(t.units, s.value)
+				t.unknown = t.unknown || strings.Contains(s.value, "%")
+			}
+		}
+		// A continued or oddly ended line may hide a Unit=.
+		t.unknown = t.unknown || strings.Contains(string(data), `\`) || hasControl(string(data))
+		for _, p := range refused {
+			t.problems = append(t.problems, "in its timer, "+p)
+		}
+		if hasDropIn(dir, name) {
+			t.problems = append(t.problems, "its timer has a drop-in")
 		}
 		out = append(out, t)
 	}
@@ -150,42 +184,55 @@ func hasDropIn(dir, unit string) bool {
 	})
 }
 
-type setting struct{ section, key, value string }
-
-type unitFile []setting
-
-// last is the value of the last assignment of key.
-func (u unitFile) last(section, key string) string {
-	v := ""
-	for _, s := range u {
-		if s.section == section && s.key == key {
-			v = s.value
-		}
-	}
-	return v
+type setting struct {
+	name, value string // name is "[Section] Key"
+	line        int
 }
 
-func parseUnit(text string) unitFile {
-	var out unitFile
-	section, pending := "", ""
-	// systemd passes over a byte order mark.
-	for _, line := range strings.Split(strings.TrimPrefix(text, "\ufeff"), "\n") {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+// hasControl reports a byte that systemd may take as the end of a line, or
+// that install never writes.
+func hasControl(text string) bool {
+	return strings.ContainsFunc(text, func(r rune) bool { return unicode.IsControl(r) && r != '\n' && r != '\t' })
+}
+
+// readUnit reads each line of a unit as it stands, joining none, and adds to
+// refused what is not as in w.
+func readUnit(text string, w written, refused *[]string) (out []setting) {
+	refuse := func(format string, a ...any) { *refused = append(*refused, fmt.Sprintf(format, a...)) }
+	if hasControl(text) {
+		refuse("it has a control character")
+	}
+	section, seen := "", map[string]bool{}
+	for i, line := range strings.Split(text, "\n") {
+		line = strings.Trim(line, " \t\r")
+		if line == "" || line[0] == '#' || line[0] == ';' {
 			continue
 		}
 		if strings.HasSuffix(line, `\`) {
-			pending += strings.TrimSuffix(line, `\`) + " "
-			continue
+			refuse("line %d is continued with a backslash", i+1)
 		}
-		line, pending = pending+line, ""
 		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
-			section = line[1 : len(line)-1]
+			section = line
 			continue
 		}
-		if k, v, ok := strings.Cut(line, "="); ok {
-			out = append(out, setting{section, strings.TrimSpace(k), strings.TrimSpace(v)})
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			refuse("line %d is not a setting", i+1)
+			continue
 		}
+		s := setting{section + " " + strings.TrimSpace(k), strings.TrimSpace(v), i + 1}
+		out = append(out, s)
+		switch want := w[s.name]; {
+		case want == nil:
+			refuse("it has %s%s", s.name, noWrite)
+		case seen[s.name]:
+			refuse("it has %s twice", s.name)
+		case !want.MatchString(s.value):
+			refuse("its %s%s", s.name, notAs)
+		case strings.Contains(strings.ReplaceAll(s.value, "%%", ""), "%"):
+			refuse("it uses a %% specifier")
+		}
+		seen[s.name] = true
 	}
 	return out
 }
@@ -206,7 +253,6 @@ func unitWords(v string) (words []string, quoted []bool, err error) {
 	for i := 0; i < len(v); i++ {
 		c := v[i]
 		switch {
-		// parseUnit leaves no value ending in a backslash: it joins the next line.
 		case c == '\\' && i+1 < len(v):
 			i++
 			switch v[i] {
@@ -240,184 +286,64 @@ func unitWords(v string) (words []string, quoted []bool, err error) {
 	return words, quoted, nil
 }
 
-// specifiers expands %% and %h; known is false when the word uses another.
-func specifiers(w, home string) (out string, known bool) {
-	var b strings.Builder
-	known = true
-	for i := 0; i < len(w); i++ {
-		if w[i] != '%' || i+1 >= len(w) {
-			b.WriteByte(w[i])
+// serviceEntry takes from [Service] the commands, ExecStart's first, and
+// reports what in them and in Environment is not as install writes it. A
+// command is followed past what is refused, to give its pair.
+func serviceEntry(u []setting, e *entry) {
+	refuse := func(p string) { e.problems = append(e.problems, p) }
+	var others [][]string
+	for _, s := range u {
+		key, ok := strings.CutPrefix(s.name, "[Service] ")
+		if !ok || key != "Environment" && !strings.HasPrefix(key, "Exec") {
 			continue
 		}
-		i++
-		switch w[i] {
-		case '%':
-			b.WriteByte('%')
-		case 'h':
-			b.WriteString(home)
-		default:
-			known = false
-			b.WriteString(w[i-1 : i+1])
-		}
-	}
-	return b.String(), known
-}
-
-// serviceEntry reads [Service] into e. An error means the file cannot be parsed.
-func serviceEntry(u unitFile, home string, e *entry) error {
-	// starts are the commands of ExecStart; others, by key, those of the other
-	// Exec lines.
-	var starts [][]string
-	others := map[string][]string{}
-	problem := func(p string) {
-		if !slices.Contains(e.problems, p) {
-			e.problems = append(e.problems, p)
-		}
-	}
-	// unread is a problem that leaves part of what is run unknown.
-	unread := func(p string) {
-		e.hidden = true
-		problem(p)
-	}
-	e.env = map[string]string{}
-	expand := func(w string) string {
-		out, known := specifiers(w, home)
-		if !known {
-			unread("it uses a % specifier that is not read")
-		}
-		return out
-	}
-	// split reads the commands of one Exec line. renamed means "@" runs a program
-	// of another name under the name rig-relay.
-	split := func(value string) (commands [][]string, renamed bool, err error) {
-		words, quoted, err := unitWords(value)
+		words, quoted, err := unitWords(s.value)
 		if err != nil {
-			return nil, false, err
+			refuse(fmt.Sprintf("line %d cannot be read or parsed", s.line))
+			continue
+		}
+		if key == "Environment" {
+			if len(words) == 0 {
+				refuse("its " + s.name + notAs)
+			}
+			for _, w := range words {
+				if name, _, ok := strings.Cut(w, "="); !ok {
+					refuse("its " + s.name + notAs)
+				} else if name != "PATH" {
+					refuse("it sets the variable " + name)
+				}
+			}
+			continue
 		}
 		var argv []string
-		named := false // the next word is only the name the program is given
+		var commands [][]string
 		for i, w := range words {
-			mark := ""
 			if w == ";" && !quoted[i] {
-				commands, argv, named = append(commands, argv), nil, false
-				continue
-			}
-			if named {
-				named = false
-				renamed = renamed || filepath.Base(argv[0]) != binary && strings.Contains(w, binary) &&
-					i+1 < len(words) && words[i+1] == "run"
+				refuse("its " + s.name + " has several commands")
+				commands, argv = append(commands, argv), nil
 				continue
 			}
 			if len(argv) == 0 {
 				bare := strings.TrimLeft(w, "-+!@:|")
-				prefix := w[:len(w)-len(bare)]
-				if strings.ContainsAny(prefix, "@:|") {
-					problem("its ExecStart has a prefix that is not read")
+				if bare != w {
+					refuse("its " + s.name + " has a prefix")
 				}
-				w, named = bare, strings.Contains(prefix, "@")
+				w = bare
+			}
+			// systemd takes $$ for $ and expands any other use of it.
+			if strings.Contains(strings.ReplaceAll(w, "$$", ""), "$") {
+				refuse("its " + s.name + " uses a variable")
 			} else {
-				// systemd takes $$ for $ and expands any other use of it.
-				if strings.Contains(strings.ReplaceAll(w, "$$", ""), "$") {
-					unread("its ExecStart uses a variable")
-					mark = unreadMark
-				}
 				w = strings.ReplaceAll(w, "$$", "$")
-				if _, known := specifiers(w, home); !known {
-					mark = unreadMark
-				}
 			}
-			argv = append(argv, expand(w)+mark)
+			argv = append(argv, strings.ReplaceAll(w, "%%", "%"))
 		}
-		return append(commands, argv), renamed, nil
-	}
-	for _, s := range u {
-		if s.section == "Install" && (s.key == "WantedBy" || s.key == "RequiredBy") && s.value != "" {
-			e.installable = true
-		}
-		if s.section != "Service" {
-			continue
-		}
-		switch s.key {
-		case "EnvironmentFile":
-			if s.value != "" {
-				unread("it has an EnvironmentFile")
-			}
-		case "WorkingDirectory":
-			wd := expand(strings.TrimPrefix(s.value, "-"))
-			if filepath.IsAbs(wd) {
-				e.wd = wd
-			}
-		case "Environment":
-			if s.value == "" {
-				clear(e.env)
-				continue
-			}
-			words, _, err := unitWords(s.value)
-			if err != nil {
-				return err
-			}
-			for _, w := range words {
-				if k, v, ok := strings.Cut(expand(w), "="); ok {
-					e.env[k] = v
-				}
-			}
-		case "ExecStart":
-			if s.value == "" {
-				starts = nil
-				continue
-			}
-			commands, renamed, err := split(s.value)
-			if err != nil {
-				return err
-			}
-			if renamed {
-				e.names, e.hidden = true, true
-			}
-			starts = append(starts, commands...)
-		default:
-			if strings.HasPrefix(s.key, "Exec") {
-				if s.value == "" {
-					delete(others, s.key)
-					continue
-				}
-				others[s.key] = append(others[s.key], s.value)
-			}
+		commands = append(commands, argv)
+		if key == "ExecStart" {
+			e.argvs = append(e.argvs, commands...)
+		} else {
+			others = append(others, commands...)
 		}
 	}
-	// The commands that run rig-relay, if any, decide what the unit is.
-	for _, argv := range starts {
-		if e.byVariable(argv) {
-			e.names, e.hidden = true, true
-		}
-		if _, ok := command(argv, e.wd); ok {
-			e.argvs = append(e.argvs, argv)
-		}
-	}
-	several := len(starts) > 1
-	// Another line counts only when it starts a relay; what it holds otherwise
-	// says nothing about the unit.
-	for _, key := range slices.Sorted(maps.Keys(others)) {
-		for _, value := range others[key] {
-			problems, hidden := slices.Clone(e.problems), e.hidden
-			commands, renamed, err := split(value)
-			found := false
-			for _, argv := range commands {
-				renamed = renamed || e.byVariable(argv)
-				if _, ok := command(argv, e.wd); ok {
-					e.argvs, found = append(e.argvs, argv), true
-				}
-			}
-			if !found {
-				e.problems, e.hidden = problems, hidden
-			}
-			if renamed || err != nil && strings.Contains(value, binary) {
-				found, e.hidden, e.names = true, true, true
-			}
-			several = several || found
-		}
-	}
-	if several {
-		problem("it has several commands")
-	}
-	return nil
+	e.argvs = append(e.argvs, others...)
 }

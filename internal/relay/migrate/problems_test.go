@@ -119,59 +119,31 @@ func TestOldServiceNotUnderstoodByItsFlags(t *testing.T) {
 }
 
 func TestOldServiceNotUnderstoodByVariablesAndDropIns(t *testing.T) {
-	type tc struct {
-		goos, name string
-		s          svc
-		files      map[string]string // under the service folder
-		want       string
-	}
-	var cases []tc
 	for _, goos := range platforms {
-		cases = append(cases, tc{goos: goos, name: "variable",
-			s: svc{name: "a-b-c", argv: run(), env: map[string]string{"RIGHQ_RELAY_ENVIRONMENT": ""}}, want: "RIGHQ_RELAY_ENVIRONMENT"})
-	}
-	add := func(name, extra, want string, files map[string]string) {
-		cases = append(cases, tc{goos: "linux", name: name, s: svc{name: "a-b-c", argv: run(), extra: extra}, files: files, want: want})
-	}
-	add("environment file", "EnvironmentFile=-/etc/x\n", "EnvironmentFile", nil)
-	for _, d := range []string{"a-b-c.service.d", "a-.service.d", "a-b-.service.d", "service.d"} {
-		add("drop-in "+d, "", "it has a drop-in", map[string]string{d + "/o.conf": "[Service]\n"})
-	}
-	const tm = "[Timer]\nOnBootSec=1\n"
-	for _, d := range []string{"a-b-c.timer.d", "a-.timer.d", "timer.d"} {
-		add("drop-in "+d, "", "its timer has a drop-in", map[string]string{"a-b-c.timer": tm, d + "/o.conf": "[Timer]\n"})
-	}
-	add("variable in the command", "ExecStart=\nExecStart=/opt/bin/rig-relay run --repo /src/app --server https://hq.example --environment ${E}\n", "uses a variable", nil)
-	add("specifier", "ExecStart=\nExecStart=/opt/bin/rig-relay run --repo /src/app --server https://hq.example --environment %i\n", "% specifier", nil)
-	add("prefix", "ExecStart=\nExecStart=:/opt/bin/rig-relay run --repo /src/app --server https://hq.example\n", "prefix", nil)
-	add("several commands", "ExecStart=/bin/true\n", "several commands", nil)
-	add("several in one line", "ExecStart=\nExecStart=/opt/bin/rig-relay run --repo /src/app --server https://hq.example ; /bin/true\n", "several commands", nil)
-	for _, c := range cases {
-		t.Run(c.goos+" "+c.name, func(t *testing.T) {
-			b := newBox(t, c.goos)
-			b.put(t, c.s)
-			for p, data := range c.files {
-				write(t, filepath.Join(b.dir(), p), data, 0o644)
-			}
-			s := b.one(t)
-			b.leftAlone(t, s, c.want)
-			if s.Repo != "/src/app" || s.Server != "https://hq.example" {
-				t.Errorf("repo %q server %q", s.Repo, s.Server)
-			}
+		t.Run(goos+" variable", func(t *testing.T) {
+			b := newBox(t, goos)
+			b.put(t, svc{name: "a", argv: strings.Fields(relayA), env: map[string]string{"RIGHQ_RELAY_ENVIRONMENT": ""}})
+			b.refused(t, "it sets the variable RIGHQ_RELAY_ENVIRONMENT")
 		})
 	}
-}
-
-func TestOldServiceNotUnderstoodByItsVariableServer(t *testing.T) {
-	for _, goos := range platforms {
-		b := newBox(t, goos)
-		b.put(t, svc{name: "x", argv: []string{"/opt/bin/rig-relay", "run", "--repo", "/src/app"},
-			env: map[string]string{"RIGHQ_RELAY_SERVER": "https://env.example"}})
-		s := b.one(t)
-		b.leftAlone(t, s, "RIGHQ_RELAY_SERVER")
-		if s.Server != "https://env.example" {
-			t.Errorf("%s: server %q", goos, s.Server)
-		}
+	const tm = "[Timer]\nOnBootSec=1min\n"
+	for name, files := range map[string]map[string]string{
+		"a-b-c.service.d": nil, "a-.service.d": nil, "a-b-.service.d": nil, "service.d": nil,
+		"a-b-c.timer.d": {"a-b-c.timer": tm}, "a-.timer.d": {"a-b-c.timer": tm}, "timer.d": {"a-b-c.timer": tm},
+	} {
+		t.Run("linux drop-in "+name, func(t *testing.T) {
+			b := newBox(t, "linux")
+			text, want := service, "it has a drop-in"
+			if files != nil {
+				text, want = "[Service]\nExecStart="+relayA+"\n", "its timer has a drop-in"
+			}
+			write(t, b.file("a-b-c"), text, 0o644)
+			write(t, filepath.Join(b.dir(), name, "o.conf"), "[Service]\n", 0o644)
+			for p, data := range files {
+				write(t, filepath.Join(b.dir(), p), data, 0o644)
+			}
+			b.refused(t, want)
+		})
 	}
 }
 
@@ -303,9 +275,8 @@ func TestOldServiceNotUnderstoodWhenItCannotBeParsed(t *testing.T) {
 			"two roots":       "<plist><dict/><dict><key>a</key><string>rig-relay</string></dict></plist>",
 		},
 		"linux": {
-			"open quote":     "[Service]\nExecStart=/opt/bin/rig-relay run \"--repo\n",
-			"escape":         "[Service]\nExecStart=/opt/bin/rig-relay run \\q\n",
-			"in environment": "[Service]\nEnvironment=\"A=b\nExecStart=/opt/bin/rig-relay run\n",
+			"open quote": "[Service]\nExecStart=/opt/bin/rig-relay run \"--repo\n",
+			"escape":     "[Service]\nExecStart=/opt/bin/rig-relay run \\q\n",
 		},
 	}
 	for _, goos := range platforms {
@@ -313,7 +284,10 @@ func TestOldServiceNotUnderstoodWhenItCannotBeParsed(t *testing.T) {
 			t.Run(goos+" "+name, func(t *testing.T) {
 				b := newBox(t, goos)
 				write(t, b.file("x"), data, 0o644)
-				b.leftAlone(t, b.one(t), want)
+				s := b.one(t)
+				if s.Understood() || !strings.Contains(strings.Join(s.Problems, "; "), want) || !s.Partial {
+					t.Errorf("%q partial %v", s.Problems, s.Partial)
+				}
 				// The same fault in a file that says nothing of rig-relay is not ours.
 				write(t, b.file("x"), strings.ReplaceAll(data, "rig-relay", "other"), 0o644)
 				if got := b.find(t, nil); len(got) != 0 {
@@ -332,7 +306,7 @@ func TestOldServiceNotUnderstoodWhenItCannotBeParsed(t *testing.T) {
 			if err := os.Symlink(filepath.Join(b.home, "gone"), b.file("unrelated")); err != nil {
 				t.Fatal(err)
 			}
-			b.leftAlone(t, b.one(t), want)
+			b.leftAlone(t, b.one(t), want, "symbolic link")
 		})
 		t.Run(goos+" dangling link to rig-relay", func(t *testing.T) {
 			b := newBox(t, goos)
@@ -342,7 +316,7 @@ func TestOldServiceNotUnderstoodWhenItCannotBeParsed(t *testing.T) {
 			if err := os.Symlink(filepath.Join(b.home, "gone", "rig-relay.conf"), b.file("old")); err != nil {
 				t.Fatal(err)
 			}
-			b.leftAlone(t, b.one(t), want)
+			b.leftAlone(t, b.one(t), want, "symbolic link")
 		})
 		t.Run(goos+" pipe", func(t *testing.T) {
 			b := newBox(t, goos)
@@ -384,9 +358,9 @@ func TestOldServiceNotUnderstoodAsASymbolicLink(t *testing.T) {
 	}
 	t.Run("linux timer", func(t *testing.T) {
 		b := newBox(t, "linux")
-		b.put(t, svc{name: "x", argv: run()})
+		write(t, b.file("x"), "[Service]\nExecStart="+quoted(run())+"\n", 0o644)
 		target := filepath.Join(b.home, "x.timer")
-		write(t, target, "[Timer]\nOnBootSec=1\n", 0o644)
+		write(t, target, timerUnitText, 0o644)
 		link := filepath.Join(b.dir(), "x.timer")
 		if err := os.Symlink(target, link); err != nil {
 			t.Fatal(err)
@@ -406,7 +380,7 @@ func TestOldServiceNotUnderstoodWhenItCannotBeStoppedOrStarted(t *testing.T) {
 	t.Run("no label", func(t *testing.T) {
 		b := newBox(t, "darwin")
 		write(t, b.file("x"), strings.Replace(plist("x", run(), nil, ""), "<key>Label</key>", "<key>Other</key>", 1), 0o644)
-		b.leftAlone(t, b.one(t), "no label")
+		b.leftAlone(t, b.one(t), "no label", "it has Other"+noWrite)
 	})
 	// install finds the file to load by <label>.plist, else by the label's text.
 	t.Run("label written another way", func(t *testing.T) {
@@ -429,7 +403,7 @@ func TestOldServiceNotUnderstoodWhenItCannotBeStoppedOrStarted(t *testing.T) {
 	t.Run("template", func(t *testing.T) {
 		b := newBox(t, "linux")
 		b.put(t, svc{name: "x@", argv: run()})
-		b.leftAlone(t, b.one(t), "template unit")
+		b.leftAlone(t, b.one(t), "template or instance unit")
 	})
 }
 
@@ -449,32 +423,12 @@ func TestOldServiceNotUnderstoodStillNamesItsServer(t *testing.T) {
 	}
 }
 
-// What is given of a service left alone follows its variables, and a clone
-// whose id cannot be read is a reason of its own.
-func TestOldServiceNotUnderstoodGivesWhatRunWouldUse(t *testing.T) {
+// A clone whose id cannot be read is a reason of its own.
+func TestOldServiceNotUnderstoodByItsCloneID(t *testing.T) {
 	for _, goos := range platforms {
 		t.Run(goos, func(t *testing.T) {
 			b := newBox(t, goos)
 			cfg := filepath.Join(b.home, "c.json")
-			config(t, cfg, map[string]any{"server": "https://cfg.example", "store": "file"})
-			creds := filepath.Join(b.home, "env-creds.json")
-			b.put(t, svc{name: "x", argv: []string{"/opt/bin/rig-relay", "run", "--repo", "/src/app", "--config", cfg},
-				env: map[string]string{"RIGHQ_RELAY_STORE_FILE": creds}})
-			s := b.one(t)
-			b.leftAlone(t, s, "RIGHQ_RELAY_STORE_FILE")
-			if s.Store.File != creds {
-				t.Errorf("store %q", s.Store.File)
-			}
-
-			// run takes the variable before the config file.
-			b.put(t, svc{name: "x", argv: []string{"/opt/bin/rig-relay", "run", "--repo", "/src/app", "--config", cfg, "--interval", "soon"},
-				env: map[string]string{"RIGHQ_RELAY_SERVER": "https://env.example"}})
-			s = b.one(t)
-			b.leftAlone(t, s, "RIGHQ_RELAY_SERVER")
-			if s.Server != "https://env.example" {
-				t.Errorf("server %q", s.Server)
-			}
-
 			repo := filepath.Join(b.home, "src")
 			gitRepo(t, repo)
 			id := filepath.Join(repo, ".git", "rig-relay", "clone-id")

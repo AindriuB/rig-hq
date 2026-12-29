@@ -23,17 +23,16 @@ type invocation struct {
 // command says what argv runs; ok is false when rig-relay is no part of it. A
 // wrapped command is never read in full: runs holds what is written out. No
 // script is opened to look for rig-relay.
-func command(argv []string, wd string) (runs []invocation, ok bool) {
+func command(argv []string) (runs []invocation, ok bool) {
 	if len(argv) == 0 {
 		return nil, false
 	}
 	base := filepath.Base(argv[0])
 	if base == binary {
-		// A word that systemd fills in may be `run`.
-		if len(argv) < 2 || argv[1] != "run" && !strings.Contains(argv[1], unreadMark) {
+		if len(argv) < 2 || argv[1] != "run" {
 			return nil, false
 		}
-		script, unseen := programStart(argv[0], wd)
+		script, unseen := programStart(argv[0])
 		return []invocation{{args: argv[2:], wrapped: script, unseen: unseen}}, true
 	}
 	add := func(words []string) {
@@ -45,8 +44,6 @@ func command(argv []string, wd string) (runs []invocation, ok bool) {
 	// A program named like it, such as rig-relay.sh, that is given `run` counts too.
 	named := strings.HasPrefix(base, binary) && slices.Contains(argv[1:], "run")
 	for i, w := range argv {
-		// systemd's mark would become part of the word it ends.
-		w = strings.TrimSuffix(w, unreadMark)
 		named = named || isText(argv[:i]) && strings.Contains(w, binary)
 		for _, words := range segments(w) {
 			add(words)
@@ -109,13 +106,10 @@ var readHead = func(path string) ([]byte, error) {
 }
 
 // programStart says whether the program is a script. unseen means that cannot
-// be told: a bare name is not looked up.
-func programStart(program, wd string) (script, unseen bool) {
-	if !strings.Contains(program, "/") {
-		return false, true
-	}
+// be told: install writes a full path, and no other is looked up.
+func programStart(program string) (script, unseen bool) {
 	if !filepath.IsAbs(program) {
-		program = filepath.Join(wd, program)
+		return false, true
 	}
 	head, err := readHead(program)
 	return string(head) == "#!", err != nil
@@ -124,8 +118,6 @@ func programStart(program, wd string) (script, unseen bool) {
 // plain is w when it is written out, or "" when a shell or systemd may read it
 // as something else.
 func plain(w string) string {
-	// systemd's mark ends a word; what makes it unread is checked below.
-	w = strings.TrimSuffix(w, unreadMark)
 	if strings.ContainsAny(w, "\\*?[]{}~$`%") {
 		return ""
 	}

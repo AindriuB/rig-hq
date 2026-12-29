@@ -7,9 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
-	"strings"
 
 	"github.com/AindriuB/rig-hq/internal/relay/install"
 	"github.com/AindriuB/rig-hq/internal/relay/machine"
@@ -27,19 +25,16 @@ var readFile = os.ReadFile
 // entry is one service file as its platform reader saw it.
 type entry struct {
 	file, name string
-	// argvs holds each command that may run rig-relay; argv[0] is the program.
+	// argvs holds each command of the file; argv[0] is the program.
 	argvs [][]string
-	// hidden is set when systemd adds something that is not read.
-	hidden      bool
-	env         map[string]string
-	wd          string // folder relative paths start from
-	problems    []string
-	timers      []string
-	timerFiles  []string
-	installable bool
-	// names is set when the file names rig-relay where it cannot be followed, so
-	// that it is returned even with no command to read.
-	names     bool
+	// problems says what about the file is not as install writes it, or why the
+	// service cannot be stopped and started. With any, the file is only reported.
+	problems   []string
+	timers     []string
+	timerFiles []string
+	// unread is set when the file, or its name, names rig-relay and it is not in
+	// the plain form, so what it runs may not be what it seems.
+	unread    bool
 	scheduled bool
 }
 
@@ -87,44 +82,32 @@ func Find(ctx context.Context, goos string, env install.Env, chosen map[string]m
 
 // describe turns an entry into a service; ok is false when it is not one.
 func describe(ctx context.Context, goos string, env install.Env, e entry) (Service, bool) {
-	s := Service{File: e.file, Name: e.name, Timers: e.timers, TimerFiles: e.timerFiles, installable: e.installable}
+	s := Service{File: e.file, Name: e.name, Timers: e.timers, TimerFiles: e.timerFiles}
 	var runs []invocation
-	found, partial := false, e.hidden
+	found := false
 	for _, argv := range e.argvs {
-		r, ok := command(argv, e.wd)
+		r, ok := command(argv)
 		runs, found = append(runs, r...), found || ok
-		// A wrapper is read as text, not run, so it is never read in full, and
-		// a program that was not seen may be one.
-		partial = partial || ok && (len(r) == 0 || r[0].wrapped || r[0].unseen)
 	}
-	if !found {
-		if !e.names {
-			return Service{}, false
-		}
-		s.Problems, s.Partial = []string{namesRig}, true
-		return s, true
+	if !found && (!e.unread || serves(e.argvs)) {
+		return Service{}, false
 	}
 	first := invocation{wrapped: true}
 	if len(runs) > 0 {
 		first = runs[0]
 	}
-	wrapped := first.wrapped
 	f := parseArgs(first.args)
-	if wrapped {
-		s.Problems = append(s.Problems, "a wrapper script or shell is around the command")
-	} else {
-		s.Problems = append(s.Problems, f.problems...)
+	if found && first.wrapped {
+		s.Problems = []string{"a wrapper script or shell is around the command"}
+	} else if found {
+		s.Problems = f.problems
 	}
 	s.Problems = append(s.Problems, e.problems...)
 	if slices.ContainsFunc(runs, func(r invocation) bool { return r.unseen }) {
 		s.Problems = append(s.Problems, "the first two bytes of its program rig-relay cannot be read")
 	}
-	for name := range e.env {
-		if strings.HasPrefix(name, "RIGHQ_RELAY_") {
-			s.Problems = append(s.Problems, "it sets the variable "+name)
-		}
-	}
 	slices.Sort(s.Problems)
+	s.Problems = slices.Compact(s.Problems)
 
 	s.ReviewHeads, s.WorkflowChecks = f.set["review-heads"], f.set["workflow-checks"]
 	if f.set["from-start"] {
@@ -140,83 +123,70 @@ func describe(ctx context.Context, goos string, env install.Env, e entry) (Servi
 		s.NotKept = append(s.NotKept, "timer mode")
 	}
 
-	lost := readPair(ctx, goos, env, e, first, f, &s)
-	// The other runs are read only for their pairs.
-	pairs := []Pair{}
-	if len(runs) > 0 {
-		pairs, partial = append(pairs, Pair{s.Repo, s.Server}), partial || lost
-		for _, r := range runs[1:] {
-			var o Service
-			lost := readPair(ctx, goos, env, e, r, parseArgs(r.args), &o)
-			pairs, partial = append(pairs, Pair{o.Repo, o.Server}), partial || lost
+	s.Partial = len(e.problems) > 0 || len(runs) == 0
+	for i, r := range runs {
+		o := &s
+		if i > 0 {
+			// The other runs are read only for their pairs.
+			o, f = &Service{}, parseArgs(r.args)
 		}
-	}
-	for _, p := range pairs {
-		partial = partial || p.Repo == "" || p.Server == ""
+		if r.wrapped || len(e.problems) > 0 {
+			writtenOut(f, o)
+		} else {
+			resolve(ctx, goos, env, f, o)
+		}
+		p := Pair{o.Repo, o.Server}
+		s.Partial = s.Partial || r.wrapped || r.unseen || p.Repo == "" || p.Server == ""
 		if p != (Pair{}) && !slices.Contains(s.Pairs, p) {
 			s.Pairs = append(s.Pairs, p)
 		}
 	}
-	s.Partial = partial
 	return s, true
 }
 
-// unreadMark ends a word systemd would change in a way that is not worked out.
-// No real argument holds it.
-const unreadMark = "\x00"
-
-// readPair fills s from one run. lost means a word of it stands for something
-// that is not known, so a value it does not give may be in there. A wrapped run
-// gives only what is written out, and no file that it names is opened.
-func readPair(ctx context.Context, goos string, env install.Env, e entry, r invocation, f flags, s *Service) (lost bool) {
-	if r.wrapped {
-		if repo := plain(f.value["repo"]); filepath.IsAbs(repo) {
-			s.Repo = filepath.Clean(repo)
+// serves reports whether every command is the new service's.
+func serves(argvs [][]string) bool {
+	for _, argv := range argvs {
+		if len(argv) < 2 || filepath.Base(argv[0]) != binary || argv[1] != "serve" {
+			return false
 		}
-		s.Server, _ = relayconf.NormaliseServer(plain(f.value["server"]))
-		return true
 	}
-	unread := func(w string) bool { return strings.Contains(w, unreadMark) }
-	lost = slices.ContainsFunc(r.args, unread)
-	noRepo, noServer := unread(f.value["repo"]), unread(f.value["server"]) || lost && f.value["server"] == ""
-	for k, v := range f.value {
-		f.value[k] = strings.ReplaceAll(v, unreadMark, "")
+	return len(argvs) > 0
+}
+
+// writtenOut gives only the repo and server written out on a command line that
+// is not run as it stands. No file it names is opened.
+func writtenOut(f flags, s *Service) {
+	if repo := plain(f.value["repo"]); filepath.IsAbs(repo) {
+		s.Repo = filepath.Clean(repo)
 	}
+	s.Server, _ = relayconf.NormaliseServer(plain(f.value["server"]))
+}
+
+// resolve fills in what `rig-relay run` would take from its flags and its
+// config file. A plain file sets no variable but PATH and no working folder.
+func resolve(ctx context.Context, goos string, env install.Env, f flags, s *Service) {
 	// run takes "." without --repo, which is no more absolute than none.
-	repo := f.value["repo"]
-	if filepath.IsAbs(repo) {
+	if repo := f.value["repo"]; filepath.IsAbs(repo) {
 		s.Repo = filepath.Clean(repo)
 	} else {
 		s.Problems = append(s.Problems, "--repo is not an absolute path")
 	}
-	resolve(ctx, goos, env, e, f, s)
-	if noRepo {
-		s.Repo = ""
+	// launchd starts a service in "/", systemd a user's in its home folder.
+	wd := "/"
+	if goos == "linux" {
+		wd = env.Getenv("HOME")
 	}
-	if noServer {
-		s.Server = ""
-	}
-	return lost
-}
-
-// resolve fills in what `rig-relay run` would take from its flags, its
-// variables and its config file.
-func resolve(ctx context.Context, goos string, env install.Env, e entry, f flags, s *Service) {
-	getenv := func(k string) string { return e.env[k] }
 	abs := func(p string) string {
 		if p == "" || filepath.IsAbs(p) {
 			return p
 		}
-		return filepath.Join(e.wd, p)
+		return filepath.Join(wd, p)
 	}
-	dir := configDir(goos, env, e.env)
+	dir := configDir(goos, env)
 	cfgPath := abs(f.value["config"])
-	if cfgPath == "" && dir != "" {
-		cfgPath = filepath.Join(dir, "config.json")
-	}
 	if cfgPath == "" {
-		s.Problems = append(s.Problems, "no config folder can be worked out")
-		return
+		cfgPath = filepath.Join(dir, "config.json")
 	}
 	cfgPath = canonical(cfgPath)
 
@@ -226,17 +196,17 @@ func resolve(ctx context.Context, goos string, env install.Env, e entry, f flags
 	}
 	// Load's default credential file is that of this process, not of the service.
 	file := readConfig(cfgPath)
-	if o.StoreFile == "" && getenv("RIGHQ_RELAY_STORE_FILE") == "" && file.StoreFile == nil && dir != "" {
+	if o.StoreFile == "" && file.StoreFile == nil {
 		o.StoreFile = filepath.Join(dir, "credentials.json")
 	}
-	cfg, err := relayconf.Load(cfgPath, o, getenv, "")
+	cfg, err := relayconf.Load(cfgPath, o, func(string) string { return "" }, "")
 	if err != nil {
 		// A service already left alone needs no second reason.
 		if s.Understood() {
 			s.Problems = append(s.Problems, "its settings cannot be read: "+err.Error())
 		}
 		// The new service must be kept off the pair, so still give the server.
-		for _, raw := range []string{o.Server, getenv("RIGHQ_RELAY_SERVER"), file.Server} {
+		for _, raw := range []string{o.Server, file.Server} {
 			if raw != "" {
 				s.Server, _ = relayconf.NormaliseServer(raw)
 				break
@@ -293,48 +263,15 @@ func readConfig(cfgPath string) (f struct {
 	return f
 }
 
-// configDir is the folder of goos's default config.json for a service whose own
-// variables are own.
-func configDir(goos string, env install.Env, own map[string]string) string {
-	get := func(k string) string {
-		if v, ok := own[k]; ok {
-			return v
-		}
-		return env.Getenv(k)
-	}
+// configDir is the folder of goos's default config.json.
+func configDir(goos string, env install.Env) string {
 	if goos == "linux" {
-		if x := get("XDG_CONFIG_HOME"); filepath.IsAbs(x) {
+		if x := env.Getenv("XDG_CONFIG_HOME"); filepath.IsAbs(x) {
 			return filepath.Join(x, "rig-relay")
 		}
+		return filepath.Join(env.Getenv("HOME"), ".config", "rig-relay")
 	}
-	h := get("HOME")
-	if !filepath.IsAbs(h) {
-		return ""
-	}
-	if goos == "darwin" {
-		return filepath.Join(h, "Library", "Application Support", "rig-relay")
-	}
-	return filepath.Join(h, ".config", "rig-relay")
-}
-
-// byVariable says that argv runs one of the service's variables that names
-// rig-relay: as the program, before `run`, or in a shell's or interpreter's text.
-func (e *entry) byVariable(argv []string) bool {
-	if len(argv) == 0 || filepath.Base(argv[0]) == binary {
-		return false
-	}
-	for name, v := range e.env {
-		if name == "" || !strings.Contains(v, binary) {
-			continue
-		}
-		use := regexp.MustCompile(`\$\{?` + regexp.QuoteMeta(name) + `\b`)
-		for i, w := range argv {
-			if use.MatchString(w) && (i == 0 || isText(argv[:i]) || i+1 < len(argv) && argv[i+1] == "run") {
-				return true
-			}
-		}
-	}
-	return false
+	return filepath.Join(env.Getenv("HOME"), "Library", "Application Support", "rig-relay")
 }
 
 // canonical resolves the symlinks of the longest existing part of p.

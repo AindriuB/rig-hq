@@ -63,26 +63,11 @@ func TestOldServiceStopAndStartAUnitAndItsTimer(t *testing.T) {
 
 	// Timers of its own name and of another; a timer-run unit is not installable.
 	write(t, b.file("mine"), "[Service]\nType=oneshot\nExecStart=/opt/bin/rig-relay run --once --repo /src/app --server https://hq.example\n", 0o644)
-	write(t, filepath.Join(b.dir(), "mine.timer"), "[Timer]\nOnBootSec=1\n", 0o644)
-	write(t, filepath.Join(b.dir(), "hourly.timer"), "[Timer]\nUnit=mine.service\n", 0o644)
+	write(t, filepath.Join(b.dir(), "mine.timer"), timerUnitText, 0o644)
 	write(t, filepath.Join(b.dir(), "other.timer"), "[Timer]\nUnit=other.service\n", 0o644)
 	s := b.one(t)
 	stopStart(t, m, b, s)
-	want = []string{"disable --now hourly.timer", "disable --now mine.timer", "disable --now mine.service",
-		"daemon-reload", "enable hourly.timer", "start hourly.timer", "daemon-reload", "enable mine.timer", "start mine.timer"}
-	if got := b.systemctlCalls(t); !slices.Equal(got, want) {
-		t.Errorf("got  %v\nwant %v", got, want)
-	}
-
-	// One that also starts by itself is started too.
-	write(t, b.file("mine"), read(t, b.file("mine"))+"[Install]\nWantedBy=default.target\n", 0o644)
-	if err := os.Remove(filepath.Join(b.dir(), "hourly.timer")); err != nil {
-		t.Fatal(err)
-	}
-	if err := Start(context.Background(), m, b.one(t), b.env); err != nil {
-		t.Fatal(err)
-	}
-	want = []string{"daemon-reload", "enable mine.timer", "start mine.timer", "daemon-reload", "enable mine.service", "start mine.service"}
+	want = []string{"disable --now mine.timer", "disable --now mine.service", "daemon-reload", "enable mine.timer", "start mine.timer"}
 	if got := b.systemctlCalls(t); !slices.Equal(got, want) {
 		t.Errorf("got  %v\nwant %v", got, want)
 	}
@@ -104,7 +89,7 @@ func (r *refusing) StartService(ctx context.Context, n string, env install.Env) 
 
 // A service that did not stop or start must not be taken as if it had.
 func TestOldServiceStopAndStartReportAFailure(t *testing.T) {
-	s := Service{Name: "x.service", Timers: []string{"x.timer"}, installable: true}
+	s := Service{Name: "x.service", Timers: []string{"x.timer"}}
 	var r refusing
 	if err := Stop(context.Background(), &r, s, install.Env{}); !errors.Is(err, errRefused) {
 		t.Errorf("Stop: %v", err)
@@ -127,12 +112,5 @@ func TestOldServiceFindRefusesWhatItCannotPlace(t *testing.T) {
 		if _, err := Find(context.Background(), goos, rel, nil); err == nil || !strings.Contains(err.Error(), "HOME") {
 			t.Errorf("%s: %v", goos, err)
 		}
-		// A service whose own HOME gives no config folder is not guessed at.
-		env := map[string]string{"HOME": "relative"}
-		if goos == "linux" {
-			env["XDG_CONFIG_HOME"] = ""
-		}
-		b.put(t, svc{name: "x", argv: run(), env: env})
-		b.leftAlone(t, b.one(t), "no config folder")
 	}
 }
