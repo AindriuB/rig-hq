@@ -317,6 +317,26 @@ func TestChangeFailedScanIsRetriedWithNothingChanged(t *testing.T) {
 	}
 }
 
+// AC4: with no saved cursor every cycle scans, though nothing changed.
+func TestChangeRemovedCursorIsScannedAgain(t *testing.T) {
+	isolate(t)
+	e, in := newEnv(t), newIngest(t)
+	loggedRig(e)
+	e.login(in.srv.URL, patSentinel)
+	s := startRelay(t, e.runArgs(in.srv.URL))
+	m, _ := filepath.Glob(filepath.Join(e.repo, ".git", "rig-relay", "*", "cursor"))
+	if len(m) != 1 {
+		t.Fatalf("cursors %v", m)
+	}
+	if err := os.Remove(m[0]); err != nil {
+		t.Fatal(err)
+	}
+	s.step(2 * time.Second)
+	if e.ran("events") != 2 || e.cursor() != "c1" {
+		t.Fatalf("cursor %q, %d scans", e.cursor(), e.ran("events"))
+	}
+}
+
 // AC4: a retryable send is retried in place; any other ends the process, and
 // the next start scans.
 func TestChangeFailedSendIsSentAgain(t *testing.T) {
@@ -392,6 +412,20 @@ func TestChangeWorkflowVersionIsUsedWithoutARestart(t *testing.T) {
 	s.step(10 * time.Second)
 	if len(in.all()) <= n || lastVersion(in) != float64(12) {
 		t.Fatalf("event: version %v", lastVersion(in))
+	}
+
+	// The settings file now names a second workflow file, which is then edited.
+	wf = filepath.Join(t.TempDir(), "second.json")
+	version(3)
+	e.write(filepath.Join(home, ".rig", "config.json"), fmt.Sprintf(`{"workflow":%q}`, wf), 0o644)
+	s.step(time.Minute)
+	if got := lastVersion(in); got != float64(3) {
+		t.Fatalf("after the switch: version %v", got)
+	}
+	version(400)
+	s.step(time.Minute)
+	if got := lastVersion(in); got != float64(400) {
+		t.Fatalf("after the second file's change: version %v", got)
 	}
 }
 
