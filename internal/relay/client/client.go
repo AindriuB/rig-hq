@@ -76,6 +76,10 @@ const (
 	Rejected
 	// Unauthorized: re-authenticate.
 	Unauthorized
+	// Held: the gate refused; nothing was sent.
+	Held
+	// Forbidden: the login is fine but has no access to the repo.
+	Forbidden
 )
 
 func (c Class) String() string {
@@ -86,6 +90,10 @@ func (c Class) String() string {
 		return "rejected"
 	case Unauthorized:
 		return "unauthorized"
+	case Held:
+		return "held"
+	case Forbidden:
+		return "forbidden"
 	}
 	return "unknown"
 }
@@ -132,12 +140,24 @@ type Client struct {
 	HTTP      *http.Client
 	Tokens    TokenSource
 	UserAgent string
+	// Gate is asked before each attempt and its token fetch. The repo key it
+	// returns is sent in place of the caller's. Nil sends as asked.
+	Gate func(context.Context) (repoKey string, err error)
 }
 
 const maxResponse = 1 << 20
 
 // maxRetryAfter caps a server-supplied Retry-After.
 const maxRetryAfter = 5 * time.Minute
+
+// ask runs the gate; a refusal is a Held error.
+func (c *Client) ask(ctx context.Context) (string, error) {
+	key, err := c.Gate(ctx)
+	if err != nil {
+		return "", &Error{Class: Held, Detail: "held by the gate", Cause: err}
+	}
+	return key, nil
+}
 
 // redact hides tok in msg; an empty token has nothing to hide.
 func redact(msg, tok string) string {
@@ -191,6 +211,12 @@ func (c *Client) post(ctx context.Context, src Source, items []Item, refreshed *
 				return Result{}, e
 			}
 			*refreshed = true
+			// The refresh fetches a token, so the gate is asked first.
+			if c.Gate != nil {
+				if _, err := c.ask(ctx); err != nil {
+					return Result{}, err
+				}
+			}
 			if err := r.Refresh(ctx); err != nil {
 				return Result{}, &Error{Class: Unauthorized, Status: e.Status, Code: e.Code, Detail: "token refresh failed", Cause: err}
 			}
@@ -201,6 +227,13 @@ func (c *Client) post(ctx context.Context, src Source, items []Item, refreshed *
 }
 
 func (c *Client) once(ctx context.Context, src Source, items []Item) (Result, error) {
+	if c.Gate != nil {
+		key, err := c.ask(ctx)
+		if err != nil {
+			return Result{}, err
+		}
+		src.Repo = key
+	}
 	tok, err := c.Tokens.Token(ctx)
 	if err != nil {
 		return Result{}, &Error{Class: Unauthorized, Detail: "no token available", Cause: err}
@@ -218,6 +251,12 @@ func (c *Client) once(ctx context.Context, src Source, items []Item) (Result, er
 	hc := c.HTTP
 	if hc == nil {
 		hc = http.DefaultClient
+	}
+	if c.Gate != nil {
+		// A redirect would be a request the gate was not asked about.
+		direct := *hc
+		direct.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		hc = &direct
 	}
 	resp, err := hc.Do(req)
 	if err != nil {
@@ -252,8 +291,10 @@ func (c *Client) once(ctx context.Context, src Source, items []Item) (Result, er
 		}
 	}
 	switch s := resp.StatusCode; {
-	case s == http.StatusUnauthorized || s == http.StatusForbidden:
+	case s == http.StatusUnauthorized:
 		e.Class = Unauthorized
+	case s == http.StatusForbidden:
+		e.Class = Forbidden
 	case s == http.StatusTooManyRequests || s >= 500:
 		e.Class = Retryable
 	default:

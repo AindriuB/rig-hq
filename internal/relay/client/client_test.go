@@ -258,7 +258,7 @@ func TestErrorClasses(t *testing.T) {
 		{422, "INVALID_SOURCE", client.Rejected},
 		{404, "NOT_FOUND", client.Rejected},
 		{401, "UNAUTHENTICATED", client.Unauthorized},
-		{403, "FORBIDDEN", client.Unauthorized},
+		{403, "FORBIDDEN", client.Forbidden},
 		{429, "RATE", client.Retryable},
 		{500, "INTERNAL", client.Retryable},
 		{503, "UNAVAILABLE", client.Retryable},
