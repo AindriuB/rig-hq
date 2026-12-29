@@ -254,7 +254,7 @@ func TestJoinStates(t *testing.T) {
 		{name: "pending, both asked", repo: "pending", pendingTo: "t1", pendingJoin: true, status: Waiting},
 		{name: "repo pending only", repo: "pending", status: Waiting, posts: []string{joinReq}},
 		{name: "still pending, team unnamed", repo: "pending", member: true, stuck: true, posts: []string{register}, status: Waiting},
-		{name: "still pending elsewhere", repo: "pending", pendingTo: "t2", member: true, stuck: true, posts: []string{register, mint}, status: Ready},
+		{name: "still pending elsewhere", repo: "pending", pendingTo: "t2", member: true, stuck: true, posts: []string{register}, status: Waiting},
 		{name: "join pending, repo visible", repo: "visible", pendingJoin: true, posts: []string{mint}, status: Ready},
 		{name: "join pending, repo empty", repo: "registered_empty", pendingJoin: true, posts: []string{mint}, status: Ready},
 		{name: "join pending, repo still new", repo: "not_registered", pendingJoin: true, stuck: true, posts: []string{register}, status: Waiting},

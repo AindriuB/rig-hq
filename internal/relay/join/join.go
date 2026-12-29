@@ -167,7 +167,7 @@ func Join(ctx context.Context, r Request) (Result, error) {
 	}
 	state, pendingTeam = repoState(me)
 	visible := state == "visible" || state == "registered_empty"
-	if (!visible && joinPending(me, team)) || (state == "pending" && (pendingTeam == "" || pendingTeam == team)) {
+	if (!visible && joinPending(me, team)) || state == "pending" {
 		res.Status = Waiting
 		return res, nil
 	}

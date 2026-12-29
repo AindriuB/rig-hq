@@ -28,10 +28,11 @@ type issuer struct {
 	srv        *httptest.Server
 	mu         sync.Mutex
 	n, refused int
+	life       int // of an issued access token, in seconds
 }
 
 func newIssuer(t *testing.T) *issuer {
-	is := &issuer{}
+	is := &issuer{life: 3600}
 	mux := http.NewServeMux()
 	is.srv = httptest.NewServer(mux)
 	t.Cleanup(is.srv.Close)
@@ -53,7 +54,7 @@ func newIssuer(t *testing.T) *issuer {
 			return
 		}
 		is.n++
-		json.NewEncoder(w).Encode(map[string]any{"expires_in": 3600,
+		json.NewEncoder(w).Encode(map[string]any{"expires_in": is.life,
 			"access_token": fmt.Sprintf("access-%d", is.n), "refresh_token": fmt.Sprintf("refresh-%d", is.n)})
 	})
 	return is
@@ -431,7 +432,7 @@ func TestLoginSharedSourceRetiredInUse(t *testing.T) {
 		}
 	}
 	calls := 0
-	err := s.withSource(ctx, key, func(src client.TokenSource) error {
+	err := s.withSource(ctx, key, false, func(src client.TokenSource) error {
 		if calls++; calls == 1 {
 			drop()
 		}
@@ -441,19 +442,19 @@ func TestLoginSharedSourceRetiredInUse(t *testing.T) {
 		t.Fatalf("%v, %d calls, %d renewals", err, calls, is.n)
 	}
 	// A 401 on the retired source renews nothing: the next use reads the store.
-	old, err := s.get(ctx, key)
+	old, err := s.get(ctx, key, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	drop()
-	if err := refresh(ctx, old); err != nil || is.n != 1 {
+	if err := refresh(ctx, old, ""); err != nil || is.n != 1 {
 		t.Fatalf("%v, %d renewals", err, is.n)
 	}
 	// An ended context does not try again.
 	ended, cancel := context.WithCancel(ctx)
 	cancel()
 	calls = 0
-	_ = s.withSource(ended, key, func(client.TokenSource) error {
+	_ = s.withSource(ended, key, false, func(client.TokenSource) error {
 		if calls++; calls > 2 {
 			return nil
 		}
@@ -471,14 +472,269 @@ func TestLoginDroppedSharedSourceLeavesItsSuccessor(t *testing.T) {
 	s := sources(st, nil)
 	token(t, s)
 	e := s.m[sourceKey{server, server}]
-	old := e.cur
+	old := e.cur.Load()
 	if err := s.Drop(context.Background(), server, server); err != nil {
 		t.Fatal(err)
 	}
 	token(t, s)
-	next := e.cur
+	next := e.cur.Load()
 	e.forget(old)
-	if next == nil || e.cur != next {
+	if next == nil || e.cur.Load() != next {
 		t.Fatal("the newer source was forgotten")
+	}
+}
+
+// Repos whose 401s for one token arrive one after another share one renewal.
+func TestLoginTwentyReposSharedRefreshOnce(t *testing.T) {
+	st, is := fileStore(t), newIssuer(t)
+	put(t, st, server, is.cred(0, time.Hour))
+	s := sources(st, nil)
+	ctx := context.Background()
+	repos := make([]client.TokenSource, 20)
+	for i := range repos {
+		repos[i] = s.Source(server, server)
+		if tok, err := repos[i].Token(ctx); err != nil || tok != "access-0" {
+			t.Fatalf("repo %d: %q %v", i, tok, err)
+		}
+	}
+	for i, r := range repos {
+		if err := r.(client.Refresher).Refresh(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if tok, err := r.Token(ctx); err != nil || tok != "access-1" {
+			t.Fatalf("repo %d: %q %v", i, tok, err)
+		}
+	}
+	if is.n != 1 || is.refused != 0 {
+		t.Fatalf("renewals %d, refused %d", is.n, is.refused)
+	}
+	// A 401 for the new token renews again.
+	if err := repos[0].(client.Refresher).Refresh(ctx); err != nil || is.n != 2 {
+		t.Fatalf("%v, renewals %d", err, is.n)
+	}
+}
+
+// flaky is a store that can refuse writes or reads, or hang on both.
+type flaky struct {
+	secret.Store
+	noSet, noGet atomic.Bool
+	mu           sync.Mutex
+	hung, stuck  chan struct{}
+}
+
+// hang blocks every later use until its context ends or the returned func is
+// called. stuck receives when one blocks.
+func (f *flaky) hang() (stuck <-chan struct{}, unhang func()) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	h := make(chan struct{})
+	f.hung, f.stuck = h, make(chan struct{}, 1)
+	return f.stuck, func() { close(h) }
+}
+
+func (f *flaky) enter(ctx context.Context) error {
+	f.mu.Lock()
+	hung, stuck := f.hung, f.stuck
+	f.mu.Unlock()
+	if hung != nil {
+		select {
+		case stuck <- struct{}{}:
+		default:
+		}
+		select {
+		case <-hung:
+		case <-ctx.Done():
+		}
+	}
+	return ctx.Err()
+}
+
+func (f *flaky) Get(ctx context.Context, account string) (string, error) {
+	if err := f.enter(ctx); err != nil {
+		return "", err
+	}
+	if f.noGet.Load() {
+		return "", errors.New("store is locked")
+	}
+	return f.Store.Get(ctx, account)
+}
+
+func (f *flaky) Set(ctx context.Context, account, value string) error {
+	if err := f.enter(ctx); err != nil {
+		return err
+	}
+	if f.noSet.Load() {
+		return errors.New("store is full")
+	}
+	return f.Store.Set(ctx, account, value)
+}
+
+// droppedUnsaved returns sources after a Drop that could not save access-1,
+// which the issuer gave life seconds.
+func droppedUnsaved(t *testing.T, life int) (*Sources, *flaky, *issuer) {
+	t.Helper()
+	st, is := &flaky{Store: fileStore(t)}, newIssuer(t)
+	is.life = life
+	put(t, st, server, is.cred(0, -time.Hour))
+	st.noSet.Store(true)
+	s := sources(st, nil)
+	if tok := token(t, s); tok != "access-1" {
+		t.Fatalf("got %q", tok)
+	}
+	if err := s.Drop(context.Background(), server, server); err == nil {
+		t.Fatal("dropped")
+	}
+	return s, st, is
+}
+
+type answer struct {
+	tok string
+	err error
+}
+
+func ask(ctx context.Context, src client.TokenSource) <-chan answer {
+	ch := make(chan answer, 1)
+	go func() {
+		tok, err := src.Token(ctx)
+		ch <- answer{tok, err}
+	}()
+	return ch
+}
+
+// await returns ch's value; the limit only stops a test that would hang.
+func await[T any](t *testing.T, ch <-chan T) (v T) {
+	t.Helper()
+	select {
+	case v = <-ch:
+	case <-time.After(2 * time.Second):
+		t.Fatal("blocked")
+	}
+	return v
+}
+
+func ended() context.Context {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	return ctx
+}
+
+func TestLoginDroppedSharedHungStoreHandsOutTheHeldLogin(t *testing.T) {
+	s, st, is := droppedUnsaved(t, 3600)
+	stuck, unhang := st.hang()
+	defer unhang()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	src := s.Source(server, server)
+	trying := ask(ctx, src)
+	await(t, stuck)
+	for range 5 {
+		if a := await(t, ask(context.Background(), s.Source(server, server))); a.err != nil || a.tok != "access-1" {
+			t.Fatalf("got %q %v", a.tok, a.err)
+		}
+	}
+	// A 401 waits for the store: the held login is not an answer to it.
+	if err := src.(client.Refresher).Refresh(ended()); !errors.Is(err, context.Canceled) {
+		t.Errorf("refresh: %v", err)
+	}
+	dropped := make(chan error, 1)
+	go func() { dropped <- s.Drop(ended(), server, server) }()
+	if err := await(t, dropped); !errors.Is(err, context.Canceled) {
+		t.Errorf("drop: %v", err)
+	}
+	// The one that is trying gives up with its own context.
+	cancel()
+	await(t, trying)
+	if is.n != 1 {
+		t.Errorf("renewals %d", is.n)
+	}
+}
+
+// An expired held login is neither handed out nor renewed while the store
+// cannot be read, and a caller waiting for the read can give up.
+func TestLoginDroppedSharedExpiredLoginIsNotRenewedUnread(t *testing.T) {
+	s, st, is := droppedUnsaved(t, 10)
+	src := s.Source(server, server)
+	stuck, unhang := st.hang()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	trying := ask(ctx, src)
+	await(t, stuck)
+	if a := await(t, ask(ended(), src)); !errors.Is(a.err, context.Canceled) {
+		t.Errorf("waiting caller got %q %v", a.tok, a.err)
+	}
+	cancel()
+	if a := await(t, trying); a.err == nil {
+		t.Errorf("trying caller got %q", a.tok)
+	}
+	unhang()
+	st.noGet.Store(true)
+	if a := await(t, ask(context.Background(), src)); a.err == nil {
+		t.Errorf("got %q", a.tok)
+	}
+	if err := src.(client.Refresher).Refresh(context.Background()); err == nil {
+		t.Error("refreshed")
+	}
+	if is.n != 1 || is.refused != 0 {
+		t.Fatalf("renewals %d, refused %d", is.n, is.refused)
+	}
+	// Readable again and unchanged: it renews as before.
+	st.noGet.Store(false)
+	if a := await(t, ask(context.Background(), src)); a.err != nil || a.tok != "access-2" {
+		t.Fatalf("got %q %v", a.tok, a.err)
+	}
+}
+
+// Nothing is written while the store cannot be read, so the first read applies
+// the logout or the newer login.
+func TestLoginDroppedSharedStoreComesBack(t *testing.T) {
+	for name, want := range map[string]string{"after a logout": "", "after a new login": "access-7"} {
+		t.Run(name, func(t *testing.T) {
+			s, st, is := droppedUnsaved(t, 3600)
+			st.noGet.Store(true)
+			if want == "" {
+				if err := st.Delete(context.Background(), server); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				put(t, st.Store, server, is.cred(7, time.Hour))
+			}
+			st.noSet.Store(false)
+			if tok := token(t, s); tok != "access-1" {
+				t.Fatalf("unread got %q", tok)
+			}
+			if err := s.Flush(context.Background()); err == nil {
+				t.Error("saved over an unread store")
+			}
+			st.noGet.Store(false)
+			tok, err := s.Source(server, server).Token(context.Background())
+			if want == "" && !errors.Is(err, secret.ErrNotFound) || want != "" && (err != nil || tok != want) {
+				t.Fatalf("got %q %v", tok, err)
+			}
+			if is.n != 1 {
+				t.Errorf("renewals %d", is.n)
+			}
+		})
+	}
+}
+
+// Waiting for another caller's first read, or dropping during it, ends with
+// the context.
+func TestLoginSharedFirstReadWaitEndsWithTheContext(t *testing.T) {
+	st := &flaky{Store: fileStore(t)}
+	put(t, st, server, Credential{Kind: "bearer", Token: "tok"})
+	s := sources(st, nil)
+	stuck, unhang := st.hang()
+	first := ask(context.Background(), s.Source(server, server))
+	await(t, stuck)
+	if a := await(t, ask(ended(), s.Source(server, server))); !errors.Is(a.err, context.Canceled) {
+		t.Errorf("got %q %v", a.tok, a.err)
+	}
+	// The read in progress may be of the old login, so a Drop waits for it.
+	if err := s.Drop(ended(), server, server); !errors.Is(err, context.Canceled) {
+		t.Errorf("drop: %v", err)
+	}
+	unhang()
+	if a := await(t, first); a.tok != "tok" {
+		t.Errorf("got %q %v", a.tok, a.err)
 	}
 }

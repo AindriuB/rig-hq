@@ -140,10 +140,11 @@ type Sources struct {
 
 type sourceKey struct{ server, account string }
 
-// entry holds the source of one key; mu guards cur and is held while it is made.
+// entry holds the source of one key.
 type entry struct {
-	mu  sync.Mutex
-	cur *source
+	// making is a one-slot lock, held while the source is made.
+	making chan struct{}
+	cur    atomic.Pointer[source]
 }
 
 type source struct {
@@ -151,22 +152,29 @@ type source struct {
 	oidc   *oidcdev.Source // nil for a stored token
 	// dropped makes the source read through a freshly opened store.
 	dropped atomic.Bool
+	// try is a one-slot lock, held by the caller that tries the store after a
+	// Drop.
+	try chan struct{}
 }
 
-// forget lets go of old, unless a newer source has taken its place.
-func (e *entry) forget(old *source) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.cur == old {
-		e.cur = nil
+// lock takes a one-slot lock, or gives up when ctx ends first. A free one is
+// taken even if ctx has ended.
+func lock(ctx context.Context, slot chan struct{}) error {
+	select {
+	case slot <- struct{}{}:
+		return nil
+	default:
+	}
+	select {
+	case slot <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
-func (e *entry) current() *source {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.cur
-}
+// forget lets go of old, unless a newer source has taken its place.
+func (e *entry) forget(old *source) { e.cur.CompareAndSwap(old, nil) }
 
 // Source returns the shared source of server and account. It reads nothing
 // until a token is asked for, and it stays usable after a Drop.
@@ -184,14 +192,24 @@ func (s *Sources) Drop(ctx context.Context, server, account string) error {
 	if e == nil {
 		return nil
 	}
-	cur := e.current()
+	// A source being made may hold the old login: wait for it.
+	if err := lock(ctx, e.making); err != nil {
+		return err
+	}
+	cur := e.cur.Load()
+	<-e.making
 	if cur == nil {
 		return nil
 	}
 	// Set first, so that a renewal in progress sees it.
 	cur.dropped.Store(true)
 	if cur.oidc != nil {
-		if unsaved, err := cur.oidc.Retire(ctx); unsaved {
+		if err := lock(ctx, cur.try); err != nil {
+			return err
+		}
+		unsaved, err := cur.oidc.Retire(ctx)
+		<-cur.try
+		if unsaved {
 			return err
 		}
 	}
@@ -209,7 +227,7 @@ func (s *Sources) Flush(ctx context.Context) error {
 	s.mu.Unlock()
 	var errs []error
 	for _, e := range all {
-		if cur := e.current(); cur != nil && cur.oidc != nil {
+		if cur := e.cur.Load(); cur != nil && cur.oidc != nil {
 			errs = append(errs, cur.oidc.Flush(ctx))
 		}
 	}
@@ -218,14 +236,21 @@ func (s *Sources) Flush(ctx context.Context) error {
 
 // get returns the source of key, reading the store if there is none or the
 // dropped one has nothing left to save.
-func (s *Sources) get(ctx context.Context, key sourceKey) (client.TokenSource, error) {
+//
+// A dropped source with an unsaved renewal, by what the store then says:
+// unreadable, the held login is used while valid and never renewed or written;
+// no login or another kind, it is discarded; newer, that one is adopted;
+// unchanged, it is saved, or kept and renewed as before. One caller at a time
+// tries the store. With held set, the others get the held login while it is
+// valid; otherwise they wait. A source not dropped is unaffected.
+func (s *Sources) get(ctx context.Context, key sourceKey, held bool) (client.TokenSource, error) {
 	s.mu.Lock()
 	e := s.m[key]
 	if e == nil {
 		if s.m == nil {
 			s.m = map[sourceKey]*entry{}
 		}
-		e = &entry{}
+		e = &entry{making: make(chan struct{}, 1)}
 		s.m[key] = e
 	}
 	s.mu.Unlock()
@@ -239,7 +264,21 @@ func (s *Sources) get(ctx context.Context, key sourceKey) (client.TokenSource, e
 			return cur.tokens, nil
 		}
 		if cur.oidc != nil {
-			if unsaved, _ := cur.oidc.Retire(ctx); unsaved {
+			select {
+			case cur.try <- struct{}{}:
+			default:
+				if held {
+					if tok, ok := cur.oidc.Held(); ok {
+						return Static(tok), nil
+					}
+				}
+				if err := lock(ctx, cur.try); err != nil {
+					return nil, err
+				}
+			}
+			unsaved, _ := cur.oidc.Retire(ctx)
+			<-cur.try
+			if unsaved {
 				return cur.tokens, nil
 			}
 		}
@@ -250,10 +289,15 @@ func (s *Sources) get(ctx context.Context, key sourceKey) (client.TokenSource, e
 // make returns e's source, reading the store if there is none. A failure is
 // not kept.
 func (s *Sources) make(ctx context.Context, e *entry, key sourceKey) (*source, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.cur != nil {
-		return e.cur, nil
+	if cur := e.cur.Load(); cur != nil {
+		return cur, nil
+	}
+	if err := lock(ctx, e.making); err != nil {
+		return nil, err
+	}
+	defer func() { <-e.making }()
+	if cur := e.cur.Load(); cur != nil {
+		return cur, nil
 	}
 	st, err := s.Store(key.server)
 	if err != nil {
@@ -263,13 +307,13 @@ func (s *Sources) make(ctx context.Context, e *entry, key sourceKey) (*source, e
 	if err != nil {
 		return nil, err
 	}
-	cur := &source{}
+	cur := &source{try: make(chan struct{}, 1)}
 	if cred.Kind != "oidc" {
 		cur.tokens, _, err = TokenSource(st, key.account, cred, s.Options)
 		if err != nil {
 			return nil, err
 		}
-		e.cur = cur
+		e.cur.Store(cur)
 		return cur, nil
 	}
 	src := oidcSource(st, key.account, cred, s.Options, func() (secret.Store, error) {
@@ -288,15 +332,15 @@ func (s *Sources) make(ctx context.Context, e *entry, key sourceKey) (*source, e
 		return t, err
 	}
 	cur.tokens, cur.oidc = src, src
-	e.cur = cur
+	e.cur.Store(cur)
 	return cur, nil
 }
 
 // withSource runs use on the source of key, and again on a new one if a Drop
 // retired it in between.
-func (s *Sources) withSource(ctx context.Context, key sourceKey, use func(client.TokenSource) error) error {
+func (s *Sources) withSource(ctx context.Context, key sourceKey, held bool, use func(client.TokenSource) error) error {
 	for {
-		src, err := s.get(ctx, key)
+		src, err := s.get(ctx, key, held)
 		if err != nil {
 			return err
 		}
@@ -310,30 +354,41 @@ func (s *Sources) withSource(ctx context.Context, key sourceKey, use func(client
 type shared struct {
 	s   *Sources
 	key sourceKey
+	// last is the token last handed out, the one a 401 refused.
+	last atomic.Pointer[string]
 }
 
 // Token returns the access token, renewing it first when needed.
 func (h *shared) Token(ctx context.Context) (tok string, err error) {
-	err = h.s.withSource(ctx, h.key, func(src client.TokenSource) error {
+	err = h.s.withSource(ctx, h.key, true, func(src client.TokenSource) error {
 		tok, err = src.Token(ctx)
 		return err
 	})
+	if err == nil {
+		h.last.Store(&tok)
+	}
 	return tok, err
 }
 
 // Refresh renews the login after the server answered 401.
 func (h *shared) Refresh(ctx context.Context) error {
-	return h.s.withSource(ctx, h.key, func(src client.TokenSource) error { return refresh(ctx, src) })
+	var refused string
+	if last := h.last.Load(); last != nil {
+		refused = *last
+	}
+	return h.s.withSource(ctx, h.key, false, func(src client.TokenSource) error { return refresh(ctx, src, refused) })
 }
 
-// refresh renews src. A retired one needs no renewal: the next use reads the
+// refresh renews src, unless it has moved on from the refused token. A retired one needs no renewal: the next use reads the
 // store.
-func refresh(ctx context.Context, src client.TokenSource) error {
-	r, ok := src.(client.Refresher)
+func refresh(ctx context.Context, src client.TokenSource, refused string) error {
+	r, ok := src.(interface {
+		RefreshRefused(context.Context, string) error
+	})
 	if !ok {
 		return errors.New("a stored token cannot be refreshed")
 	}
-	if err := r.Refresh(ctx); !errors.Is(err, oidcdev.ErrRetired) {
+	if err := r.RefreshRefused(ctx, refused); !errors.Is(err, oidcdev.ErrRetired) {
 		return err
 	}
 	return nil

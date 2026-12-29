@@ -25,6 +25,7 @@ var errLockHeld = errors.New("oidcdev: another process holds the renewal lock")
 // are unsaved stops the source renewing. Unlike Flush, a save that fails keeps
 // the renewal lock and the background save.
 func (s *Source) Retire(ctx context.Context) (unsaved bool, err error) {
+	s.dropped.Store(true)
 	if err := s.lock(ctx); err != nil {
 		return true, err
 	}
@@ -112,6 +113,8 @@ func (s *Source) renewLocked(ctx context.Context) error {
 		return fmt.Errorf("oidcdev: read saved login: %w", ctx.Err())
 	case errors.Is(err, ErrLoginReplaced):
 		return err
+	case err != nil && s.dropped.Load():
+		return fmt.Errorf("oidcdev: read saved login: %w", err)
 	case err == nil && s.newer(stored):
 		s.adopt(stored)
 		if s.t.valid() {
