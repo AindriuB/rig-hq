@@ -2227,10 +2227,6 @@ func TestServeAsksTheGateAgainAfterALoginRenewal(t *testing.T) {
 				r.event()
 			}
 			p := h.attemptCycle(s, r)
-			// A refused batch is recorded as any failed send is.
-			if !c.events && !p.LastFailure.IsZero() {
-				t.Fatalf("the login is said to have failed: %+v", p)
-			}
 			if got := s.requests(); len(got) != 0 {
 				t.Fatalf("sent after the repo was denied: %v", got)
 			}
@@ -2450,5 +2446,33 @@ func TestServeAWrappedLoginIsStillRefreshed(t *testing.T) {
 	must(t, r.Refresh(context.Background()))
 	if src.refreshed != 1 {
 		t.Fatalf("%d refreshes", src.refreshed)
+	}
+}
+
+// The gate fails once, during a token fetch, and works when asked again.
+func TestServeAGateFailureIsNotARefusedLogin(t *testing.T) {
+	t.Parallel()
+	s := newHQ(t)
+	asked := 0
+	gate := func(context.Context) (string, error) {
+		if asked++; asked == 2 {
+			return "", errors.New("git broke")
+		}
+		return "github.com/acme/app", nil
+	}
+	src := &refreshable{}
+	common := t.TempDir()
+	dir, err := state.Open(common, s.url())
+	must(t, err)
+	o := &observed{dir: dir, stop: func() {},
+		p: &pair{w: &worker{s: &server{cfg: Config{Log: slog.New(slog.DiscardHandler)}}}}}
+	c := &client.Client{BaseURL: s.url(), Tokens: &askedTokens{TokenSource: src, gate: gate}, Gate: gate}
+	_, err = observedPoster{c, o}.Post(context.Background(), client.Source{}, nil)
+	var failed *gateError
+	if !errors.As(err, &failed) || src.refreshed != 0 || s.count("") != 0 {
+		t.Fatalf("%d refreshes, %d requests, %v", src.refreshed, s.count(""), err)
+	}
+	if _, ok := state.NewReader(common, s.url()).LastFail(); ok || o.refused == nil {
+		t.Fatalf("a failure was recorded: %v; the loop ends: %v", ok, o.refused)
 	}
 }

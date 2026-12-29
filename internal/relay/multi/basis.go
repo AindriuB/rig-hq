@@ -168,23 +168,30 @@ func (e *gateError) Unwrap() error { return e.err }
 type askedTokens struct {
 	client.TokenSource
 	gate func(context.Context) (string, error)
-	last string
+	last   string
+	failed error // why the last fetch gave nothing, when the gate was why
 }
 
 func (a *askedTokens) Token(ctx context.Context) (string, error) {
+	a.failed = nil
 	began := time.Now()
 	tok, err := a.TokenSource.Token(ctx)
 	if err != nil || tok == a.last && time.Since(began) < renewalWait {
 		return tok, err
 	}
 	if _, err := a.gate(ctx); err != nil {
-		return "", &gateError{err}
+		a.failed = &gateError{err}
+		return "", a.failed
 	}
 	a.last = tok
 	return tok, nil
 }
 
 func (a *askedTokens) Refresh(ctx context.Context) error {
+	// The client takes a failed fetch for a refused login.
+	if a.failed != nil {
+		return a.failed
+	}
 	r, ok := a.TokenSource.(client.Refresher)
 	if !ok {
 		return errors.New("this token cannot be refreshed")
