@@ -47,7 +47,7 @@ func launchdEntries(env install.Env) ([]entry, error) {
 		}
 		if err != nil {
 			if bytes.Contains(data, []byte(binary)) || namesBinary(path) {
-				e.unreadable = namesRig
+				e.names = true
 				out = append(out, e)
 			}
 			continue
@@ -130,10 +130,13 @@ func launchdEntry(d map[string]any, e *entry) error {
 	if err != nil {
 		return err
 	}
+	renamed := false
 	if p, ok := d["Program"].(string); ok {
 		if len(argv) == 0 {
 			argv = []string{p}
 		} else {
+			// argv[0] is then only the name the program is given.
+			renamed = filepath.Base(p) != binary && strings.Contains(argv[0], binary)
 			argv[0] = p
 		}
 	}
@@ -148,6 +151,7 @@ func launchdEntry(d map[string]any, e *entry) error {
 			e.env[k], _ = v.(string)
 		}
 	}
+	e.names = renamed || e.byVariable(argv)
 	e.scheduled = d["StartInterval"] != nil || d["StartCalendarInterval"] != nil
 	return nil
 }

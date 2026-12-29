@@ -203,7 +203,7 @@ func TestOldServiceFoundByItsCommand(t *testing.T) {
 			want[b.put(t, svc{name: "second", argv: []string{"rig-relay", "run", "--repo=/src/two", "-server", "https://other.example"}})] = "/src/two"
 
 			b.put(t, svc{name: "backup", argv: []string{"/usr/bin/rsync", "run", "--repo", "/src/app"}})
-			b.put(t, svc{name: "tail", argv: []string{"/usr/bin/tail", "-f", "/var/log/rig-relay/x.log"}})
+			b.put(t, svc{name: "tail", argv: []string{"/usr/bin/tail", "-f", "/var/log/relay/x.log"}})
 			b.put(t, svc{name: "io.github.aindriub.rig-relay.machine", argv: []string{"/opt/bin/rig-relay", "serve", "--rig", "/opt/bin/rig"}})
 			write(t, filepath.Join(b.dir(), "notes.txt"), "rig-relay run", 0o644)
 

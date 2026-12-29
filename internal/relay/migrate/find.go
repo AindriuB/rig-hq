@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -36,12 +37,18 @@ type entry struct {
 	timers      []string
 	timerFiles  []string
 	installable bool
-	unreadable  string // set when the file names rig-relay but cannot be read or parsed
-	scheduled   bool
+	// names is set when the file names rig-relay where it cannot be followed, so
+	// that it is returned even with no command to read.
+	names     bool
+	scheduled bool
 }
 
 // Find reads the services of goos ("darwin" or "linux"). chosen is the login
 // store machine.json already holds for each server.
+//
+// Known limit: a script that is neither executable nor named like one is opened
+// only straight after the name of a shell or interpreter. After options, "." or
+// "source" it is not, so a relay that only it starts is not found.
 func Find(ctx context.Context, goos string, env install.Env, chosen map[string]machine.Store) ([]Service, error) {
 	var entries []entry
 	var err error
@@ -83,20 +90,21 @@ func Find(ctx context.Context, goos string, env install.Env, chosen map[string]m
 // describe turns an entry into a service; ok is false when it is not one.
 func describe(ctx context.Context, goos string, env install.Env, e entry) (Service, bool) {
 	s := Service{File: e.file, Name: e.name, Timers: e.timers, TimerFiles: e.timerFiles, installable: e.installable}
-	if e.unreadable != "" {
-		s.Problems, s.Partial = []string{e.unreadable}, true
-		return s, true
-	}
 	var runs []invocation
 	found, partial := false, e.hidden
+	logins := loginFolders(goos, env, e.env)
 	for _, argv := range e.argvs {
-		r, ok := command(argv, e.wd)
+		r, ok := command(argv, e.wd, logins)
 		runs, found = append(runs, r...), found || ok
 		// A wrapper is read as text, not run, so it is never read in full.
 		partial = partial || ok && (len(r) == 0 || r[0].wrapped)
 	}
 	if !found {
-		return Service{}, false
+		if !e.names {
+			return Service{}, false
+		}
+		s.Problems, s.Partial = []string{namesRig}, true
+		return s, true
 	}
 	first := invocation{wrapped: true}
 	if len(runs) > 0 {
@@ -306,6 +314,37 @@ func configDir(goos string, env install.Env, own map[string]string) string {
 		return filepath.Join(h, "Library", "Application Support", "rig-relay")
 	}
 	return filepath.Join(h, ".config", "rig-relay")
+}
+
+// loginFolders is where rig-relay keeps logins and keys, for a service whose
+// own variables are own and for this process. No script is opened in them.
+func loginFolders(goos string, env install.Env, own map[string]string) (out []string) {
+	// The Linux keychain's lock ignores XDG_CONFIG_HOME.
+	noXDG := maps.Clone(own)
+	if noXDG == nil {
+		noXDG = map[string]string{}
+	}
+	noXDG["XDG_CONFIG_HOME"] = ""
+	out = []string{configDir(goos, env, own), configDir(goos, env, noXDG)}
+	if p, err := relayconf.DefaultPath(); err == nil {
+		out = append(out, filepath.Dir(p))
+	}
+	return out
+}
+
+// byVariable says that argv may leave what it runs to a variable, and that one
+// of the service's variables names rig-relay.
+func (e *entry) byVariable(argv []string) bool {
+	if len(argv) == 0 || filepath.Base(argv[0]) == binary ||
+		!slices.ContainsFunc(argv, func(w string) bool { return strings.Contains(w, "$") }) {
+		return false
+	}
+	for _, v := range e.env {
+		if strings.Contains(v, binary) {
+			return true
+		}
+	}
+	return false
 }
 
 // canonical resolves the symlinks of the longest existing part of p.

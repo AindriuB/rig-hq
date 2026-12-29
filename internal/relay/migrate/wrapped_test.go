@@ -226,7 +226,7 @@ func TestOldServiceWorkingFolder(t *testing.T) {
 		}
 		creds := filepath.Join(b.home, "sub", "creds")
 		write(t, creds, "rig-relay\n", 0o755)
-		write(t, filepath.Join(b.home, "w"), "rig-relay run --repo /src/a\n", 0o644)
+		write(t, filepath.Join(b.home, "w.sh"), "rig-relay run --repo /src/a\n", 0o644)
 		write(t, filepath.Join(b.home, "rig-relay"), "#!/bin/sh\n", 0o755)
 		t.Run(goos+" relative in a text", func(t *testing.T) {
 			os.RemoveAll(b.dir())
@@ -239,7 +239,7 @@ func TestOldServiceWorkingFolder(t *testing.T) {
 		})
 		t.Run(goos+" a long option", func(t *testing.T) {
 			os.RemoveAll(b.dir())
-			b.put(t, svc{name: "x", argv: []string{"/bin/bash", "--norc", "w"}, extra: extra})
+			b.put(t, svc{name: "x", argv: []string{"/bin/bash", "--norc", "w.sh"}, extra: extra})
 			if s := b.one(t); !slices.Equal(s.Pairs, pairs("/src/a", "")) {
 				t.Errorf("%v", s.Pairs)
 			}

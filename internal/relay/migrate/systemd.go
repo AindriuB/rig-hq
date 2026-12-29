@@ -42,11 +42,11 @@ func systemdEntries(env install.Env) ([]entry, error) {
 		var u unitFile
 		if err == nil {
 			u = parseUnit(string(data))
-			err = serviceEntry(u, h, &e)
+			err = serviceEntry(u, env, h, &e)
 		}
 		if err != nil {
 			if bytes.Contains(data, []byte(binary)) || namesBinary(path) {
-				e.unreadable = namesRig
+				e.names = true
 				out = append(out, e)
 			}
 			continue
@@ -168,7 +168,8 @@ func (u unitFile) last(section, key string) string {
 func parseUnit(text string) unitFile {
 	var out unitFile
 	section, pending := "", ""
-	for _, line := range strings.Split(text, "\n") {
+	// systemd passes over a byte order mark.
+	for _, line := range strings.Split(strings.TrimPrefix(text, "\ufeff"), "\n") {
 		line = strings.TrimSpace(line)
 		if strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
 			continue
@@ -263,7 +264,7 @@ func specifiers(w, home string) (out string, known bool) {
 }
 
 // serviceEntry reads [Service] into e. An error means the file cannot be parsed.
-func serviceEntry(u unitFile, home string, e *entry) error {
+func serviceEntry(u unitFile, env install.Env, home string, e *entry) error {
 	// starts are the commands of ExecStart; others, by key, those of the other
 	// Exec lines.
 	var starts [][]string
@@ -286,25 +287,33 @@ func serviceEntry(u unitFile, home string, e *entry) error {
 		}
 		return out
 	}
-	// split reads the commands of one Exec line.
-	split := func(value string) (commands [][]string, err error) {
+	// split reads the commands of one Exec line. renamed means "@" runs a program
+	// of another name under the name rig-relay.
+	split := func(value string) (commands [][]string, renamed bool, err error) {
 		words, quoted, err := unitWords(value)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		var argv []string
+		named := false // the next word is only the name the program is given
 		for i, w := range words {
 			mark := ""
 			if w == ";" && !quoted[i] {
-				commands, argv = append(commands, argv), nil
+				commands, argv, named = append(commands, argv), nil, false
+				continue
+			}
+			if named {
+				named = false
+				renamed = renamed || filepath.Base(argv[0]) != binary && strings.Contains(w, binary)
 				continue
 			}
 			if len(argv) == 0 {
-				w = strings.TrimLeft(w, "-+!")
-				if strings.HasPrefix(w, "@") || strings.HasPrefix(w, ":") {
+				bare := strings.TrimLeft(w, "-+!@:|")
+				prefix := w[:len(w)-len(bare)]
+				if strings.ContainsAny(prefix, "@:|") {
 					problem("its ExecStart has a prefix that is not read")
-					w = strings.TrimLeft(w, "@:-+!")
 				}
+				w, named = bare, strings.Contains(prefix, "@")
 			} else {
 				// systemd takes $$ for $ and expands any other use of it.
 				if strings.Contains(strings.ReplaceAll(w, "$$", ""), "$") {
@@ -318,7 +327,7 @@ func serviceEntry(u unitFile, home string, e *entry) error {
 			}
 			argv = append(argv, expand(w)+mark)
 		}
-		return append(commands, argv), nil
+		return append(commands, argv), renamed, nil
 	}
 	for _, s := range u {
 		if s.section == "Install" && (s.key == "WantedBy" || s.key == "RequiredBy") && s.value != "" {
@@ -331,6 +340,8 @@ func serviceEntry(u unitFile, home string, e *entry) error {
 		case "EnvironmentFile":
 			if s.value != "" {
 				unread("it has an EnvironmentFile")
+				// byVariable: a file so named may set what is run.
+				e.env["EnvironmentFile"] = expand(s.value)
 			}
 		case "WorkingDirectory":
 			wd := expand(strings.TrimPrefix(s.value, "-"))
@@ -356,9 +367,12 @@ func serviceEntry(u unitFile, home string, e *entry) error {
 				starts = nil
 				continue
 			}
-			commands, err := split(s.value)
+			commands, renamed, err := split(s.value)
 			if err != nil {
 				return err
+			}
+			if renamed {
+				e.names, e.hidden = true, true
 			}
 			starts = append(starts, commands...)
 		default:
@@ -372,8 +386,12 @@ func serviceEntry(u unitFile, home string, e *entry) error {
 		}
 	}
 	// The commands that run rig-relay, if any, decide what the unit is.
+	logins := loginFolders("linux", env, e.env)
 	for _, argv := range starts {
-		if _, ok := command(argv, e.wd); ok {
+		if e.byVariable(argv) {
+			e.names, e.hidden = true, true
+		}
+		if _, ok := command(argv, e.wd, logins); ok {
 			e.argvs = append(e.argvs, argv)
 		}
 	}
@@ -383,18 +401,19 @@ func serviceEntry(u unitFile, home string, e *entry) error {
 	for _, key := range slices.Sorted(maps.Keys(others)) {
 		for _, value := range others[key] {
 			problems, hidden := slices.Clone(e.problems), e.hidden
-			commands, err := split(value)
+			commands, renamed, err := split(value)
 			found := false
 			for _, argv := range commands {
-				if _, ok := command(argv, e.wd); ok {
+				renamed = renamed || e.byVariable(argv)
+				if _, ok := command(argv, e.wd, logins); ok {
 					e.argvs, found = append(e.argvs, argv), true
 				}
 			}
 			if !found {
 				e.problems, e.hidden = problems, hidden
 			}
-			if err != nil && strings.Contains(value, binary) {
-				found, e.hidden = true, true
+			if renamed || err != nil && strings.Contains(value, binary) {
+				found, e.hidden, e.names = true, true, true
 			}
 			several = several || found
 		}
