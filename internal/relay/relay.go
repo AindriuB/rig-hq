@@ -45,6 +45,8 @@ type timeRecorder interface {
 const (
 	minBackoff = time.Second
 	maxBackoff = 60 * time.Second
+	// sendLimit bounds one send of checks or review heads.
+	sendLimit = 10 * time.Second
 )
 
 // Loop is one relay: Run drives it until stopped, or after one committed cycle
@@ -72,9 +74,18 @@ type Loop struct {
 	// Nil means a real timer.
 	Wait func(ctx context.Context, d time.Duration) error
 
+	// Shared, when two Loops for one repo are given the same one, makes one
+	// check serve both. It needs Stamps.
+	Shared *SharedCheck
+
 	watch
 	gaps map[gapKey]bool
+	err  error
 }
+
+// Err is why Run returned 1: a *client.Error when a request was held or
+// refused, any other error for a local fault.
+func (l *Loop) Err() error { return l.err }
 
 type gapKey struct {
 	task     string
@@ -111,9 +122,10 @@ func (l *Loop) Run(ctx context.Context) int {
 		l.Log = slog.New(slog.DiscardHandler)
 	}
 	l.gaps = map[gapKey]bool{}
+	l.err = nil
 	if l.FromStart {
 		if err := l.State.Reset(); err != nil {
-			l.Log.Error("reset cursor", "err", err)
+			l.fault("reset cursor", err)
 			return 1
 		}
 	}
@@ -140,6 +152,9 @@ func (l *Loop) Run(ctx context.Context) int {
 			continue
 		case committed:
 			l.report(ctx, st)
+			if l.err != nil {
+				return 1
+			}
 			backoff = minBackoff
 		}
 		if l.Once {
@@ -149,6 +164,12 @@ func (l *Loop) Run(ctx context.Context) int {
 			return 0
 		}
 	}
+}
+
+// fault records a local failure as the reason Run returns 1.
+func (l *Loop) fault(msg string, err error) {
+	l.err = fmt.Errorf("%s: %w", msg, err)
+	l.Log.Error(msg, "err", err)
 }
 
 // pending is the batch under construction and the ids it holds.
@@ -162,7 +183,7 @@ type pending struct {
 func (l *Loop) cycle(ctx context.Context) outcome {
 	scratch, fromStart, err := l.State.Begin()
 	if err != nil {
-		l.Log.Error("begin cycle", "err", err)
+		l.fault("begin cycle", err)
 		return fatal
 	}
 	fail := func(o outcome) outcome {
@@ -171,43 +192,10 @@ func (l *Loop) cycle(ctx context.Context) outcome {
 		}
 		return o
 	}
-	p := &pending{b: client.NewBatch(l.Source, l.MaxEvents, l.MaxBytes)}
-	var bad outcome = committed // set when a post ends the cycle
+	// Nothing is sent while rig runs: it holds a slot that other repos wait for.
+	var scanned []source.Item
 	serr := l.Scanner.Scan(ctx, scratch, fromStart, func(it source.Item) error {
-		ci := client.Item{Task: it.Task, Event: it.Event}
-		if err := p.b.Check(ci); err != nil {
-			// The definition shrinks the room for one event. An event that
-			// fits only without it goes alone in a bare batch.
-			bare := l.Source
-			bare.Definition = nil
-			bb := client.NewBatch(bare, l.MaxEvents, l.MaxBytes)
-			if len(l.Source.Definition) == 0 || bb.Check(ci) != nil {
-				l.Log.Error("event too large to send", "event", it.EventID, "err", err)
-				bad = fatal
-				return err
-			}
-			if o := l.flush(ctx, p, l.Source); o != committed {
-				bad = o
-				return errEnd
-			}
-			l.Log.Warn("sending event without the workflow definition", "event", it.EventID, "definition", "none",
-				"reason", fmt.Sprintf("event does not fit a batch with the %d-byte definition within max bytes %d", len(l.Source.Definition), l.MaxBytes))
-			bb.Add(ci)
-			bp := &pending{b: bb, ids: []string{it.EventID}}
-			if o := l.flush(ctx, bp, bare); o != committed {
-				bad = o
-				return errEnd
-			}
-			return nil
-		}
-		if !p.b.Fits(ci) {
-			if o := l.flush(ctx, p, l.Source); o != committed {
-				bad = o
-				return errEnd
-			}
-		}
-		p.b.Add(ci)
-		p.ids = append(p.ids, it.EventID)
+		scanned = append(scanned, it)
 		return nil
 	})
 	// A cancelled context decides the outcome whatever shape the scan error
@@ -215,8 +203,11 @@ func (l *Loop) cycle(ctx context.Context) outcome {
 	if ctx.Err() != nil {
 		return fail(stopped)
 	}
-	if bad != committed {
-		return fail(bad)
+	p := &pending{b: client.NewBatch(l.Source, l.MaxEvents, l.MaxBytes)}
+	for _, it := range scanned {
+		if o := l.add(ctx, p, it); o != committed {
+			return fail(o)
+		}
 	}
 	if serr != nil {
 		l.Log.Error("scan failed; will retry", "err", serr)
@@ -226,13 +217,43 @@ func (l *Loop) cycle(ctx context.Context) outcome {
 		return fail(o)
 	}
 	if err := l.State.Commit(); err != nil {
-		l.Log.Error("commit cursor", "err", err)
+		l.fault("commit cursor", err)
 		return fail(fatal)
 	}
 	return committed
 }
 
-var errEnd = errors.New("relay: cycle ended")
+// add puts one item in the batch, sending full batches on the way.
+func (l *Loop) add(ctx context.Context, p *pending, it source.Item) outcome {
+	ci := client.Item{Task: it.Task, Event: it.Event}
+	if err := p.b.Check(ci); err != nil {
+		// The definition shrinks the room for one event. An event that
+		// fits only without it goes alone in a bare batch.
+		bare := l.Source
+		bare.Definition = nil
+		bb := client.NewBatch(bare, l.MaxEvents, l.MaxBytes)
+		if len(l.Source.Definition) == 0 || bb.Check(ci) != nil {
+			l.err = fmt.Errorf("event %s too large to send: %w", it.EventID, err)
+			l.Log.Error("event too large to send", "event", it.EventID, "err", err)
+			return fatal
+		}
+		if o := l.flush(ctx, p, l.Source); o != committed {
+			return o
+		}
+		l.Log.Warn("sending event without the workflow definition", "event", it.EventID, "definition", "none",
+			"reason", fmt.Sprintf("event does not fit a batch with the %d-byte definition within max bytes %d", len(l.Source.Definition), l.MaxBytes))
+		bb.Add(ci)
+		return l.flush(ctx, &pending{b: bb, ids: []string{it.EventID}}, bare)
+	}
+	if !p.b.Fits(ci) {
+		if o := l.flush(ctx, p, l.Source); o != committed {
+			return o
+		}
+	}
+	p.b.Add(ci)
+	p.ids = append(p.ids, it.EventID)
+	return committed
+}
 
 // flush posts the batch (if any) until it is acknowledged or fails for good.
 func (l *Loop) flush(ctx context.Context, p *pending, src client.Source) outcome {
@@ -272,13 +293,37 @@ func (l *Loop) flush(ctx context.Context, p *pending, src client.Source) outcome
 				backoff = maxBackoff
 			}
 		case client.Unauthorized:
+			l.err = ce
 			l.Log.Error("token refused; run rig-relay login", "err", ce)
 			return fatal
+		case client.Held, client.Forbidden:
+			l.ends(ce)
+			return fatal
 		default:
+			l.err = ce
 			l.logRejected(ce, p.ids)
 			return fatal
 		}
 	}
+}
+
+// ends reports whether err stops the loop whatever was being sent: the gate
+// held it, or the server refused this login access to the repo.
+func (l *Loop) ends(err error) bool {
+	var ce *client.Error
+	if !errors.As(err, &ce) {
+		return false
+	}
+	switch ce.Class {
+	case client.Held:
+		l.Log.Error("repo held; nothing sent", "err", ce, "cause", ce.Cause)
+	case client.Forbidden:
+		l.Log.Error("access to this repo refused; ask on HQ for access to it", "err", ce)
+	default:
+		return false
+	}
+	l.err = ce
+	return true
 }
 
 // record stamps last_ack or last_fail; a write error is logged, never fatal.
@@ -329,8 +374,6 @@ func (l *Loop) reportHeads(ctx context.Context) {
 		return
 	}
 	l.nextObservation = time.Now().Add(30 * time.Second)
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
 	heads, err := l.ReviewHeads(ctx)
 	if err != nil {
 		l.Log.Warn("review head scan failed")
@@ -340,13 +383,17 @@ func (l *Loop) reportHeads(ctx context.Context) {
 }
 
 func (l *Loop) sendHeads(ctx context.Context, heads []reviewhead.Observation) {
+	ctx, cancel := context.WithTimeout(ctx, sendLimit)
+	defer cancel()
 	src := l.Source
 	src.Definition = nil
 	for len(heads) > 0 {
 		n := min(len(heads), reviewhead.BatchSize)
 		src.ReviewHeads = heads[:n]
 		if _, err := l.Poster.Post(ctx, src, nil); err != nil {
-			l.Log.Warn("review head report failed")
+			if !l.ends(err) {
+				l.Log.Warn("review head report failed")
+			}
 			return
 		}
 		heads = heads[n:]
@@ -362,8 +409,6 @@ func (l *Loop) reportWorkflow(ctx context.Context) {
 		every = 30 * time.Second
 	}
 	l.nextCheck = time.Now().Add(every)
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
 	checks, err := l.WorkflowChecks(ctx)
 	if err != nil {
 		l.Log.Warn("workflow check failed")
@@ -373,12 +418,17 @@ func (l *Loop) reportWorkflow(ctx context.Context) {
 }
 
 func (l *Loop) sendChecks(ctx context.Context, checks []workflowcheck.Observation) {
+	ctx, cancel := context.WithTimeout(ctx, sendLimit)
+	defer cancel()
 	src := l.Source
 	src.Definition = nil
 	for len(checks) > 0 {
 		n := min(len(checks), workflowcheck.BatchSize)
 		src.WorkflowChecks = checks[:n]
 		if _, err := l.Poster.Post(ctx, src, nil); err != nil {
+			if l.ends(err) {
+				return
+			}
 			attrs := []any{"err", err}
 			if cause := errors.Unwrap(err); cause != nil {
 				attrs = append(attrs, "cause", cause)

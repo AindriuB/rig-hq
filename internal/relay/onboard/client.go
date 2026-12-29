@@ -24,6 +24,9 @@ import (
 // ErrUnreachable marks a transport failure: no answer from HQ.
 var ErrUnreachable = errors.New("HQ unreachable")
 
+// ErrHeld means the gate refused the call: no token was fetched, nothing sent.
+var ErrHeld = errors.New("held by the gate")
+
 // credentialError is a failed token fetch. Its text is scrubbed; Unwrap keeps
 // the cause for errors.Is and errors.As.
 type credentialError struct {
@@ -77,6 +80,9 @@ type Client struct {
 	Server string
 	HTTP   *http.Client
 	Token  func(ctx context.Context) (string, error)
+	// Gate is asked before each call that names a repo or a team, and before
+	// its token fetch. The repo key it returns is sent in place of the caller's.
+	Gate func(ctx context.Context) (repoKey string, err error)
 }
 
 // Redeemed is the result of redeeming an invite code.
@@ -176,6 +182,12 @@ func (c *Client) do(ctx context.Context, method, path string, body any, auth boo
 	if hc == nil {
 		hc = http.DefaultClient
 	}
+	if c.Gate != nil {
+		// A redirect would be a request the gate was not asked about.
+		direct := *hc
+		direct.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		hc = &direct
+	}
 	resp, err := hc.Do(req)
 	if err != nil {
 		return 0, fmt.Errorf("%w: %s", ErrUnreachable, scrub(err.Error(), secrets...))
@@ -202,6 +214,18 @@ func (c *Client) do(ctx context.Context, method, path string, body any, auth boo
 	return resp.StatusCode, nil
 }
 
+// gated asks the gate, if any, and returns the repo key to send.
+func (c *Client) gated(ctx context.Context, repo string) (string, error) {
+	if c.Gate == nil {
+		return repo, nil
+	}
+	key, err := c.Gate(ctx)
+	if err != nil {
+		return "", fmt.Errorf("%w: %w", ErrHeld, err)
+	}
+	return key, nil
+}
+
 // Redeem exchanges an invite code for a developer token. It sends no bearer.
 func (c *Client) Redeem(ctx context.Context, code string) (Redeemed, error) {
 	var r struct {
@@ -221,6 +245,10 @@ func (c *Client) Redeem(ctx context.Context, code string) (Redeemed, error) {
 func (c *Client) Me(ctx context.Context, repo string) (Me, error) {
 	path := "/v1/me"
 	if repo != "" {
+		repo, err := c.gated(ctx, repo)
+		if err != nil {
+			return Me{}, err
+		}
 		path += "?repo=" + url.QueryEscape(repo)
 	}
 	var r struct {
@@ -264,11 +292,18 @@ func (c *Client) outcome(ctx context.Context, path string, body any) (Outcome, e
 
 // Register files a repo registration for team.
 func (c *Client) Register(ctx context.Context, team, repo string) (Outcome, error) {
+	repo, err := c.gated(ctx, repo)
+	if err != nil {
+		return Outcome{}, err
+	}
 	return c.outcome(ctx, "/v1/repo-registrations", map[string]string{"repo": repo, "team": team})
 }
 
 // Join files a join request for team.
 func (c *Client) Join(ctx context.Context, team string) (Outcome, error) {
+	if _, err := c.gated(ctx, ""); err != nil {
+		return Outcome{}, err
+	}
 	return c.outcome(ctx, "/v1/join-requests", map[string]string{"team": team})
 }
 
@@ -278,6 +313,10 @@ func (c *Client) MintServiceToken(ctx context.Context, repo, cloneID string) (Se
 		ID        string    `json:"id"`
 		Token     string    `json:"token"`
 		ExpiresAt time.Time `json:"expires_at"`
+	}
+	repo, err := c.gated(ctx, repo)
+	if err != nil {
+		return ServiceToken{}, err
 	}
 	if _, err := c.do(ctx, http.MethodPost, "/v1/relay-tokens", map[string]string{"repo": repo, "clone_id": cloneID}, true, &r); err != nil {
 		return ServiceToken{}, err

@@ -23,6 +23,9 @@ import (
 	"github.com/AindriuB/rig-hq/internal/workflowdef"
 )
 
+// defaultLimit stops a git or rig run other than a scan.
+const defaultLimit = 10 * time.Second
+
 // ErrFormat marks an event line whose format is not 1.
 var ErrFormat = errors.New("unsupported rig events line format")
 
@@ -42,6 +45,11 @@ type Runner struct {
 	Remote string    // the git remote for the repo key; "" means origin
 	// IdleLimit is how long a scan's rig may print nothing; 0 means 60 s.
 	IdleLimit time.Duration
+	// Slots, if set, is taken by every rig run; git runs take none.
+	Slots *Slots
+	// Limit stops a git or rig run other than a scan; 0 means 10 s. A rig
+	// run's time starts when it has its slot.
+	Limit time.Duration
 }
 
 func (r Runner) bin() string {
@@ -129,6 +137,11 @@ func (r Runner) Scan(ctx context.Context, cursorFile string, fromStart bool, fn 
 	if fromStart {
 		args = append(args, "--from-start")
 	}
+	release, err := r.Slots.acquire(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, r.bin(), args...)
@@ -222,7 +235,7 @@ func (r Runner) Workflow(ctx context.Context) (name string, version int, definit
 
 // WorkflowRead is Workflow with the path of the workflow file.
 func (r Runner) WorkflowRead(ctx context.Context) (WorkflowInfo, error) {
-	out, err := r.run(ctx, r.bin(), "workflow", "show", "--json", "--repo", r.Repo)
+	out, _, err := r.rig(ctx, "workflow", "show", "--json", "--repo", r.Repo)
 	if err != nil {
 		return WorkflowInfo{}, err
 	}
@@ -305,7 +318,7 @@ func (r Runner) RepoKey(ctx context.Context) (string, error) {
 	}
 	out, err := r.run(ctx, "git", "-C", r.Repo, "remote", "get-url", name)
 	if err != nil {
-		return "", fmt.Errorf("%s remote: %w", name, err)
+		return "", fmt.Errorf("%s remote: %w", redactURL(name), err)
 	}
 	return RepoKey(string(out))
 }
@@ -325,6 +338,10 @@ func ResolveRemote(ctx context.Context, repo, explicit string) (string, error) {
 		return "", err
 	}
 	names := strings.Fields(string(out))
+	shown := make([]string, len(names))
+	for i, n := range names {
+		shown[i] = redactURL(n)
+	}
 	has := func(n string) bool {
 		for _, x := range names {
 			if x == n {
@@ -336,7 +353,7 @@ func ResolveRemote(ctx context.Context, repo, explicit string) (string, error) {
 	switch {
 	case explicit != "":
 		if !has(explicit) {
-			return "", fmt.Errorf("--remote %q is not a remote of this clone (remotes: %s)", explicit, strings.Join(names, ", "))
+			return "", fmt.Errorf("--remote %q is not a remote of this clone (remotes: %s)", redactURL(explicit), strings.Join(shown, ", "))
 		}
 		return explicit, nil
 	case has("origin"):
@@ -344,7 +361,7 @@ func ResolveRemote(ctx context.Context, repo, explicit string) (string, error) {
 	case len(names) == 0:
 		return "", ErrNoRemote
 	}
-	return "", fmt.Errorf("%w (remotes: %s)", ErrAmbiguousRemote, strings.Join(names, ", "))
+	return "", fmt.Errorf("%w (remotes: %s)", ErrAmbiguousRemote, strings.Join(shown, ", "))
 }
 
 // CommonDir returns the absolute git common directory of the clone.
@@ -356,7 +373,25 @@ func (r Runner) CommonDir(ctx context.Context) (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
+// rig runs one rig command in a slot; at is when it got the slot.
+func (r Runner) rig(ctx context.Context, args ...string) (out []byte, at time.Time, err error) {
+	release, err := r.Slots.acquire(ctx)
+	if err != nil {
+		return nil, at, err
+	}
+	defer release()
+	at = time.Now().UTC()
+	out, err = r.run(ctx, r.bin(), args...)
+	return out, at, err
+}
+
 func (r Runner) run(ctx context.Context, name string, args ...string) ([]byte, error) {
+	limit := r.Limit
+	if limit == 0 {
+		limit = defaultLimit
+	}
+	ctx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.WaitDelay = time.Second // as in Scan, so a child holding the pipes cannot outlast ctx
 	var stderr bytes.Buffer
@@ -368,7 +403,7 @@ func (r Runner) run(ctx context.Context, name string, args ...string) ([]byte, e
 	// As in Scan: a command that exited 0 did not fail because a child of it holds the pipes.
 	if err != nil &&
 		!(errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState != nil && cmd.ProcessState.Success()) {
-		if l := strings.TrimSpace(stderr.String()); l != "" {
+		if l := redactText(strings.TrimSpace(stderr.String())); l != "" {
 			return nil, fmt.Errorf("%s %s: %v: %s", name, args[0], err, l)
 		}
 		return nil, fmt.Errorf("%s %s: %w", name, args[0], err)
@@ -381,10 +416,16 @@ func (r Runner) run(ctx context.Context, name string, args ...string) ([]byte, e
 func RepoKey(remote string) (string, error) {
 	remote = strings.TrimSpace(remote)
 	var host, path string
-	if strings.Contains(remote, "://") {
+	if _, rest, ok := strings.Cut(remote, "://"); ok {
+		// As rig: a password stands before an '@', so one after the host means
+		// the URL was cut inside it, at an unencoded '/', '?' or '#'.
+		if i := strings.IndexAny(rest, "/?#"); i >= 0 && strings.Contains(rest[i:], "@") {
+			return "", fmt.Errorf("remote %q has no repo key: it names no host and path", redactURL(remote))
+		}
 		u, err := url.Parse(remote)
 		if err != nil {
-			return "", fmt.Errorf("repo key of %q: %w", remote, err)
+			// url's own error quotes the URL, password included.
+			return "", fmt.Errorf("remote %q has no repo key: not a valid URL", redactURL(remote))
 		}
 		host, path = u.Hostname(), u.Path
 	} else {
@@ -400,8 +441,9 @@ func RepoKey(remote string) (string, error) {
 	}
 	path = strings.TrimSuffix(strings.Trim(path, "/"), ".git")
 	path = strings.Trim(path, "/")
-	if host == "" || path == "" {
-		return "", fmt.Errorf("remote %q has no repo key: it names no host and path", remote)
+	// An '@' left in the path is the rest of a password with an unencoded '/'.
+	if host == "" || path == "" || strings.Contains(path, "@") {
+		return "", fmt.Errorf("remote %q has no repo key: it names no host and path", redactURL(remote))
 	}
 	return strings.ToLower(host) + "/" + path, nil
 }
@@ -409,8 +451,7 @@ func RepoKey(remote string) (string, error) {
 // ReviewHeads sends only request fingerprints and local branch tips. Rig
 // resolves the configured task branch even when another branch is checked out.
 func (r Runner) ReviewHeads(ctx context.Context) ([]reviewhead.Observation, error) {
-	at := time.Now().UTC()
-	raw, err := r.run(ctx, r.bin(), "task", "list", "--all", "--format", "json", "--repo", r.Repo)
+	raw, at, err := r.rig(ctx, "task", "list", "--all", "--format", "json", "--repo", r.Repo)
 	if err != nil {
 		return nil, err
 	}
@@ -446,8 +487,7 @@ func parseReviewHeads(raw []byte, at time.Time) ([]reviewhead.Observation, error
 // WorkflowChecks uses Rig's side-effect-free check. The relay never runs
 // workflow commands or forwards their arguments.
 func (r Runner) WorkflowChecks(ctx context.Context) ([]workflowcheck.Observation, error) {
-	at := time.Now().UTC()
-	raw, err := r.run(ctx, r.bin(), "next", "--json", "--repo", r.Repo)
+	raw, at, err := r.rig(ctx, "next", "--json", "--repo", r.Repo)
 	if err != nil {
 		return nil, err
 	}
