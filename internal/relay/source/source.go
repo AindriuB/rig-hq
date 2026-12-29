@@ -40,6 +40,8 @@ type Runner struct {
 	Repo   string    // the clone directory
 	Stderr io.Writer // receives every rig stderr line as it arrives; may be nil
 	Remote string    // the git remote for the repo key; "" means origin
+	// IdleLimit is how long a scan's rig may print nothing; 0 means 60 s.
+	IdleLimit time.Duration
 }
 
 func (r Runner) bin() string {
@@ -134,7 +136,15 @@ func (r Runner) Scan(ctx context.Context, cursorFile string, fromStart bool, fn 
 	// the kill; WaitDelay makes Wait force-close them instead of hanging.
 	cmd.WaitDelay = time.Second
 	tap := &lineTap{w: r.Stderr}
-	cmd.Stderr = tap
+	limit := r.IdleLimit
+	if limit == 0 {
+		limit = defaultIdleLimit
+	}
+	quiet := &idle{limit: limit, stop: cancel}
+	cmd.Stderr = idleWriter{tap, quiet}
+	hung := func() error {
+		return fmt.Errorf("rig events: printed nothing for %s; stopped", limit)
+	}
 	out, err := cmd.StdoutPipe()
 	if err != nil {
 		return err
@@ -143,7 +153,7 @@ func (r Runner) Scan(ctx context.Context, cursorFile string, fromStart bool, fn 
 		return fmt.Errorf("start rig: %w", err)
 	}
 	loopErr := func() error {
-		br := bufio.NewReaderSize(out, 64*1024)
+		br := bufio.NewReaderSize(idleReader{out, quiet}, 64*1024)
 		for n := 1; ; n++ {
 			line, rerr := br.ReadBytes('\n')
 			if len(bytes.TrimSpace(line)) > 0 {
@@ -169,9 +179,19 @@ func (r Runner) Scan(ctx context.Context, cursorFile string, fromStart bool, fn 
 	if loopErr != nil {
 		cancel()
 		_ = cmd.Wait()
+		if quiet.hasFired() {
+			return hung()
+		}
 		return loopErr
 	}
-	if werr := cmd.Wait(); werr != nil &&
+	// rig may close its output and not exit.
+	quiet.arm()
+	werr := cmd.Wait()
+	quiet.disarm()
+	if quiet.hasFired() {
+		return hung()
+	}
+	if werr != nil &&
 		!(errors.Is(werr, exec.ErrWaitDelay) && cmd.ProcessState != nil && cmd.ProcessState.Success()) {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -184,14 +204,27 @@ func (r Runner) Scan(ctx context.Context, cursorFile string, fromStart bool, fn 
 	return nil
 }
 
+// WorkflowInfo is what rig workflow show says; Path is "" for a preset.
+type WorkflowInfo struct {
+	Name, Path, Reason string
+	Version            int
+	Definition         json.RawMessage
+}
+
 // Workflow returns the workflow name and version rig reports, and the
 // declared definition in its canonical encoding. A definition rig does not
 // give or that workflowdef refuses is nil with a short reason; it is never an
 // error, only the name and version are required.
 func (r Runner) Workflow(ctx context.Context) (name string, version int, definition json.RawMessage, reason string, err error) {
+	w, err := r.WorkflowRead(ctx)
+	return w.Name, w.Version, w.Definition, w.Reason, err
+}
+
+// WorkflowRead is Workflow with the path of the workflow file.
+func (r Runner) WorkflowRead(ctx context.Context) (WorkflowInfo, error) {
 	out, err := r.run(ctx, r.bin(), "workflow", "show", "--json", "--repo", r.Repo)
 	if err != nil {
-		return "", 0, nil, "", err
+		return WorkflowInfo{}, err
 	}
 	var v struct {
 		Workflow struct {
@@ -200,13 +233,20 @@ func (r Runner) Workflow(ctx context.Context) (name string, version int, definit
 		} `json:"workflow"`
 	}
 	if err := json.Unmarshal(out, &v); err != nil {
-		return "", 0, nil, "", fmt.Errorf("rig workflow show: %w", err)
+		return WorkflowInfo{}, fmt.Errorf("rig workflow show: %w", err)
 	}
 	if v.Workflow.Name == "" || v.Workflow.Version < 1 {
-		return "", 0, nil, "", fmt.Errorf("rig workflow show: name %q version %d is not a workflow", v.Workflow.Name, v.Workflow.Version)
+		return WorkflowInfo{}, fmt.Errorf("rig workflow show: name %q version %d is not a workflow", v.Workflow.Name, v.Workflow.Version)
 	}
+	// A "source" of another shape names no file.
+	var src struct {
+		Source struct {
+			Path string `json:"path"`
+		} `json:"source"`
+	}
+	_ = json.Unmarshal(out, &src)
 	def, reason := definitionOf(out)
-	return v.Workflow.Name, v.Workflow.Version, def, reason, nil
+	return WorkflowInfo{Name: v.Workflow.Name, Path: src.Source.Path, Reason: reason, Version: v.Workflow.Version, Definition: def}, nil
 }
 
 func definitionOf(out []byte) (json.RawMessage, string) {
@@ -321,6 +361,9 @@ func (r Runner) run(ctx context.Context, name string, args ...string) ([]byte, e
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
+	if ps := cmd.ProcessState; ps != nil {
+		AddCPU(ctx, ps.UserTime()+ps.SystemTime())
+	}
 	if err != nil {
 		if l := strings.TrimSpace(stderr.String()); l != "" {
 			return nil, fmt.Errorf("%s %s: %v: %s", name, args[0], err, l)

@@ -3,7 +3,10 @@ package relay
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -375,4 +378,44 @@ func TestChangeStampsTakenOncePerIdleCycle(t *testing.T) {
 	if c.taken != 5 {
 		t.Fatalf("stamps taken %d times in 5 cycles", c.taken)
 	}
+}
+
+func TestChangeStampsFollowTheNamedPaths(t *testing.T) {
+	c, home := t.TempDir(), t.TempDir()
+	write := func(p, s string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(s), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wf := filepath.Join(t.TempDir(), "real.json")
+	link := filepath.Join(t.TempDir(), "wf.json")
+	write(wf, "{}")
+	if err := os.Symlink(wf, link); err != nil {
+		t.Fatal(err)
+	}
+	write(filepath.Join(c, "refs/heads/task/a"), "1")
+	p := &Paths{CommonDir: c, Home: home, Workflow: link}
+	n := 0
+	step := func(name, path string, log, heads, settings bool) {
+		t.Helper()
+		before := p.Stamps()
+		n++
+		write(path, strings.Repeat("x", n+2))
+		after := p.Stamps()
+		if got := [3]bool{before.Log != after.Log, before.Heads != after.Heads, before.Settings != after.Settings}; got != [3]bool{log, heads, settings} {
+			t.Errorf("%s: log, heads, settings moved %v, want %v", name, got, [3]bool{log, heads, settings})
+		}
+	}
+	step("refs/rig", filepath.Join(c, "refs/rig/note"), true, false, false)
+	step("refs/rig/tasks", filepath.Join(c, "refs/rig/tasks/t"), true, false, false)
+	step("packed-refs", filepath.Join(c, "packed-refs"), true, true, false)
+	step("reftable", filepath.Join(c, "reftable/tables.list"), true, true, false)
+	step("a nested branch folder", filepath.Join(c, "refs/heads/task/b"), false, true, false)
+	step("the workflow behind a symlink", wf, false, false, true)
+	step("config.json", filepath.Join(home, ".rig/config.json"), false, false, true)
+	step("git config", filepath.Join(c, "config"), false, false, true)
 }
