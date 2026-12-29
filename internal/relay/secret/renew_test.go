@@ -72,6 +72,9 @@ func TestSharedLoginFileStoreLock(t *testing.T) {
 }
 
 func TestSharedLoginKeychainLock(t *testing.T) {
+	// No keychain program runs here; the fake is on PATH all the same.
+	newStub(t, "security")
+	newStub(t, "secret-tool")
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	// A systemd unit does not inherit the shell's XDG_CONFIG_HOME.
