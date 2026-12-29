@@ -104,7 +104,10 @@ func (launchd) StartService(ctx context.Context, label string, env Env) error {
 	}
 	err := launchctl(ctx, "print", target)
 	if err == nil {
-		return launchctl(ctx, "kickstart", target)
+		if err := launchctl(ctx, "kickstart", target); err != nil {
+			return err
+		}
+		return checkNotDisabled(ctx, label)
 	}
 	if !notLoaded(err) {
 		return err
@@ -117,7 +120,7 @@ func (launchd) StartService(ctx context.Context, label string, env Env) error {
 	if err != nil {
 		return err
 	}
-	return launchctl(ctx, "bootstrap", launchdDomain(), plist)
+	return bootstrapAgent(ctx, label, plist)
 }
 
 // agentFile finds label's LaunchAgent file; a hand-made one may have any name.

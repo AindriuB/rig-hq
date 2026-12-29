@@ -352,25 +352,49 @@ func TestMachineUnitFailedStopAndDisableAreErrors(t *testing.T) {
 
 func TestMachineUnitStartByName(t *testing.T) {
 	ctx := context.Background()
+	// A hand-made file need not be named after its label.
+	handMade := func(b machineBox) string {
+		p := filepath.Join(b.home, "Library", "LaunchAgents", "mine.plist")
+		put(t, p, "<dict>\n<key>Label</key>\n\t<string>com.me.relay</string>\n</dict>")
+		return p
+	}
 	t.Run("launchd not loaded", func(t *testing.T) {
-		b := newMachineBox(t, `print\ *) echo 'Could not find service' >&2; exit 113;;`)
-		// A hand-made file need not be named after its label.
-		hand := filepath.Join(b.home, "Library", "LaunchAgents", "mine.plist")
-		put(t, hand, "<dict>\n<key>Label</key>\n\t<string>com.me.relay</string>\n</dict>")
+		up := filepath.Join(t.TempDir(), "up")
+		b := newMachineBox(t, fmt.Sprintf(`bootstrap*) touch %q;;
+print\ *) [ -f %q ] || { echo 'Could not find service' >&2; exit 113; };;`, up, up))
+		hand := handMade(b)
 		if err := (launchd{}).StartService(ctx, "com.me.relay", b.env); err != nil {
 			t.Fatal(err)
 		}
-		want := []string{"enable gui/501/com.me.relay", "print gui/501/com.me.relay", "bootstrap gui/501 " + hand}
+		want := []string{"enable gui/501/com.me.relay", "print gui/501/com.me.relay", "bootstrap gui/501 " + hand,
+			"print gui/501/com.me.relay", "print-disabled gui/501"}
 		if got := b.calls(t); !reflect.DeepEqual(got, want) {
 			t.Errorf("calls %q want %q", got, want)
 		}
 	})
+	// launchctl can exit 0 for an agent macOS did not let start.
+	for name, body := range map[string]string{
+		"launchd not allowed": `print\ *) echo 'Could not find service' >&2; exit 113;;`,
+		"launchd disabled after bootstrap": `print\ *) echo 'Could not find service' >&2; [ -f "$UP" ] || exit 113;;
+bootstrap*) touch "$UP";;
+print-disabled*) echo '"com.me.relay" => disabled';;`,
+		"launchd loaded but disabled": `print-disabled*) echo '"com.me.relay" => disabled';;`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("UP", filepath.Join(t.TempDir(), "up"))
+			b := newMachineBox(t, body)
+			handMade(b)
+			if err := (launchd{}).StartService(ctx, "com.me.relay", b.env); err == nil {
+				t.Errorf("start succeeded after %q", b.calls(t))
+			}
+		})
+	}
 	t.Run("launchd loaded", func(t *testing.T) {
 		b := newMachineBox(t, "")
 		if err := (launchd{}).StartService(ctx, "com.me.relay", b.env); err != nil {
 			t.Fatal(err)
 		}
-		want := []string{"enable gui/501/com.me.relay", "print gui/501/com.me.relay", "kickstart gui/501/com.me.relay"}
+		want := []string{"enable gui/501/com.me.relay", "print gui/501/com.me.relay", "kickstart gui/501/com.me.relay", "print-disabled gui/501"}
 		if got := b.calls(t); !reflect.DeepEqual(got, want) {
 			t.Errorf("calls %q want %q", got, want)
 		}

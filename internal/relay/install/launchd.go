@@ -169,25 +169,33 @@ func bootout(ctx context.Context, label string) error {
 	return nil
 }
 
+var errAllowHint = errors.New("allow rig-relay under System Settings → General → Login Items & Extensions and run install again")
+
+func notAllowed(label, why string) error {
+	return fmt.Errorf("%s: %s: %w", label, why, errAllowHint)
+}
+
 // bootstrapAgent loads plist and checks that macOS let the agent load.
 func bootstrapAgent(ctx context.Context, label, plist string) error {
-	hint := fmt.Errorf("allow rig-relay under System Settings → General → Login Items & Extensions and run install again")
-	notAllowed := func(why string) error {
-		return fmt.Errorf("%s: %s: %w", label, why, hint)
-	}
 	domain := fmt.Sprintf("gui/%d", launchdUID())
 	if err := launchctl(ctx, "bootstrap", domain, plist); err != nil {
-		return fmt.Errorf("%s: %v: %w", label, err, hint)
+		return fmt.Errorf("%s: %v: %w", label, err, errAllowHint)
 	}
 	if err := launchctl(ctx, "print", domain+"/"+label); err != nil {
-		return notAllowed("agent is not loaded")
+		return notAllowed(label, "agent is not loaded")
 	}
+	return checkNotDisabled(ctx, label)
+}
+
+// checkNotDisabled fails when launchd still lists label as disabled.
+func checkNotDisabled(ctx context.Context, label string) error {
+	domain := fmt.Sprintf("gui/%d", launchdUID())
 	disabled, err := launchctlOutput(ctx, "print-disabled", domain)
 	if err != nil {
 		return err
 	}
 	if labelDisabled(disabled, label) {
-		return notAllowed("agent is disabled")
+		return notAllowed(label, "agent is disabled")
 	}
 	return nil
 }
