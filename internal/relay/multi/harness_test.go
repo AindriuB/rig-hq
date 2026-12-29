@@ -44,9 +44,11 @@ if [ -f "$S/slow" ]; then
   ls "$S/running" | wc -l >> "$S/peak"
   sleep "$(cat "$S/slow")"
 fi
+echo "$cmd" >> "$D/log"
 case "$cmd" in
 workflow) echo '{"workflow":{"name":"kit-loop","version":3}}';;
 events)
+  if [ -f "$D/broken" ]; then echo "rig: broken" >&2; exit 1; fi
   skip=0; [ -s "$CF" ] && skip=$(cat "$CF")
   total=$(wc -l < "$D/events")
   tail -n +$((skip+1)) "$D/events"

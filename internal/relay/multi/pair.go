@@ -378,7 +378,7 @@ func (p *pair) attempt(ctx context.Context) (locked bool) {
 		watch.waiting()
 		// Loops that share a check must not run in step.
 		if d == loop.Interval {
-			d += rand.N(d/5 + 1)
+			d = spread(d)
 		}
 		select {
 		case <-ctx.Done():
@@ -567,6 +567,9 @@ func (p *pair) noteKey(common, key string) error {
 		return nil
 	})
 }
+
+// spread is d and up to a fifth more, at random.
+func spread(d time.Duration) time.Duration { return d + rand.N(d/5+1) }
 
 // observed follows what a loop does, for the status.
 type observed struct {

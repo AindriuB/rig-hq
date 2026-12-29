@@ -260,7 +260,7 @@ func (w *worker) evaluate(ctx context.Context) {
 		}
 		static = append(static, entry)
 	}
-	if len(servers) == 0 && !temporary {
+	if len(servers) == 0 {
 		entry := Pair{CommonDir: v.common, Path: v.path}
 		d, err := v.file.Decide(v.common, "", v.remotes)
 		if err != nil {
