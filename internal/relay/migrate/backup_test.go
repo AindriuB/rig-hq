@@ -216,3 +216,38 @@ func TestOldServiceRestoreAfterAKill(t *testing.T) {
 		t.Errorf("%+v %v", r, err)
 	}
 }
+
+// The mode survives the umask, and nothing is written over a file that is there.
+func TestOldServiceBackupKeepsTheModeAndWritesOverNothing(t *testing.T) {
+	b := newBox(t, "linux")
+	machinePath := filepath.Join(b.home, "relay", "machine.json")
+	file := b.put(t, svc{name: "a", argv: run()})
+	if err := os.Chmod(file, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	bk := NewBackup(machinePath)
+	if err := bk.Move(b.one(t)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Restore(machinePath); err != nil || mode(t, file) != 0o666 {
+		t.Errorf("mode %o, %v", mode(t, file), err)
+	}
+	if err := create(file, []byte("x"), 0o644); err == nil || read(t, file) == "x" {
+		t.Errorf("written over: %v", err)
+	}
+	// A list that cannot be read is an error, not an older backup.
+	two := NewBackup(machinePath)
+	if err := two.Move(b.one(t)); err != nil {
+		t.Fatal(err)
+	}
+	list := filepath.Join(two.Dir(), "files.json")
+	if err := os.Remove(list); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(list, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := Restore(machinePath); err == nil {
+		t.Errorf("%+v", r)
+	}
+}

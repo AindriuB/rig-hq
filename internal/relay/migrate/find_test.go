@@ -392,3 +392,54 @@ func TestOldServiceOptionsNotKept(t *testing.T) {
 		})
 	}
 }
+
+// A hand-made unit is read as systemd reads it.
+func TestOldServiceReadsAHandMadeUnit(t *testing.T) {
+	b := newBox(t, "linux")
+	write(t, b.file("x"), `[Unit]
+Description=mine
+
+[Service]
+# an old line \
+Environment="RIGHQ_RELAY_SERVER=https://old.example"
+Environment=
+Environment=XDG_CONFIG_HOME=%h/cfg
+ExecStart=/bin/false
+ExecStart=
+ExecStart=-rig-relay run \
+# a comment inside
+  --repo "%h/a\sb\'c" \
+  --environment x$$y --server https://hq.example --credential ";"
+`, 0o644)
+	s := b.one(t)
+	if !s.Understood() {
+		t.Fatal(s.Problems)
+	}
+	got := []string{s.Repo, s.Environment, s.Config, s.Account}
+	want := []string{filepath.Join(b.home, "a b'c"), "x$y", filepath.Join(b.home, "cfg", "rig-relay", "config.json"), ";"}
+	if !slices.Equal(got, want) {
+		t.Errorf("got  %q\nwant %q", got, want)
+	}
+
+	// Another command before rig-relay is still several commands.
+	write(t, b.file("x"), "[Service]\nType=oneshot\nExecStart=/bin/true\nExecStart=/opt/bin/rig-relay run --repo /src/app --server https://hq.example\n", 0o644)
+	b.leftAlone(t, b.one(t), "several commands")
+}
+
+// A working folder that is not absolute, such as systemd's "~", leaves the
+// platform's default.
+func TestOldServiceRelativeWorkingFolder(t *testing.T) {
+	for goos, c := range map[string]struct {
+		extra string
+		base  func(box) string
+	}{
+		"darwin": {"\t<key>WorkingDirectory</key>\n\t<string>rel</string>\n", func(box) string { return "/" }},
+		"linux":  {"WorkingDirectory=~\n", func(b box) string { return b.home }},
+	} {
+		b := newBox(t, goos)
+		b.put(t, svc{name: "x", argv: run("--store", "file", "--store-file", "c.json"), extra: c.extra})
+		if s := b.one(t); s.Store.File != filepath.Join(c.base(b), "c.json") {
+			t.Errorf("%s: %q %v", goos, s.Store.File, s.Problems)
+		}
+	}
+}

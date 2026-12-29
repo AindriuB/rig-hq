@@ -113,10 +113,8 @@ func describe(ctx context.Context, goos string, env install.Env, e entry) (Servi
 		s.NotKept = append(s.NotKept, "timer mode")
 	}
 
-	repo, given := f.value["repo"]
-	if !given && !wrapped {
-		repo = "."
-	}
+	// run takes "." without --repo, which is no more absolute than none.
+	repo := f.value["repo"]
 	switch {
 	case filepath.IsAbs(repo):
 		s.Repo = filepath.Clean(repo)

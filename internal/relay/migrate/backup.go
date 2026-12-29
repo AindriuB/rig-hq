@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 )
 
@@ -113,16 +112,14 @@ func (b *Backup) open() error {
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		return err
 	}
-	if err := os.Chmod(dir, 0o700); err != nil {
-		return err
-	}
 	b.dir = dir
 	return nil
 }
 
 func runDir(root string, n int) string { return filepath.Join(root, fmt.Sprintf("%06d", n)) }
 
-// runs is the number of every run folder, oldest first.
+// runs is the number of every run folder, oldest first: ReadDir sorts by name
+// and the numbers are padded.
 func runs(root string) ([]int, error) {
 	all, err := os.ReadDir(root)
 	if errors.Is(err, os.ErrNotExist) {
@@ -137,7 +134,6 @@ func runs(root string) ([]int, error) {
 			out = append(out, n)
 		}
 	}
-	slices.Sort(out)
 	return out, nil
 }
 

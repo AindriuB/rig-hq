@@ -231,9 +231,9 @@ func TestOldServiceNotUnderstoodBehindAWrapper(t *testing.T) {
 			repo, want string
 		}{
 			"env":               {append([]string{"/usr/bin/env", "rig-relay", "run"}, args...), "/src/app", "https://hq.example"},
-			"shell":             {[]string{"/bin/sh", "-c", "exec /opt/rig-relay run " + tail + "; true"}, "/src/app", "https://hq.example"},
+			"shell":             {[]string{"/bin/sh", "-c", "exec /opt/rig-relay run " + tail + " && echo --repo /elsewhere"}, "/src/app", "https://hq.example"},
 			"shell no words":    {[]string{"/bin/sh", "-c", `"$R" run; rig-relay run`}, "", ""},
-			"script":            {[]string{script("w1.sh", "#!/bin/sh\n# about\nexec /opt/rig-relay run \\\n  "+tail+"\n")}, "/src/app", "https://hq.example"},
+			"script":            {[]string{script("w1.sh", "#!/bin/sh\n# about\nexec /opt/rig-relay run \\\n  "+tail+" # --repo /old\n")}, "/src/app", "https://hq.example"},
 			"shell script":      {[]string{"/bin/sh", script("w2.sh", "#!/bin/sh\nrig-relay run "+tail+"\n")}, "/src/app", "https://hq.example"},
 			"hidden words":      {[]string{script("w3.sh", "#!/bin/sh\nR=/opt/bin/rig-relay\n$R run "+tail+"\n")}, "", ""},
 			"its name":          {[]string{"/opt/bin/rig-relay.sh", "run"}, "", ""},
@@ -250,8 +250,24 @@ func TestOldServiceNotUnderstoodBehindAWrapper(t *testing.T) {
 				}
 			})
 		}
+		t.Run(goos+" a script in the working folder", func(t *testing.T) {
+			os.RemoveAll(b.dir())
+			script("w4", "#!/bin/sh\nrig-relay run "+tail+"\n")
+			extra := "\t<key>WorkingDirectory</key>\n\t<string>" + b.home + "</string>\n"
+			if goos == "linux" {
+				extra = "WorkingDirectory=" + b.home + "\n"
+			}
+			b.put(t, svc{name: "x", argv: []string{"/bin/sh", "w4"}, extra: extra})
+			s := b.one(t)
+			b.leftAlone(t, s, "wrapper script or shell")
+			if s.Repo != "/src/app" {
+				t.Errorf("repo %q", s.Repo)
+			}
+		})
 		t.Run(goos+" other scripts", func(t *testing.T) {
 			os.RemoveAll(b.dir())
+			b.put(t, svc{name: "v", argv: []string{"/opt/bin/rig-relay-tool", "status"}})
+			b.put(t, svc{name: "w", argv: []string{"/bin/sh", "-c", "rig-relay status"}})
 			b.put(t, svc{name: "x", argv: []string{script("o.sh", "#!/bin/sh\necho run\n")}})
 			b.put(t, svc{name: "y", argv: []string{"/bin/cat", script("notes", "rig-relay is good\n")}})
 			b.put(t, svc{name: "z", argv: []string{"/opt/bin/rig-relay", "status"}})
@@ -305,6 +321,7 @@ func TestOldServiceNotUnderstoodWhenItCannotBeParsed(t *testing.T) {
 			"no key":          "<plist><dict><string>rig-relay</string></dict></plist>",
 			"unknown element": "<plist><dict><key>rig-relay</key><nope/></dict></plist>",
 			"no dictionary":   "<plist><string>rig-relay</string></plist>",
+			"empty":           "<plist><!-- rig-relay --></plist>",
 			"two roots":       "<plist><dict/><dict><key>a</key><string>rig-relay</string></dict></plist>",
 		},
 		"linux": {
@@ -335,6 +352,16 @@ func TestOldServiceNotUnderstoodWhenItCannotBeParsed(t *testing.T) {
 				t.Fatal(err)
 			}
 			if err := os.Symlink(filepath.Join(b.home, "gone"), b.file("unrelated")); err != nil {
+				t.Fatal(err)
+			}
+			b.leftAlone(t, b.one(t), want)
+		})
+		t.Run(goos+" dangling link to rig-relay", func(t *testing.T) {
+			b := newBox(t, goos)
+			if err := os.MkdirAll(b.dir(), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(filepath.Join(b.home, "gone", "rig-relay.conf"), b.file("old")); err != nil {
 				t.Fatal(err)
 			}
 			b.leftAlone(t, b.one(t), want)
@@ -440,6 +467,96 @@ func TestOldServiceNotUnderstoodStillNamesItsServer(t *testing.T) {
 		b.leftAlone(t, s, "settings cannot be read")
 		if s.Server != "https://cfg.example" {
 			t.Errorf("%s: server %q", goos, s.Server)
+		}
+	}
+}
+
+// What is given of a service left alone follows its variables, and a clone
+// whose id cannot be read is a reason of its own.
+func TestOldServiceNotUnderstoodGivesWhatRunWouldUse(t *testing.T) {
+	for _, goos := range platforms {
+		t.Run(goos, func(t *testing.T) {
+			b := newBox(t, goos)
+			cfg := filepath.Join(b.home, "c.json")
+			config(t, cfg, map[string]any{"server": "https://cfg.example", "store": "file"})
+			creds := filepath.Join(b.home, "env-creds.json")
+			b.put(t, svc{name: "x", argv: []string{"/opt/bin/rig-relay", "run", "--repo", "/src/app", "--config", cfg},
+				env: map[string]string{"RIGHQ_RELAY_STORE_FILE": creds}})
+			s := b.one(t)
+			b.leftAlone(t, s, "RIGHQ_RELAY_STORE_FILE")
+			if s.Store.File != creds {
+				t.Errorf("store %q", s.Store.File)
+			}
+
+			// run takes the variable before the config file.
+			b.put(t, svc{name: "x", argv: []string{"/opt/bin/rig-relay", "run", "--repo", "/src/app", "--config", cfg, "--interval", "soon"},
+				env: map[string]string{"RIGHQ_RELAY_SERVER": "https://env.example"}})
+			s = b.one(t)
+			b.leftAlone(t, s, "RIGHQ_RELAY_SERVER")
+			if s.Server != "https://env.example" {
+				t.Errorf("server %q", s.Server)
+			}
+
+			repo := filepath.Join(b.home, "src")
+			gitRepo(t, repo)
+			id := filepath.Join(repo, ".git", "rig-relay", "clone-id")
+			if err := os.Remove(id); err != nil {
+				t.Fatal(err)
+			}
+			config(t, cfg, map[string]any{"server": "https://cfg.example", "clones": map[string]any{"c-x": map[string]any{"remote": "fork"}}})
+			b.put(t, svc{name: "x", argv: []string{"/opt/bin/rig-relay", "run", "--repo", repo, "--config", cfg}})
+			// A clone with no id yet has no saved remote.
+			if s := b.one(t); !s.Understood() || s.Remote != "origin" {
+				t.Errorf("%+v", s)
+			}
+			if err := os.Mkdir(id, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			b.leftAlone(t, b.one(t), "saved remote cannot be read")
+		})
+	}
+}
+
+// Two spellings of one store are one store, and the file of a keychain service
+// means nothing.
+func TestOldServiceLoginStoreSpellings(t *testing.T) {
+	for _, goos := range platforms {
+		t.Run(goos, func(t *testing.T) {
+			b := newBox(t, goos)
+			one := filepath.Join(b.home, "one.json")
+			write(t, one, "{}", 0o600)
+			link := filepath.Join(b.home, "link.json")
+			if err := os.Symlink(one, link); err != nil {
+				t.Fatal(err)
+			}
+			b.put(t, svc{name: "a", argv: run("--store", "file", "--store-file", one)})
+			got := b.find(t, map[string]machine.Store{"https://hq.example": {Kind: "file", File: link}})
+			if !got[0].Understood() {
+				t.Errorf("%v", got[0].Problems)
+			}
+			b.put(t, svc{name: "a", argv: run("--store-file", one)})
+			b.put(t, svc{name: "b", argv: run("--store-file", filepath.Join(b.home, "two.json"))})
+			for _, s := range b.find(t, nil) {
+				if !s.Understood() || s.Store != (machine.Store{Kind: "keychain"}) {
+					t.Errorf("%+v", s)
+				}
+			}
+		})
+	}
+}
+
+// run follows links to its config file.
+func TestOldServiceConfigBehindALink(t *testing.T) {
+	for _, goos := range platforms {
+		b := newBox(t, goos)
+		target, link := filepath.Join(b.home, "real.json"), filepath.Join(b.home, "c.json")
+		config(t, target, map[string]any{})
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+		b.put(t, svc{name: "x", argv: run("--config", link)})
+		if s := b.one(t); s.Config != target {
+			t.Errorf("%s: %q", goos, s.Config)
 		}
 	}
 }

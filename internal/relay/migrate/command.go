@@ -63,9 +63,6 @@ func afterRun(words []string) ([]string, bool) {
 
 func scriptText(path, wd string) (string, bool) {
 	if !filepath.IsAbs(path) {
-		if !strings.ContainsRune(path, filepath.Separator) {
-			return "", false // looked up on PATH, not a file here
-		}
 		path = filepath.Join(wd, path)
 	}
 	data, err := readRegular(path)

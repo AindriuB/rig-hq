@@ -46,7 +46,7 @@ func launchdEntries(env install.Env) ([]entry, error) {
 			err = launchdEntry(d, &e)
 		}
 		if err != nil {
-			if bytes.Contains(data, []byte(binary)) || data == nil && namesBinary(path) {
+			if bytes.Contains(data, []byte(binary)) || namesBinary(path) {
 				e.unreadable = namesRig
 				out = append(out, e)
 			}
