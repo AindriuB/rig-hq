@@ -9,6 +9,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -27,6 +29,15 @@ const headPrefix = "righq-chunks/1 "
 func Keychain() (Store, error) { return keychain{}, nil }
 
 type keychain struct{}
+
+// renewPath is in the user config directory, ~/Library/Application Support.
+func (keychain) renewPath(hash string) (string, error) {
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "rig-relay", "renew-"+hash+".lock"), nil
+}
 
 // quote wraps s for a security -i command line.
 func quote(s string) string {

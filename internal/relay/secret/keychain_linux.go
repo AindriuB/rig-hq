@@ -6,7 +6,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 )
 
@@ -20,6 +22,16 @@ func Keychain() (Store, error) {
 }
 
 type keychain struct{}
+
+// renewPath ignores XDG_CONFIG_HOME: a systemd unit does not inherit the
+// shell's, and the two would take different locks.
+func (keychain) renewPath(hash string) (string, error) {
+	dir, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, ".config", "rig-relay", "renew-"+hash+".lock"), nil
+}
 
 // Set sends the value on stdin, which secret-tool store reads.
 func (keychain) Set(ctx context.Context, account, value string) error {
