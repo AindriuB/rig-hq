@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net/http"
 	"strings"
 	"sync"
 	"testing"
@@ -416,6 +417,23 @@ func TestSharedLoginErrorsHideTokens(t *testing.T) {
 	}
 	err := l.source(f).Refresh(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "refresh failed") || strings.Contains(err.Error(), "-old") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestSharedLoginTransportErrorHidesTokens(t *testing.T) {
+	f := newFake(t)
+	f.refreshFn = func(map[string][]string) (int, map[string]any) { return 200, nil }
+	l := newLogin(stale("old"))
+	s := l.source(f)
+	s.cfg.HTTP = &http.Client{Transport: roundTripFn(func(r *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(r.URL.Path, "/token") {
+			return nil, errors.New("proxy rejected refresh-old")
+		}
+		return http.DefaultTransport.RoundTrip(r)
+	})}
+	err := s.Refresh(context.Background())
+	if !errors.Is(err, ErrIssuerUnreachable) || strings.Contains(err.Error(), "refresh-old") {
 		t.Fatalf("err = %v", err)
 	}
 }

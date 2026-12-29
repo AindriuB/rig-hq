@@ -18,7 +18,7 @@
 | [rig-skill](https://github.com/AindriuB/rig-skill) updated, on every release | by hand once the GitHub release is published: its README "Maintain" steps, by PR; done when `KNOWN_HQ` in `skills/rig/scripts/lib.sh` on its `main` is `<version>` | — | — |
 
 ## Verify the published state
-- Release: `gh release view v<version> --json isDraft,assets` lists 13 assets; after Andrew publishes, `isDraft` is false.
+- Release: `gh release view v<version> --json isDraft,assets` lists 12 assets; after Andrew publishes, `isDraft` is false.
 - Checksums + signature: download the assets, `sha256sum -c SHA256SUMS`, then `cosign verify-blob` as in README "Install / releases" (cosign via `docker run ghcr.io/sigstore/cosign/cosign:v2.5.2`).
 - Image: `docker manifest inspect ghcr.io/aindriub/rig-hq:<version>` shows linux/amd64 and linux/arm64; `cosign verify` as in the README; `:latest` and `:<major>.<minor>` resolve to the same digest.
 - Version: `docker run --rm ghcr.io/aindriub/rig-hq:<version> version` (or `/healthz` on a deployed node) reports `<version>`.

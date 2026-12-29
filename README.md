@@ -319,6 +319,15 @@ An error from `rig-relay` starts with `rig-relay: ` and, for a subcommand, the
 command name, for example `rig-relay: install: --repo is required`. A usage
 error exits 2 and any other failure exits 1.
 
+**Shared login.** Relays on one machine that send to the same server can share
+one OIDC login: they renew it in turn, each reading the saved login again first.
+All of them need this version; an older one still renews without waiting and can
+stop and restart. While a renewed login cannot be saved (a locked keychain,
+say), the relay holding it keeps working and retries the save, and the others
+wait and send their events later; `install` and `status` give up after 30
+seconds. If that relay stops before the save succeeds, run `rig-relay login`
+again.
+
 **Onboarding.** An admin invites a developer to a team (builtin mode):
 
     rig-hq admin team invite TEAM --subject S
