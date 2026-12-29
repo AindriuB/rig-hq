@@ -1,10 +1,14 @@
 # Release runbook
 
-<!-- Read by /ship. Keep it under 30 lines: commands and checks, no prose. -->
+<!-- Read by /ship. Keep it under 40 lines: commands and checks, no prose. -->
 
 ## Version bump
 - None: no file carries the version. `release.yml` stamps it from the tag (`-X main.version`, image build-arg `VERSION`).
-- Start state: `main` clean, equal to `origin/main`, `ci.yml` green on its head.
+- Start state: `main` clean, equal to `origin/main`, and its files passed CI: compare them with what the last merged PR's CI tested. That is GitHub's test merge of the PR into `main`, not the PR's head:
+  `run=$(gh run list --workflow ci.yml --event pull_request --commit <PR head sha> --status success -L 1 --json databaseId --jq '.[0].databaseId')`
+  `tested=$(gh run view "$run" --log | grep -Eo '[0-9a-f]{40}:refs/remotes/pull/<PR number>/merge' | sort -u | cut -d: -f1)`
+  `gh api "repos/AindriuB/rig-hq/git/commits/$tested" --jq .tree.sha` and `git rev-parse 'origin/main^{tree}'`
+  Same hash: tag now, without waiting for CI on `main`. Different, or either is missing: wait until `ci.yml` is green on `main`'s head.
 
 ## Tag
 - `git tag -a v<version> -m "rig-hq <version>"` on `origin/main`'s head, then `git push origin v<version>` (the tag push is not blocked by main's PR rule).
@@ -26,6 +30,7 @@
 ## After
 - `/aar <version>` once the release is published (x.y.0 only).
 - Upgrade rig.local (homelab righq stack): dump the DB first, rebuild/pull, restart; run `rig-hq admin reproject` only if the release notes say so.
+- Relays, before and after a deploy or a relay upgrade: every service is running and its log has no new kind of warning or error. macOS: `launchctl list | grep rig-relay` shows a process id for each (a `--timer` relay has one only while it runs); logs in `~/Library/Logs/rig-relay/*.log`. Linux: `systemctl --user list-units --all 'rig-relay-*'`; logs with `journalctl --user -u 'rig-relay-*'`. Do not rely on `rig-relay status` alone: it can say `not_visible` for a running relay.
 
 ## If a step fails
 - Do not delete or move a pushed tag. A failed job can be re-run (it updates the draft); otherwise fix forward with `<version+patch>`.
