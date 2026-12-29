@@ -42,8 +42,12 @@ type hq struct {
 	// status, per "METHOD path", answers with an error that repeats the bearer.
 	status map[string]int
 	code   string
+	// echo is added to an error's text.
+	echo   string
 	mintID string
-	log    []string
+	// stuck keeps a registration from changing the repo.
+	stuck bool
+	log   []string
 }
 
 func newHQ(t *testing.T) *hq {
@@ -76,7 +80,7 @@ func (h *hq) serve(w http.ResponseWriter, r *http.Request) {
 	if st := h.status[r.Method+" "+path]; st != 0 {
 		w.WriteHeader(st)
 		json.NewEncoder(w).Encode(map[string]string{"code": h.code,
-			"detail": "refused " + bearer})
+			"detail": "refused " + bearer + h.echo})
 		return
 	}
 	reply := func(st int, v any) {
@@ -92,7 +96,8 @@ func (h *hq) serve(w http.ResponseWriter, r *http.Request) {
 		reply(200, map[string]any{"subject": "ann", "mode": h.mode, "scopes": h.scopes, "teams": h.teams,
 			"join_requests": joins, "repo": map[string]any{"state": h.repo, "pending_team": h.pendingTo}})
 	case "POST /v1/repo-registrations":
-		if slices.Contains(h.teams, body["team"]) {
+		if h.stuck {
+		} else if slices.Contains(h.teams, body["team"]) {
 			h.repo, h.pendingTo = "registered_empty", ""
 		} else {
 			h.repo, h.pendingTo = "pending", body["team"]
@@ -226,7 +231,7 @@ func TestJoinStates(t *testing.T) {
 	for _, c := range []struct {
 		name, repo, pendingTo string
 		member, pendingJoin   bool
-		approve               bool
+		approve, stuck        bool
 		posts                 []string
 		status                Status
 	}{
@@ -240,6 +245,8 @@ func TestJoinStates(t *testing.T) {
 		{name: "pending, team unknown", repo: "pending", pendingJoin: true, status: Waiting},
 		{name: "pending, both asked", repo: "pending", pendingTo: "t1", pendingJoin: true, status: Waiting},
 		{name: "repo pending only", repo: "pending", status: Waiting, posts: []string{joinReq}},
+		{name: "still pending, team unnamed", repo: "pending", member: true, stuck: true, posts: []string{register}, status: Waiting},
+		{name: "still pending elsewhere", repo: "pending", pendingTo: "t2", member: true, stuck: true, posts: []string{register, mint}, status: Ready},
 		{name: "join pending, repo visible", repo: "visible", pendingJoin: true, status: Waiting},
 		{name: "visible, member", repo: "visible", member: true, posts: []string{mint}, status: Ready},
 		{name: "visible, not member", repo: "visible", posts: []string{mint}, status: Ready},
@@ -248,6 +255,7 @@ func TestJoinStates(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			h := newHQ(t)
 			h.repo, h.pendingTo, h.approveJoin, h.teams = c.repo, c.pendingTo, c.approve, nil
+			h.stuck = c.stuck
 			if c.member {
 				h.teams = []string{"t1"}
 			}
@@ -412,7 +420,7 @@ func TestJoinRevokesTheTokenItReplaces(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			h := newHQ(t)
 			h.repo = "visible"
-			h.status["DELETE /v1/relay-tokens/"] = c.status
+			h.status["DELETE /v1/relay-tokens/"], h.echo = c.status, " "+newTok
 			r := request(t, h)
 			r.NewToken = true
 			put(t, r.Store, login.Credential{Kind: "bearer", Token: oldTok, ID: c.oldID})
@@ -545,7 +553,8 @@ func TestJoinHeldByTheGateSendsNothingMore(t *testing.T) {
 		h := newHQ(t)
 		h.teams, h.approveJoin = nil, true
 		r := request(t, h)
-		calls, denied := 0, errors.New("denied")
+		// The gate's own cause must not read as a missing login.
+		calls, denied := 0, fmt.Errorf("denied: %w", secret.ErrNotFound)
 		r.Client.Gate = func(context.Context) (string, error) {
 			// Only the first refusal matters; later calls are allowed again.
 			if calls++; calls == n+1 {
