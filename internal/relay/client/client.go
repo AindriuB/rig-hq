@@ -154,6 +154,10 @@ const maxRetryAfter = 5 * time.Minute
 func (c *Client) ask(ctx context.Context) (string, error) {
 	key, err := c.Gate(ctx)
 	if err != nil {
+		// A gate cut short by ctx refused nothing: nothing is sent, but the repo is not held.
+		if cut := ctx.Err(); cut != nil {
+			return "", &Error{Class: Retryable, Detail: "gate cut short", Cause: cut}
+		}
 		return "", &Error{Class: Held, Detail: "held by the gate", Cause: err}
 	}
 	return key, nil

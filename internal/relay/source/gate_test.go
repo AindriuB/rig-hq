@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -204,6 +205,8 @@ func TestGateURLCredentialsNeverLeaveSource(t *testing.T) {
 		"https://" + cred + "h.example/",
 		cred + "/srv/x",
 		"https://bob:12/" + password + "@h.example/o/a",
+		"https://bob:12/x?" + password + "@h.example/o/a",
+		"https://bob:12/x#" + password + "@h.example/o/a",
 	}
 	for i, u := range urls {
 		git(t, d, "remote", "add", fmt.Sprintf("r%d", i), u)
@@ -232,5 +235,38 @@ func TestGateURLCredentialsNeverLeaveSource(t *testing.T) {
 	}
 	if !strings.Contains(out, "h.example/o/a") {
 		t.Fatalf("the repo is not named: %s", out)
+	}
+}
+
+// doneSignal closes waiting when someone first asks for Done, as acquire does.
+type doneSignal struct {
+	context.Context
+	once    sync.Once
+	waiting chan struct{}
+}
+
+func (c *doneSignal) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.waiting) })
+	return c.Context.Done()
+}
+
+// An observation is as old as its rig run, not as its wait for a slot.
+func TestGateObservedAtIsTakenWithTheSlot(t *testing.T) {
+	scratch(t)
+	slots := NewSlots(1)
+	release, err := slots.acquire(context.Background())
+	must(t, err)
+	ctx := &doneSignal{Context: context.Background(), waiting: make(chan struct{})}
+	r := Runner{Bin: script(t, "exit 0"), Slots: slots}
+	got := make(chan time.Time, 1)
+	go func() {
+		_, at, _ := r.rig(ctx, "version")
+		got <- at
+	}()
+	<-ctx.waiting
+	freed := time.Now()
+	release()
+	if at := <-got; at.Before(freed) {
+		t.Fatalf("observed at %v, the slot was freed at %v", at, freed)
 	}
 }

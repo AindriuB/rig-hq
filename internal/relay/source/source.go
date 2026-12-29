@@ -416,7 +416,12 @@ func (r Runner) run(ctx context.Context, name string, args ...string) ([]byte, e
 func RepoKey(remote string) (string, error) {
 	remote = strings.TrimSpace(remote)
 	var host, path string
-	if strings.Contains(remote, "://") {
+	if _, rest, ok := strings.Cut(remote, "://"); ok {
+		// As rig: a password stands before an '@', so one after the host means
+		// the URL was cut inside it, at an unencoded '/', '?' or '#'.
+		if i := strings.IndexAny(rest, "/?#"); i >= 0 && strings.Contains(rest[i:], "@") {
+			return "", fmt.Errorf("remote %q has no repo key: it names no host and path", redactURL(remote))
+		}
 		u, err := url.Parse(remote)
 		if err != nil {
 			// url's own error quotes the URL, password included.

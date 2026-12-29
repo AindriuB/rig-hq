@@ -82,3 +82,23 @@ func TestGateLeavesCallsWithoutARepoAlone(t *testing.T) {
 		t.Fatalf("%v %v %v, asked %d, %q", err1, err2, err3, asked, g.requests)
 	}
 }
+
+func TestGateOnboardingFollowsNoRedirect(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	requests := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		if r.URL.Path != "/elsewhere" {
+			http.Redirect(w, r, "/elsewhere", http.StatusTemporaryRedirect)
+		}
+	}))
+	defer srv.Close()
+	c := &Client{
+		Server: srv.URL,
+		Gate:   func(context.Context) (string, error) { return "h/r", nil },
+		Token:  func(context.Context) (string, error) { return "t", nil },
+	}
+	if _, err := c.Register(context.Background(), "team", "h/r"); err == nil || requests != 1 {
+		t.Fatalf("%d requests, %v", requests, err)
+	}
+}

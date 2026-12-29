@@ -11,6 +11,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/AindriuB/rig-hq/internal/relay/client"
 )
@@ -157,5 +158,24 @@ func TestGateForbiddenIsNotRefreshed(t *testing.T) {
 	_, err := c.Post(context.Background(), client.Source{}, nil)
 	if classOf(t, err) != client.Forbidden || tk.refreshes != 0 || len(r.repos) != 1 {
 		t.Fatalf("%v, %d refreshes, %d requests", err, tk.refreshes, len(r.repos))
+	}
+}
+
+// An ended context ends the gate call: nothing is sent, and it is not Held.
+func TestGateCutShortByItsContextIsNotHeld(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	requests := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { requests++ }))
+	defer srv.Close()
+	c := &client.Client{BaseURL: srv.URL, Gate: func(ctx context.Context) (string, error) {
+		<-ctx.Done()
+		return "", errors.New("git: signal: killed")
+	}}
+	expired, cancel := context.WithDeadline(context.Background(), time.Unix(0, 0))
+	defer cancel()
+	_, err := c.Post(expired, client.Source{}, nil)
+	var ce *client.Error
+	if !errors.As(err, &ce) || ce.Class == client.Held || !errors.Is(err, context.DeadlineExceeded) || requests != 0 {
+		t.Fatalf("%v (cause %v), %d requests", err, errors.Unwrap(err), requests)
 	}
 }

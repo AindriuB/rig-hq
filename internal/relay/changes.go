@@ -131,7 +131,8 @@ func (l *Loop) scanDone(st Stamps, ok bool) {
 }
 
 // SharedCheck is the checks and review heads of one repo, for the Loops of
-// each of its servers: one read serves them all, under one cost limit. The
+// each of its servers: one read serves them all, under one cost limit. A read
+// is recorded under the reading Loop's cycle stamps, never a later look. The
 // Loops need Stamps that agree, and are given it before Run.
 type SharedCheck struct {
 	checks reading[workflowcheck.Observation]
@@ -199,8 +200,6 @@ func runFeed[T any](ctx context.Context, l *Loop, r *reading[T], f *feed[T], st 
 		}
 		unlock = sync.OnceFunc(func() { <-r.lock })
 		defer unlock()
-		// Another Loop may have read since this cycle's stamps were taken.
-		st = l.Stamps()
 	}
 	due := !r.good || st != r.stamp || l.since(r.at) >= fullEvery
 	if r.failed && st == r.failStamp && l.since(r.failAt) < every {
@@ -208,6 +207,13 @@ func runFeed[T any](ctx context.Context, l *Loop, r *reading[T], f *feed[T], st 
 	}
 	if r.ran && l.since(r.ranAt) < min(costFactor*r.cost, fullEvery) {
 		due = false
+	}
+	// Another Loop has read the repo as it is now, which this cycle has not
+	// scanned: the next cycle sends that read, so do not read it twice.
+	if r.lock != nil {
+		if now := l.Stamps(); now != st && (r.good && now == r.stamp || r.failed && now == r.failStamp) {
+			due = false
+		}
 	}
 	if due {
 		start := l.now()
@@ -237,7 +243,14 @@ func runFeed[T any](ctx context.Context, l *Loop, r *reading[T], f *feed[T], st 
 	}
 	// The kept result is only true while nothing has moved: look again.
 	look := l.now()
-	current := l.Stamps() == stamp
+	now := l.Stamps()
+	current := now == stamp
+	// A read goes out from a Loop only if that Loop's cycle covers it: the same
+	// stamps, or a later state under the same settings (so workflow version),
+	// with nothing moved since the cycle began. Else its events may be unsent.
+	if st != stamp && (now != st || st.Settings != stamp.Settings) {
+		return
+	}
 	// A new result goes out even if the repo moved since, as the reader's did.
 	if !current && !(fresh && l.since(at) < every) {
 		return

@@ -344,3 +344,190 @@ func TestGateSharedCheckCostIsNotSpentTwice(t *testing.T) {
 		t.Fatalf("%d checks with one loop, %d with two, %d results reached the second server", one, two, toB)
 	}
 }
+
+// A gate cut short by the stop signal held nothing: the loop stops cleanly.
+func TestGateCutShortByAStopIsNotHeld(t *testing.T) {
+	for name, setup := range map[string]func(*Loop){
+		"a workflow check": func(l *Loop) { l.WorkflowChecks = oneCheck },
+		"review heads":     func(l *Loop) { l.ReviewHeads = twoHeadBatches },
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, requests := recording(t, func(int) int { return 200 })
+			ctx, stop := context.WithCancel(context.Background())
+			defer stop()
+			c.Gate = func(ctx context.Context) (string, error) {
+				stop()
+				return "", ctx.Err()
+			}
+			r := newRig(0)
+			r.loop.Poster, r.loop.Once = c, false
+			setup(r.loop)
+			code := r.loop.Run(ctx)
+			if code != 0 || r.loop.Err() != nil || requests() != 0 {
+				t.Fatalf("exit %d, %v, %d requests: %s", code, r.loop.Err(), requests(), r.logs)
+			}
+		})
+	}
+}
+
+// postFunc is a Poster made of a function.
+type postFunc func(context.Context, client.Source, []client.Item) (client.Result, error)
+
+func (f postFunc) Post(ctx context.Context, src client.Source, items []client.Item) (client.Result, error) {
+	return f(ctx, src, items)
+}
+
+// stuckCheckPost makes c's next check send hang until release is called.
+func stuckCheckPost(c *changeRig) (entered chan struct{}, release func()) {
+	entered = make(chan struct{})
+	gate := make(chan struct{})
+	c.loop.Poster = postFunc(func(ctx context.Context, src client.Source, items []client.Item) (client.Result, error) {
+		if len(src.WorkflowChecks) > 0 {
+			close(entered)
+			<-gate
+		}
+		return c.po.Post(ctx, src, items)
+	})
+	return entered, func() { close(gate) }
+}
+
+// runsWhile fails if l cannot finish a cycle while another Loop is stuck.
+func runsWhile(t *testing.T, l *Loop) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan int, 1)
+	go func() { done <- l.Run(ctx) }()
+	select {
+	case <-done:
+		cancel()
+	case <-time.After(5 * time.Second):
+		cancel()
+		<-done
+		t.Fatal("waited for the other loop's server")
+	}
+}
+
+// AC9
+func TestGateSharedLockIsNotHeldWhileSending(t *testing.T) {
+	for name, follower := range map[string]bool{"the reader sends": false, "a follower sends": true} {
+		t.Run(name, func(t *testing.T) {
+			p := newPair(0)
+			stuck, other := p.a, p.b
+			if follower {
+				p.a.loop.Run(context.Background())
+				stuck, other = p.b, p.a
+			}
+			entered, release := stuckCheckPost(stuck)
+			done := make(chan int, 1)
+			go func() { done <- stuck.loop.Run(context.Background()) }()
+			defer func() { release(); <-done }()
+			<-entered
+			if follower {
+				p.mu.Lock()
+				p.st.Heads = "h2" // the other loop has to take the lock and read
+				p.mu.Unlock()
+			}
+			runsWhile(t, other.loop)
+		})
+	}
+}
+
+// sharedRig is one Loop with its own SharedCheck, for the ordering rules.
+func sharedRig() *changeRig {
+	c := newChangeRig()
+	c.withChecks()
+	c.loop.Shared = NewSharedCheck()
+	return c
+}
+
+// AC9
+func TestGateStampsMovedDuringTheScanAreCheckedAgain(t *testing.T) {
+	c := sharedRig()
+	c.sc.items = items(1)
+	c.sc.onItem = func(int) { c.st.Log = "l2" }
+	c.run(t, 2, 2*time.Second, nil)
+	if len(c.sends()) != 2 || c.checks != 2 {
+		t.Fatalf("%d checks, sent at %v", c.checks, c.sends())
+	}
+}
+
+// AC9
+func TestGateCheckOfEventsNotScannedIsNotSent(t *testing.T) {
+	p := newPair(0)
+	p.b.rig.sc.items = items(1)
+	p.b.rig.sc.onItem = func(int) { // a write, and the other loop's cycle, during the scan
+		p.b.rig.sc.onItem = nil
+		p.st.Log = "l2"
+		p.a.loop.Run(context.Background())
+	}
+	p.b.loop.Run(context.Background())
+	if len(p.b.sends()) != 0 || p.reads != 1 {
+		t.Fatalf("before the scan: %d sends, %d reads", len(p.b.sends()), p.reads)
+	}
+	p.advance(2 * time.Second)
+	p.b.loop.Run(context.Background())
+	if len(p.b.sends()) != 1 || p.reads != 1 {
+		t.Fatalf("after the scan: %d sends, %d reads", len(p.b.sends()), p.reads)
+	}
+}
+
+// AC9
+func TestGateCheckIsNotSentUnderAnotherWorkflow(t *testing.T) {
+	p := newPair(time.Second)
+	p.a.loop.Run(context.Background())
+	p.st.Settings = "s2" // the cost limit keeps the old result
+	p.b.loop.Run(context.Background())
+	if len(p.b.sends()) != 0 {
+		t.Fatalf("sent %v", p.b.sends())
+	}
+}
+
+// AC9
+func TestGateStoppingLoopDoesNotFailTheSharedRead(t *testing.T) {
+	p := newPair(0)
+	ctx, stop := context.WithCancel(context.Background())
+	p.a.loop.WorkflowChecks = func(ctx context.Context) ([]workflowcheck.Observation, error) {
+		stop()
+		return nil, ctx.Err()
+	}
+	p.a.loop.Run(ctx)
+	p.b.loop.Run(context.Background())
+	if len(p.b.sends()) != 1 {
+		t.Fatalf("%d sends: %s", len(p.b.sends()), p.b.logs)
+	}
+}
+
+// AC9: a result from before a move is sent once, while young, with its own time.
+func TestGateStaleResultIsSentOnlyWhileYoung(t *testing.T) {
+	for _, tc := range []struct {
+		age  time.Duration
+		sent int
+	}{{5 * time.Second, 1}, {retryEvery, 0}} {
+		p := newPair(2 * time.Second) // no new read for 40 s
+		read := p.wall
+		p.a.loop.Run(context.Background())
+		p.advance(tc.age)
+		p.st.Heads = "h2"
+		p.b.loop.Run(context.Background())
+		got := p.b.sends()
+		if len(got) != tc.sent || (tc.sent == 1 && !got[0].Equal(read)) {
+			t.Errorf("age %s: sent %v, read at %v", tc.age, got, read)
+		}
+	}
+}
+
+// AC10
+func TestGateNothingFollowsTheFirstForbiddenFeed(t *testing.T) {
+	for _, stamps := range []bool{false, true} {
+		c, requests := recording(t, func(int) int { return 403 })
+		r := newRig(0)
+		r.loop.Poster = c
+		r.loop.WorkflowChecks, r.loop.ReviewHeads = oneCheck, twoHeadBatches
+		if stamps {
+			r.loop.Stamps = func() Stamps { return Stamps{} }
+		}
+		if code := r.loop.Run(context.Background()); code != 1 || requests() != 1 {
+			t.Errorf("stamps %v: exit %d, %d requests: %s", stamps, code, requests(), r.logs)
+		}
+	}
+}
