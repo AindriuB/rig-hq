@@ -61,11 +61,13 @@ esac
 exit 0
 `
 
-// gitShim hangs or fails a git run whose arguments hold a marked string.
+// gitShim hangs or fails a git run whose arguments hold a marked string, or
+// runs a script once before it.
 const gitShim = `#!/bin/sh
 S="$(dirname "$0")"
 if [ -s "$S/hang" ] && printf '%s' "$*" | grep -qF -f "$S/hang"; then exec sleep 60; fi
 if [ -s "$S/fail" ] && printf '%s' "$*" | grep -qF -f "$S/fail"; then echo "fatal: broken" >&2; exit 128; fi
+if [ -s "$S/hook" ] && printf '%s' "$*" | grep -qF -f "$S/hook" && mv "$S/hookrun" "$S/hookran" 2>/dev/null; then sh "$S/hookran"; fi
 exec REALGIT "$@"
 `
 
@@ -205,6 +207,18 @@ func (h *harness) breakGit(how string, r *testRepo, args string) {
 		h.t.Cleanup(func() { _ = os.Remove(filepath.Join(shimDir, how)) })
 	}
 	write(h.t, filepath.Join(shimDir, how), pattern, 0o600)
+}
+
+// onGit runs script once, before the first git run on r that holds args. It
+// needs shimGit.
+func (h *harness) onGit(r *testRepo, args, script string) {
+	h.t.Cleanup(func() {
+		for _, name := range []string{"hook", "hookrun", "hookran"} {
+			_ = os.Remove(filepath.Join(shimDir, name))
+		}
+	})
+	write(h.t, filepath.Join(shimDir, "hook"), r.path+args+"\n", 0o600)
+	write(h.t, filepath.Join(shimDir, "hookrun"), script+"\n", 0o700)
 }
 
 func (h *harness) start() {

@@ -118,8 +118,14 @@ func (w *worker) stamp() string {
 	return b.String()
 }
 
-func runnerFor(cfg Config, path, remote string, slots *source.Slots) source.Runner {
-	return source.Runner{Bin: cfg.Rig, Repo: path, Remote: remote, Stderr: cfg.Stderr, Slots: slots}
+func runnerFor(cfg Config, path string, slots *source.Slots) source.Runner {
+	return source.Runner{Bin: cfg.Rig, Repo: path, Stderr: cfg.Stderr, Slots: slots}
+}
+
+func (w *worker) isTemporary() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.temporary
 }
 
 // isRecordOf compares as Decide does.
@@ -153,32 +159,13 @@ func machineRemotes(in []source.Remote) []machine.Remote {
 	return out
 }
 
-// remoteName is the remote the repo key comes from: the record's, else origin,
-// else the only one.
-func remoteName(ctx context.Context, path string, rec machine.Repo) (string, error) {
-	if rec.Remote != "" {
-		return rec.Remote, nil
-	}
-	name, err := source.ResolveRemote(ctx, path, "")
-	// It calls one remote of another name ambiguous too.
-	if errors.Is(err, source.ErrAmbiguousRemote) {
-		remotes, rerr := source.Runner{Repo: path}.Remotes(ctx)
-		if rerr != nil {
-			return "", rerr
-		}
-		if len(remotes) == 1 {
-			return remotes[0].Name, nil
-		}
-	}
-	return name, err
-}
-
 // view is what one read of the repo gave.
 type view struct {
-	file    machine.File
-	common  string
-	path    string
-	remotes []machine.Remote
+	file     machine.File
+	common   string
+	resolved bool // common came from git
+	path     string
+	remotes  []machine.Remote
 }
 
 // read reads machine.json and the repo. common is set even on an error.
@@ -192,7 +179,7 @@ func (w *worker) read(ctx context.Context) (view, error) {
 	if err != nil {
 		return v, err
 	}
-	v.common = common
+	v.common, v.resolved = common, true
 	old := ""
 	for _, rec := range v.file.Repos {
 		if filepath.Clean(rec.CommonDir) == common && rec.Path != "" {
@@ -272,7 +259,7 @@ func (w *worker) evaluate(ctx context.Context) {
 		case !d.Allowed:
 			held(&entry, v.file, d)
 		default:
-			run[server] = signature(ctx, v.path, rec)
+			run[server] = signature(basisOf(w.s.cfg.MachinePath, v.file, v.common, server, v.path, v.remotes, temporary))
 			continue
 		}
 		static = append(static, entry)
@@ -329,21 +316,6 @@ func held(entry *Pair, f machine.File, d machine.Decision) {
 	entry.Commands = machine.Commands(d.Key, server, team)
 }
 
-// signature is what a running loop was started with: the key and remote, and
-// the parts of the record it uses.
-func signature(ctx context.Context, path string, rec machine.Repo) string {
-	name, err := remoteName(ctx, path, rec)
-	key := ""
-	if err == nil {
-		key, err = source.Runner{Repo: path, Remote: name}.RepoKey(ctx)
-	}
-	if err != nil {
-		key = "error"
-	}
-	b, _ := json.Marshal([]any{key, name, rec.ReviewHeads, rec.Environment})
-	return string(b)
-}
-
 // idle says whether no pair runs.
 func (w *worker) idle() bool {
 	w.mu.Lock()
@@ -382,7 +354,8 @@ func (w *worker) apply(ctx context.Context, v view, static []Pair, run map[strin
 	w.mu.Lock()
 	var stop []*pair
 	for server, p := range w.pairs {
-		if _, ok := run[server]; !ok {
+		// A pair serves one common directory for life.
+		if _, ok := run[server]; !ok || v.resolved && p.common != v.common {
 			stop = append(stop, p)
 			delete(w.pairs, server)
 		}

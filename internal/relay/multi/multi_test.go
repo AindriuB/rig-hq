@@ -161,16 +161,29 @@ func TestServeStopsSendingWhenARepoBecomesHeld(t *testing.T) {
 	}
 }
 
-// gateOf is the gate of a pair on r, as a running pair holds it.
-func (h *harness) gateOf(s *hq, r *testRepo, key string) func(context.Context) (string, error) {
-	return gate(h.machine, s.url(), r.commonDir, runnerFor(h.cfg, r.path, "origin", nil), key)
+// gateOf is the gate of a pair that starts on r now.
+func (h *harness) gateOf(s *hq, r *testRepo) func(context.Context) (string, error) {
+	h.t.Helper()
+	read := func(ctx context.Context) (basis, error) {
+		return look(ctx, h.machine, s.url(), r.commonDir, r.path, false)
+	}
+	start, err := read(context.Background())
+	must(h.t, err)
+	return gate(read, start, func() bool { return true })
 }
 
 func TestServeGateReadsEverythingEachTime(t *testing.T) {
 	h, s := setup(t)
 	h.shimGit()
 	r := h.repo("hush", origin("hush"))
-	ask := h.gateOf(s, r, "github.com/acme/hush")
+	record := func(move string, on bool) {
+		h.update(func(f *machine.File) error {
+			f.Repos = []machine.Repo{{CommonDir: r.commonDir, Repo: "github.com/acme/hush", Server: s.url(), On: on, Move: move}}
+			return nil
+		})
+	}
+	record("moving", true)
+	ask := h.gateOf(s, r)
 	ctx := context.Background()
 	open := func(what string) {
 		t.Helper()
@@ -191,12 +204,6 @@ func TestServeGateReadsEverythingEachTime(t *testing.T) {
 	r.git("remote", "set-url", "origin", origin("hush"))
 	open("the remote is back")
 
-	record := func(move string, on bool) {
-		h.update(func(f *machine.File) error {
-			f.Repos = []machine.Repo{{CommonDir: r.commonDir, Repo: "github.com/acme/hush", Server: s.url(), On: on, Move: move}}
-			return nil
-		})
-	}
 	record("old", true)
 	shut("the pair is old")
 	record("moved", false)
@@ -213,8 +220,6 @@ func TestServeGateReadsEverythingEachTime(t *testing.T) {
 
 	h.breakGit("fail", r, " remote get-url")
 	shut("git fails")
-	h.breakGit("fail", r, " remote get-url origin")
-	shut("git fails to give the key")
 	h.breakGit("fail", r, "")
 	open("git works")
 
@@ -1112,6 +1117,22 @@ func TestServeGateHoldsAJoinPartWay(t *testing.T) {
 
 // attemptOn runs one attempt of a pair, with no worker to hold it back.
 func (h *harness) attemptOn(s *hq, r *testRepo) Pair {
+	return h.attemptWith(s, r, func(_ *relay.Loop, end func()) { end() })
+}
+
+// attemptCycle runs one attempt up to the first wait of its loop, so after one
+// cycle and its reports.
+func (h *harness) attemptCycle(s *hq, r *testRepo) Pair {
+	return h.attemptWith(s, r, func(l *relay.Loop, end func()) {
+		wait := l.Wait
+		l.Wait = func(ctx context.Context, d time.Duration) error {
+			end()
+			return wait(ctx, d)
+		}
+	})
+}
+
+func (h *harness) attemptWith(s *hq, r *testRepo, tune func(*relay.Loop, func())) Pair {
 	cfg := h.cfg
 	cfg.Log = slog.New(slog.DiscardHandler)
 	cfg.After = time.After
@@ -1122,7 +1143,7 @@ func (h *harness) attemptOn(s *hq, r *testRepo) Pair {
 	// The deadline only ends a hang; an attempt that reaches its loop is ended there.
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	srv.cfg.Tune = func(*relay.Loop) { cancel() }
+	srv.cfg.Tune = func(l *relay.Loop) { tune(l, cancel) }
 	p.attempt(ctx)
 	return p.status()
 }
@@ -1152,7 +1173,7 @@ func TestServeAnAttemptTakesNoLockForAHeldOrOldPair(t *testing.T) {
 func TestServeNamesWhyALoopStopped(t *testing.T) {
 	t.Parallel()
 	h, s := setup(t)
-	refused := &refusal{machine.Decision{Why: machine.NoRemote}}
+	refused := &refusal{machine.Decision{Why: machine.NoRemote}.Reason()}
 	command := "rig-relay login --server '" + s.url() + "'"
 	for _, c := range []struct {
 		name, account, state, command, reason string
@@ -1260,6 +1281,9 @@ func TestServeSaysWhyAJoinStopped(t *testing.T) {
 			if (c.state == SignInRequired) != (len(p.Commands) == 1) {
 				t.Fatalf("commands %v", p.Commands)
 			}
+			if refused := c.code == 401 || c.code == 403; refused == p.LastFailure.IsZero() {
+				t.Fatalf("last failure %v", p.LastFailure)
+			}
 		})
 	}
 }
@@ -1276,7 +1300,9 @@ func TestServeARefusedCheckStopsThePair(t *testing.T) {
 	}
 	r := h.repo("app", origin("app"))
 	h.start()
-	h.state(r, s.url(), SignInRequired, 10*time.Second)
+	if p := h.state(r, s.url(), SignInRequired, 10*time.Second); p.LastFailure.IsZero() {
+		t.Fatalf("no last failure: %+v", p)
+	}
 }
 
 func TestServeWaitsAreShortAgainAfterADelivery(t *testing.T) {
@@ -1883,5 +1909,428 @@ func TestServeSavesARenewedLoginWhenItStops(t *testing.T) {
 	h.stop()
 	if got := saved(); got != "refresh-1" {
 		t.Fatalf("after the stop the store holds %q", got)
+	}
+}
+
+// record writes r's only record at s, as the move would.
+func (h *harness) record(s *hq, r *testRepo, change func(*machine.Repo)) {
+	h.t.Helper()
+	rec := machine.Repo{CommonDir: r.commonDir, Server: s.url(), On: true, Team: "t1", Move: "moved"}
+	if change != nil {
+		change(&rec)
+	}
+	h.update(func(f *machine.File) error { f.Repos = []machine.Repo{rec}; return nil })
+}
+
+// link points cur at r, in place of what it led to.
+func link(t *testing.T, r *testRepo, cur string) {
+	t.Helper()
+	_ = os.Remove(cur)
+	must(t, os.Symlink(r.path, cur))
+}
+
+func TestServeStopsReadingAPathThatLeadsToAnotherClone(t *testing.T) {
+	t.Parallel()
+	h, s := setup(t)
+	a, b := h.repo("app", origin("app")), h.unrecorded("app-b", origin("app"))
+	cur := a.path + "-cur"
+	link(t, a, cur)
+	h.record(s, a, func(r *machine.Repo) { r.Path = cur })
+	h.start()
+	h.arrives(s, a.event(), 10*time.Second)
+	b.event()
+	b.event()
+	link(t, b, cur)
+	h.arrives(s, a.event(), 10*time.Second)
+	if got := s.carrying("ev-app-b"); len(got) != 0 {
+		t.Fatalf("the other clone's events went out: %v", got)
+	}
+}
+
+func TestServeAWorkerFollowsItsDirectoryToAnotherClone(t *testing.T) {
+	t.Parallel()
+	h, s := setup(t)
+	a, b := h.unrecorded("app", origin("app")), h.unrecorded("app-b", origin("app"))
+	cur := a.path + "-cur"
+	link(t, a, cur)
+	(&testRepo{t: t, commonDir: filepath.Join(cur, ".git")}).record(h.home)
+	h.start()
+	h.arrives(s, a.event(), 10*time.Second)
+	link(t, b, cur)
+	// Something changes, so the repo is read again.
+	h.allow("github.com/elsewhere/*", s, "t1")
+	h.arrives(s, b.event(), 10*time.Second)
+}
+
+func TestServeSendsNothingOnceItsLockFileIsReplaced(t *testing.T) {
+	t.Parallel()
+	h, s := setup(t)
+	s.mode = "oidc"
+	var down atomic.Bool
+	s.hook = func(w http.ResponseWriter, req *http.Request, _ []byte) bool {
+		if !down.Load() || req.URL.Path != "/v1/events" {
+			return false
+		}
+		w.WriteHeader(500)
+		return true
+	}
+	h.cfg.sleep = func(time.Duration) <-chan time.Time { return time.After(50 * time.Millisecond) }
+	r := h.repo("app", origin("app"))
+	h.start()
+	h.arrives(s, r.event(), 10*time.Second)
+	down.Store(true)
+	id := r.event()
+	eventually(t, 10*time.Second, "the batch is tried again", func() bool { return len(s.carrying(id)) >= 2 })
+	// Cloned again at the same path, and an old relay locks it.
+	next := h.unrecorded("app-next", origin("app"))
+	d, err := state.Open(next.commonDir, s.url())
+	must(t, err)
+	unlock, err := d.Lock()
+	must(t, err)
+	t.Cleanup(func() { _ = unlock() })
+	must(t, os.Rename(r.path, r.path+"-before"))
+	must(t, os.Rename(next.path, r.path))
+	time.Sleep(500 * time.Millisecond)
+	down.Store(false)
+	time.Sleep(time.Second)
+	if s.has(id) {
+		t.Fatal("sent beside the relay that holds the lock")
+	}
+	h.state(r, s.url(), WaitingForLock, 10*time.Second)
+}
+
+// A task that asks for a review, which the relay reports with its head.
+const reviewTask = `[{"id":"t-1","recordedState":"implementing","headSha":"0123456789012345678901234567890123456789",` +
+	`"fields":{"reviewRequest":"{\"v\":1,\"task\":\"t-1\",\"state\":\"implementing\"}"}}]`
+
+func TestServeReportsNoHeadsTurnedOffWhileItStarts(t *testing.T) {
+	h, s := setup(t)
+	h.shimGit()
+	s.mode = "oidc"
+	r := h.repo("app", origin("app"))
+	write(t, filepath.Join(r.commonDir, "fake", "tasks"), reviewTask, 0o644)
+	sent := func(heads bool) {
+		h.record(s, r, func(rec *machine.Repo) {
+			rec.Repo, rec.Account, rec.ReviewHeads = "github.com/acme/app", s.url(), heads
+		})
+	}
+	sent(false)
+	off, err := os.ReadFile(h.machine)
+	must(t, err)
+	write(t, h.machine+".off", string(off), 0o600)
+	sent(true)
+	h.onGit(r, " remote get-url", "cp '"+h.machine+".off' '"+h.machine+"'")
+	r.event()
+	h.attemptCycle(s, r)
+	if got := s.carrying("reviewHeads"); len(got) != 0 {
+		t.Fatalf("heads reported after they were turned off: %v", got)
+	}
+}
+
+func TestServeSendsNothingUnderARemoteThatStoppedCounting(t *testing.T) {
+	h, s := setup(t)
+	h.shimGit()
+	r := h.repo("app", "")
+	r.git("remote", "add", "fork", origin("app"))
+	h.onGit(r, " remote get-url", "git -C '"+r.path+"' remote add origin "+origin("new-name"))
+	r.event()
+	h.attemptCycle(s, r)
+	if got := s.carrying("acme/app"); len(got) != 0 {
+		t.Fatalf("sent under the key of the remote chosen before origin came: %v", got)
+	}
+}
+
+func TestServeSendsThroughAChosenRemoteNamedLikeAURL(t *testing.T) {
+	t.Parallel()
+	h, s := setup(t)
+	const name = "https://bob@github.com/acme/app"
+	r := h.repo("app", "")
+	r.git("config", "remote."+name+".url", origin("app"))
+	h.record(s, r, func(rec *machine.Repo) { rec.Remote = name })
+	id := r.event()
+	p := h.attemptCycle(s, r)
+	if !s.has(id) {
+		t.Fatalf("not sent: %+v", p)
+	}
+}
+
+func TestServeAJoinDoesNotBringBackARemovedRecord(t *testing.T) {
+	t.Parallel()
+	h, s := setup(t)
+	r := h.repo("app", origin("app"))
+	h.record(s, r, nil)
+	s.hook = func(_ http.ResponseWriter, req *http.Request, _ []byte) bool {
+		if req.URL.Path == "/v1/relay-tokens" {
+			h.update(func(f *machine.File) error { f.Repos = nil; return nil })
+		}
+		return false
+	}
+	h.attemptOn(s, r)
+	f, err := machine.Load(h.machine)
+	must(t, err)
+	if len(f.Repos) != 0 {
+		t.Fatalf("the record is back: %+v", f.Repos)
+	}
+}
+
+// The token for the new name ends the old one, and the repo is renamed back
+// before the join is recorded.
+func TestServeGetsANewTokenAfterARenameIsTakenBack(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name string
+		lost bool
+	}{{"the answer is lost", true}, {"the record changes under the join", false}} {
+		t.Run(c.name, func(t *testing.T) {
+			h, s := setup(t)
+			h.cfg.After = func(time.Duration) <-chan time.Time { return time.After(100 * time.Millisecond) }
+			r := h.repo("app", origin("app"))
+			h.start()
+			h.arrives(s, r.event(), 10*time.Second)
+			var once atomic.Bool
+			s.set(func() {
+				s.hook = func(_ http.ResponseWriter, req *http.Request, body []byte) bool {
+					if req.URL.Path != "/v1/relay-tokens" || req.Method != http.MethodPost ||
+						!strings.Contains(string(body), "new-name") || once.Swap(true) {
+						return false
+					}
+					s.set(func() {
+						for tok := range s.tokens {
+							s.refuse[tok] = true
+						}
+					})
+					if !c.lost {
+						h.update(func(f *machine.File) error { f.Repos[0].Environment = "lab-bench"; return nil })
+					}
+					r.git("remote", "set-url", "origin", origin("app"))
+					if c.lost {
+						panic(http.ErrAbortHandler)
+					}
+					return false
+				}
+			})
+			r.git("remote", "set-url", "origin", origin("new-name"))
+			eventually(t, 10*time.Second, "a token is asked for the new name", once.Load)
+			h.arrives(s, r.event(), 15*time.Second)
+		})
+	}
+}
+
+func TestServeWaitsLongerWhileDifferencesKeepComing(t *testing.T) {
+	t.Parallel()
+	h, s := setup(t)
+	s.mode = "oidc"
+	var differ atomic.Int32
+	differ.Store(3)
+	// A failed send, and by the next try the record's team is another.
+	s.hook = func(w http.ResponseWriter, _ *http.Request, body []byte) bool {
+		if !strings.Contains(string(body), "ev-app") || differ.Add(-1) < 0 {
+			return false
+		}
+		h.update(func(f *machine.File) error {
+			f.Repos[0].Team = map[string]string{"t1": "t2", "t2": "t1"}[f.Repos[0].Team]
+			return nil
+		})
+		w.WriteHeader(500)
+		return true
+	}
+	d := &delays{}
+	h.cfg.After = d.after
+	h.cfg.sleep = func(time.Duration) <-chan time.Time { return time.After(50 * time.Millisecond) }
+	h.cfg.Tune = func(l *relay.Loop) { l.WorkflowChecks = nil }
+	r := h.repo("app", origin("app"))
+	first := r.event()
+	h.start()
+	h.arrives(s, first, 15*time.Second)
+	h.state(r, s.url(), Delivering, 5*time.Second)
+	// Some cycles, so that the delivery is seen.
+	time.Sleep(time.Second)
+	differ.Store(1)
+	h.arrives(s, r.event(), 10*time.Second)
+	want := []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, time.Second}
+	if got := d.all(); !slices.Equal(got, want) {
+		t.Fatalf("delays %v", got)
+	}
+}
+
+// The login is renewed after the gate was asked, and the repo is denied while
+// the issuer answers.
+func TestServeAsksTheGateAgainAfterALoginRenewal(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name   string
+		joined bool
+	}{{"while joining", false}, {"while sending", true}} {
+		t.Run(c.name, func(t *testing.T) {
+			h, s := newHarness(t), newHQ(t)
+			s.mode = "oidc"
+			var issuer *httptest.Server
+			issuer = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.URL.Path == "/token" {
+					h.update(func(f *machine.File) error { return f.Deny(owner + "/app") })
+					_, _ = io.WriteString(w, `{"access_token":"access-1","refresh_token":"refresh-1","expires_in":3600}`)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"issuer": issuer.URL, "authorization_endpoint": issuer.URL + "/auth",
+					"token_endpoint": issuer.URL + "/token", "jwks_uri": issuer.URL + "/jwks"})
+			}))
+			t.Cleanup(issuer.Close)
+			b, _ := json.Marshal(login.Credential{Kind: "oidc", Issuer: issuer.URL, ClientID: "relay",
+				Access: "access-0", Refresh: "refresh-0", Expiry: time.Now().Add(-time.Hour)})
+			must(t, secret.File(h.creds).Set(context.Background(), s.url(), string(b)))
+			must(t, login.Record(h.machine, s.url(), machine.Store{Kind: "file", File: h.creds}))
+			h.allow(rule, s, "t1")
+			r := h.repo("app", origin("app"))
+			if c.joined {
+				h.update(func(f *machine.File) error {
+					f.Repos = []machine.Repo{{CommonDir: r.commonDir, Repo: "github.com/acme/app", Server: s.url(), On: true, Team: "t1", Account: s.url(), Move: "moved"}}
+					return nil
+				})
+			}
+			r.event()
+			p := h.attemptCycle(s, r)
+			if got := s.requests(); len(got) != 0 {
+				t.Fatalf("sent after the repo was denied: %v", got)
+			}
+			// The login was not refused.
+			if p.State != Held || len(p.Commands) != 0 {
+				t.Fatalf("pair %+v", p)
+			}
+		})
+	}
+}
+
+// One change at a time: each ends the attempt, and nothing is sent.
+func TestServeGateEndsAnAttemptOnAnyChange(t *testing.T) {
+	t.Parallel()
+	record := func(change func(*machine.Repo)) func(*harness, *testRepo) {
+		return func(h *harness, _ *testRepo) {
+			h.update(func(f *machine.File) error { change(&f.Repos[0]); return nil })
+		}
+	}
+	for _, c := range []struct {
+		name   string
+		change func(h *harness, r *testRepo)
+	}{
+		{"account", record(func(r *machine.Repo) { r.Account = "svc:other" })},
+		{"environment", record(func(r *machine.Repo) { r.Environment = "lab" })},
+		{"review heads", record(func(r *machine.Repo) { r.ReviewHeads = true })},
+		{"record's team", record(func(r *machine.Repo) { r.Team = "t2" })},
+		{"record's repo", record(func(r *machine.Repo) { r.Repo = "github.com/acme/app" })},
+		{"record's path", record(func(r *machine.Repo) { r.Path = "/elsewhere" })},
+		{"move", record(func(r *machine.Repo) { r.Move = "moving" })},
+		{"record removed", func(h *harness, _ *testRepo) {
+			h.update(func(f *machine.File) error { f.Repos = nil; return nil })
+		}},
+		{"store", func(h *harness, _ *testRepo) {
+			h.update(func(f *machine.File) error { f.Stores = nil; return nil })
+		}},
+		{"rule's team", func(h *harness, _ *testRepo) {
+			h.update(func(f *machine.File) error { f.Rules[0].Team = "t2"; return nil })
+		}},
+		{"remote's name", func(_ *harness, r *testRepo) { r.git("remote", "rename", "origin", "upstream") }},
+		{"key", func(_ *harness, r *testRepo) { r.git("remote", "set-url", "origin", origin("other")) }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h, s := setup(t)
+			r := h.repo("app", origin("app"))
+			// The record names no team, so the rule's counts.
+			h.record(s, r, func(rec *machine.Repo) { rec.Team = "" })
+			ask := h.gateOf(s, r)
+			if _, err := ask(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			c.change(h, r)
+			if key, err := ask(context.Background()); !errors.Is(err, errChanged) || key != "" {
+				t.Fatalf("the gate gave %q, %v", key, err)
+			}
+		})
+	}
+}
+
+func TestServeGateRefusesATemporaryRepoWithNoRecord(t *testing.T) {
+	t.Parallel()
+	h, s := setup(t)
+	r := h.repo("app", origin("app"))
+	var held *refusal
+	_, err := look(context.Background(), h.machine, s.url(), r.commonDir, r.path, true)
+	if !errors.As(err, &held) {
+		t.Fatalf("err %v", err)
+	}
+}
+
+// The cursor is touched only while the lock is the attempt's, and saved only if
+// the gate still allows: a scan with no items sends nothing.
+func TestServeTheCursorIsKeptToTheAttempt(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	common := h.unrecorded("app", "").commonDir
+	dir, err := state.Open(common, "https://hq")
+	must(t, err)
+	scratch := filepath.Join(dir.Path(), "cursor.next")
+	var refuse error
+	locked := true
+	cursor := observedState{dir, &observed{}, func() error { return refuse }, func() bool { return locked }}
+	write(t, scratch, "theirs", 0o600)
+	locked = false
+	if _, _, err := cursor.Begin(); !errors.Is(err, errChanged) {
+		t.Fatalf("begin: %v", err)
+	}
+	must(t, cursor.Abort())
+	if got, _ := os.ReadFile(scratch); string(got) != "theirs" {
+		t.Fatalf("scratch cursor %q", got)
+	}
+	locked, refuse = true, errChanged
+	if err := cursor.Commit(); !errors.Is(err, errChanged) || cursor.o.committed || dir.Saved() {
+		t.Fatalf("commit: %v, saved %v", err, dir.Saved())
+	}
+	refuse = nil
+	must(t, cursor.Commit())
+	if !dir.Saved() {
+		t.Fatal("not saved")
+	}
+}
+
+func TestServeAChangeEndsAnAttemptStillReading(t *testing.T) {
+	t.Parallel()
+	ends := 0
+	p := &pair{kick: make(chan struct{}, 1), abort: func() { ends++ }, watched: "a"}
+	p.update("new", "a")
+	if ends != 0 {
+		t.Fatalf("ended with nothing changed")
+	}
+	p.update("new", "b")
+	if ends != 1 {
+		t.Fatalf("%d ends", ends)
+	}
+}
+
+// slowTokens gives the same token, after a wait.
+type slowTokens struct{ wait time.Duration }
+
+func (s *slowTokens) Token(context.Context) (string, error) {
+	time.Sleep(s.wait)
+	return "tok", nil
+}
+
+// A renewal that hangs and fails leaves the old token in use.
+func TestServeAsksAgainAfterASlowTokenFetch(t *testing.T) {
+	t.Parallel()
+	asked := 0
+	src := &slowTokens{}
+	a := &askedTokens{TokenSource: src, gate: func(context.Context) (string, error) { asked++; return "k", nil }}
+	for range 3 {
+		_, err := a.Token(context.Background())
+		must(t, err)
+	}
+	if asked != 1 {
+		t.Fatalf("asked %d times for one token", asked)
+	}
+	src.wait = 2 * renewalWait
+	_, err := a.Token(context.Background())
+	must(t, err)
+	if asked != 2 {
+		t.Fatalf("asked %d times", asked)
 	}
 }
