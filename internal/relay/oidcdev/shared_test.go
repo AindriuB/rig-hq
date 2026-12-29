@@ -519,3 +519,19 @@ func TestSharedLoginTransportErrorHidesTokens(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+// rig-relay login replaces the login while the holder still has an unsaved one.
+func TestSharedLoginAdoptedStoredReplacesUnsaved(t *testing.T) {
+	f := newFake(t)
+	var sent []string
+	issue(f, &sent)
+	l := newLogin(stale("old"))
+	s := l.source(f)
+	l.failSaves(errors.New("keychain locked"))
+	wantToken(t, s, "access-new")
+	l.set(valid("other"))
+	if err := s.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	wantToken(t, s, "access-other")
+}
