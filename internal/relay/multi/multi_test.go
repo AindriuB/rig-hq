@@ -1096,8 +1096,10 @@ func (h *harness) attemptOn(s *hq, r *testRepo) Pair {
 		logins: map[[2]string]bool{}, lost: map[pairID]bool{},
 		sources: &login.Sources{Store: login.MachineStores(h.machine)}}
 	p := &pair{w: &worker{s: srv}, server: s.url(), common: r.commonDir, kick: make(chan struct{}, 1)}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	// The deadline only ends a hang; an attempt that reaches its loop is ended there.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
+	srv.cfg.Tune = func(*relay.Loop) { cancel() }
 	p.attempt(ctx)
 	return p.status()
 }
