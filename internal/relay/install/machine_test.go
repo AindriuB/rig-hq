@@ -187,12 +187,15 @@ func TestMachineUnitHoldsNoRepoOrLogin(t *testing.T) {
 func TestMachineUnitRefusesBadSpec(t *testing.T) {
 	b := newMachineBox(t, "")
 	for name, edit := range map[string]func(*MachineSpec){
-		"relative config": func(s *MachineSpec) { s.Config = "config.json" },
-		"relative rig":    func(s *MachineSpec) { s.Rig = "rig" },
-		"relative relay":  func(s *MachineSpec) { s.RigRelay = "rig-relay" },
-		"newline in PATH": func(s *MachineSpec) { s.Path = "/bin\nExecStartPre=/bin/x" },
-		"newline":         func(s *MachineSpec) { s.Config = "/a\nExecStartPre=/bin/x" },
-		"no interval":     func(s *MachineSpec) { s.Interval = "" },
+		"relative config":     func(s *MachineSpec) { s.Config = "config.json" },
+		"relative rig":        func(s *MachineSpec) { s.Rig = "rig" },
+		"relative relay":      func(s *MachineSpec) { s.RigRelay = "rig-relay" },
+		"newline in PATH":     func(s *MachineSpec) { s.Path = "/bin\nExecStartPre=/bin/x" },
+		"newline":             func(s *MachineSpec) { s.Config = "/a\nExecStartPre=/bin/x" },
+		"no interval":         func(s *MachineSpec) { s.Interval = "" },
+		"newline in rig":      func(s *MachineSpec) { s.Rig = "/x/rig\nExecStartPre=/bin/x" },
+		"newline in relay":    func(s *MachineSpec) { s.RigRelay = "/x/rig-relay\nExecStartPre=/bin/x" },
+		"newline in interval": func(s *MachineSpec) { s.Interval = "2s\nExecStartPre=/bin/x" },
 	} {
 		s := machineSpec()
 		edit(&s)
@@ -213,6 +216,8 @@ func TestMachineUnitFailedInstallIsAnError(t *testing.T) {
 		m    Machine
 		fail string
 	}{
+		{launchd{}, "bootout*"},
+		{launchd{}, "enable*"},
 		{launchd{}, "bootstrap*"},
 		{systemd{}, "*daemon-reload*"},
 		{systemd{}, "*enable*"},
@@ -225,6 +230,50 @@ func TestMachineUnitFailedInstallIsAnError(t *testing.T) {
 		if strings.Contains(b.out.String(), "installed") {
 			t.Errorf("%T: failing %s printed %q", c.m, c.fail, b.out)
 		}
+	}
+	// A file that cannot be written where it belongs.
+	for name, block := range map[string]func(machineBox) string{
+		"log folder": func(b machineBox) string { return filepath.Join(b.home, "Library", "Logs") },
+		"plist":      func(b machineBox) string { return filepath.Join(b.plist(), "x") },
+		"unit":       func(b machineBox) string { return filepath.Join(b.unit(), "x") },
+	} {
+		b := newMachineBox(t, "")
+		put(t, block(b), "x")
+		var m Machine = launchd{}
+		if name == "unit" {
+			m = systemd{}
+		}
+		if err := m.InstallMachine(context.Background(), machineSpec(), b.env); err == nil {
+			t.Errorf("%s blocked: %T installed", name, m)
+		}
+	}
+}
+
+// Without a home folder there is no service file to act on.
+func TestMachineUnitNoHomeIsAnError(t *testing.T) {
+	b := newMachineBox(t, "")
+	t.Chdir(t.TempDir()) // a relative path must not land in the package
+	b.env.Getenv = func(string) string { return "" }
+	ctx := context.Background()
+	for _, m := range []Machine{launchd{}, systemd{}} {
+		if err := m.InstallMachine(ctx, machineSpec(), b.env); err == nil {
+			t.Errorf("%T: installed", m)
+		}
+		if _, err := m.StatusMachine(ctx, b.env); err == nil {
+			t.Errorf("%T: reported a status", m)
+		}
+		if err := m.RemoveMachine(ctx, b.env); err == nil {
+			t.Errorf("%T: removed", m)
+		}
+	}
+	// An agent file under the current folder is not the user's.
+	put(t, filepath.Join("Library", "LaunchAgents", "x.plist"), "x")
+	b = newMachineBox(t, `print\ *) echo 'Could not find service' >&2; [ -f "$UP" ] || exit 113;;
+bootstrap*) touch "$UP";;`)
+	t.Setenv("UP", filepath.Join(t.TempDir(), "up"))
+	b.env.Getenv = func(string) string { return "" }
+	if err := (launchd{}).StartService(ctx, "x", b.env); err == nil {
+		t.Errorf("start succeeded with no home")
 	}
 }
 
@@ -358,6 +407,17 @@ func TestMachineUnitFailedStopAndDisableAreErrors(t *testing.T) {
 			t.Errorf("%T: failing disable accepted", m)
 		}
 	}
+	// The unit file is gone and the stop that follows fails.
+	b = newMachineBox(t, `*disable*) echo 'Unit x.service does not exist' >&2; exit 1;;
+*stop*) echo boom >&2; exit 1;;`)
+	if err := (systemd{}).DisableMachine(ctx, b.env); err == nil {
+		t.Errorf("failing stop after a missing unit file accepted")
+	}
+	// Only the stop half of a launchd disable fails.
+	b = newMachineBox(t, `bootout*) echo boom >&2; exit 1;;`)
+	if err := (launchd{}).DisableMachine(ctx, b.env); err == nil {
+		t.Errorf("failing bootout accepted")
+	}
 }
 
 func TestMachineUnitStartByName(t *testing.T) {
@@ -389,6 +449,10 @@ print\ *) [ -f %q ] || { echo 'Could not find service' >&2; exit 113; };;`, up, 
 bootstrap*) touch "$UP";;
 print-disabled*) echo '"com.me.relay" => disabled';;`,
 		"launchd loaded but disabled": `print-disabled*) echo '"com.me.relay" => disabled';;`,
+		"launchd enable fails":        `enable*) exit 1;;`,
+		"launchd kickstart fails":     `kickstart*) exit 1;;`,
+		"launchd print fails": `print\ *) [ -f "$UP" ] || { echo boom >&2; exit 1; };;
+bootstrap*) touch "$UP";;`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv("UP", filepath.Join(t.TempDir(), "up"))
@@ -399,6 +463,27 @@ print-disabled*) echo '"com.me.relay" => disabled';;`,
 			}
 		})
 	}
+	t.Run("launchd no file", func(t *testing.T) {
+		b := newMachineBox(t, `print\ *) echo 'Could not find service' >&2; [ -f "$UP" ] || exit 113;;
+bootstrap*) touch "$UP";;`)
+		t.Setenv("UP", filepath.Join(t.TempDir(), "up"))
+		handMade(b)
+		// launchd loads .plist files only; a backup beside them is not one.
+		put(t, filepath.Join(b.home, "Library", "LaunchAgents", "old.plist.bak"), "<key>Label</key><string>com.me.absent</string>")
+		if err := (launchd{}).StartService(ctx, "com.me.absent", b.env); err == nil {
+			t.Errorf("start succeeded after %q", b.calls(t))
+		}
+	})
+	// A binary plist has no Label text to match, so the name has to do.
+	t.Run("launchd named after label", func(t *testing.T) {
+		up := filepath.Join(t.TempDir(), "up")
+		b := newMachineBox(t, fmt.Sprintf(`bootstrap*) touch %q;;
+print\ *) [ -f %q ] || { echo 'Could not find service' >&2; exit 113; };;`, up, up))
+		put(t, filepath.Join(b.home, "Library", "LaunchAgents", "com.me.bin.plist"), "bplist00")
+		if err := (launchd{}).StartService(ctx, "com.me.bin", b.env); err != nil {
+			t.Fatal(err)
+		}
+	})
 	t.Run("launchd loaded", func(t *testing.T) {
 		b := newMachineBox(t, "")
 		if err := (launchd{}).StartService(ctx, "com.me.relay", b.env); err != nil {
@@ -409,6 +494,14 @@ print-disabled*) echo '"com.me.relay" => disabled';;`,
 			t.Errorf("calls %q want %q", got, want)
 		}
 	})
+	for _, fail := range []string{"daemon-reload", "enable", "start"} {
+		t.Run("systemd "+fail+" fails", func(t *testing.T) {
+			b := newMachineBox(t, "*"+fail+"*) exit 1;;")
+			if err := (systemd{}).StartService(ctx, "mine.service", b.env); err == nil {
+				t.Errorf("start succeeded after %q", b.calls(t))
+			}
+		})
+	}
 	t.Run("systemd", func(t *testing.T) {
 		b := newMachineBox(t, "")
 		if err := (systemd{}).StartService(ctx, "mine.service", b.env); err != nil {
@@ -524,6 +617,11 @@ func TestMachineUnitRemove(t *testing.T) {
 		}
 		if err := m.RemoveMachine(ctx, b.env); err != nil {
 			t.Errorf("%T: second remove: %v", m, err)
+		}
+		// A service file that cannot be deleted.
+		put(t, filepath.Join(own, "x"), "x")
+		if err := m.RemoveMachine(ctx, b.env); err == nil {
+			t.Errorf("%T: failed remove accepted", m)
 		}
 	}
 }
