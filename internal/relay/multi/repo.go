@@ -51,6 +51,22 @@ func (w *worker) snapshot() (entries []Pair, common string, evaluated bool) {
 	return entries, w.common, w.evaluated
 }
 
+// wakeBlind starts at once the pairs whose last read failed, now that the repo
+// can be read. Unless it had recovered, only once until a clean cycle, so that a
+// failure only the pair sees still backs off.
+func (w *worker) wakeBlind(recovered bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, p := range w.pairs {
+		p.mu.Lock()
+		if p.blind && (recovered || !p.retried) {
+			p.blind, p.retried = false, true
+			p.wake()
+		}
+		p.mu.Unlock()
+	}
+}
+
 func (w *worker) kickPairs() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -65,17 +81,25 @@ func (w *worker) run(ctx context.Context) {
 	defer tick.Stop()
 	var seen string
 	var at time.Time
+	asked := false // a pair could not read
 	for {
 		stamp := w.stamp()
-		if stamp != seen || time.Since(at) >= fullEvery || (w.failed && time.Since(at) >= evalRetry) {
+		if asked || stamp != seen || time.Since(at) >= fullEvery || (w.failed && time.Since(at) >= evalRetry) {
 			seen, at = stamp, time.Now()
+			recovered := w.failed
 			w.evaluate(ctx)
+			if !w.failed {
+				w.wakeBlind(recovered)
+			}
 			w.s.changed()
 		}
+		asked = false
 		select {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
+		case <-w.kick:
+			asked = true
 		}
 	}
 }

@@ -48,6 +48,24 @@ type pair struct {
 	watched string // the settings and remotes last seen
 	abort   context.CancelFunc
 	healthy bool // the attempt has delivered since it started
+	blind   bool // the attempt could not read the repo or machine.json
+	retried bool // woken for that since the last clean cycle
+}
+
+// sawRead notes a read of the repo or machine.json that failed, not one that
+// held the pair, and asks the worker to read too.
+func (p *pair) sawRead(ctx context.Context, err error) {
+	var held *refusal
+	if err == nil || ctx.Err() != nil || errors.As(err, &held) || errors.Is(err, errOld) {
+		return
+	}
+	p.mu.Lock()
+	p.blind = true
+	p.mu.Unlock()
+	select {
+	case p.w.kick <- struct{}{}:
+	default:
+	}
 }
 
 func (p *pair) stop() {
@@ -142,7 +160,7 @@ func (p *pair) run(ctx context.Context) {
 		}
 		actx, abort := context.WithCancel(ctx)
 		p.mu.Lock()
-		p.abort, p.sig, p.healthy = abort, "", false
+		p.abort, p.sig, p.healthy, p.blind = abort, "", false, false
 		p.mu.Unlock()
 		how := p.guarded(actx)
 		aborted := actx.Err() != nil
@@ -214,18 +232,22 @@ func (p *pair) attempt(ctx context.Context) (how ending) {
 	// Step 1: the decision.
 	f, err := machine.Load(s.cfg.MachinePath)
 	if err != nil {
+		p.sawRead(ctx, err)
 		fail(err)
 		return
 	}
 	rec, _ := recordOf(f, p.common, p.server)
 	common, err := source.Runner{Repo: p.common}.CommonDir(ctx)
 	if err != nil {
+		p.sawRead(ctx, err)
 		fail(errors.New(reasonOf(err)))
 		return
 	}
 	read := func(held string) func(context.Context) (basis, error) {
 		return func(ctx context.Context) (basis, error) {
-			return look(ctx, s.cfg.MachinePath, p.server, common, held, p.w.isTemporary())
+			b, err := look(ctx, s.cfg.MachinePath, p.server, common, held, p.w.isTemporary())
+			p.sawRead(ctx, err)
+			return b, err
 		}
 	}
 	start, err := read(rec.Path)(ctx)
@@ -300,6 +322,10 @@ func (p *pair) attempt(ctx context.Context) (how ending) {
 		return
 	}
 
+	// Nothing read before this attempt is used: the store recorded for the
+	// server, the account and what the store holds may all differ.
+	s.drop(ctx, p.server, p.server)
+
 	// Step 4: join.
 	account := start.rec.Account
 	renamed := start.rec.Repo != "" && start.rec.Repo != start.key
@@ -321,11 +347,14 @@ func (p *pair) attempt(ctx context.Context) (how ending) {
 		// that a later rename is seen.
 		written, err := p.write(common, start, func(r *machine.Repo) { r.Repo = start.key })
 		if err != nil {
-			return p.stopped(ctx, err, account, start.path)
+			return p.stopped(err, account, start.path)
 		}
 		start.rec = written
 	}
 	ask := gate(read(start.path), start, locked)
+	if account != p.server {
+		s.drop(ctx, p.server, account)
+	}
 
 	// Step 5: the loop.
 	environment := start.rec.Environment
@@ -377,15 +406,15 @@ func (p *pair) attempt(ctx context.Context) (how ending) {
 	}
 	switch {
 	case watch.refused != nil:
-		return p.stopped(ctx, watch.refused, account, start.path)
+		return p.stopped(watch.refused, account, start.path)
 	case code != 0:
-		return p.stopped(ctx, loop.Err(), account, start.path)
+		return p.stopped(loop.Err(), account, start.path)
 	}
 	return
 }
 
 // stopped records why a loop ended.
-func (p *pair) stopped(ctx context.Context, err error, account, path string) ending {
+func (p *pair) stopped(err error, account, path string) ending {
 	s := p.w.s
 	s.cfg.Log.Warn("pair stopped; will retry", "repo", p.common, "server", p.server, "err", err)
 	var held *refusal
@@ -411,15 +440,12 @@ func (p *pair) stopped(ctx context.Context, err error, account, path string) end
 	}
 	switch {
 	case ce.Class == client.Unauthorized && !errors.Is(ce.Cause, oidcdev.ErrIssuerUnreachable):
-		// The next attempt reads the login again.
-		s.drop(ctx, p.server, account)
 		command := "rig-relay login --server " + quote(p.server)
 		if strings.HasPrefix(account, "svc:") {
 			command = "rig-relay install --repo " + quote(path)
 		}
 		p.set(SignInRequired, text, command)
 	case ce.Class == client.Forbidden:
-		s.drop(ctx, p.server, account)
 		p.set(Retrying, "the server refused access to this repo: "+text)
 	default:
 		p.set(Retrying, text)
@@ -473,7 +499,6 @@ func (p *pair) join(ctx context.Context, j joining) (machine.Repo, error) {
 		s.lost[id] = true
 		s.mu.Unlock()
 	}
-	drop := func() { s.drop(ctx, p.server, p.server) }
 	if ctx.Err() != nil && (err != nil || res.Status != join.Ready) {
 		return machine.Repo{}, errNotJoined
 	}
@@ -485,24 +510,22 @@ func (p *pair) join(ctx context.Context, j joining) (machine.Repo, error) {
 	case errors.As(err, &held):
 		p.set(Held, held.Error())
 	case err != nil:
-		drop()
+		if serverFailed(err) {
+			p.failed(j.dir)
+		}
 		p.set(Retrying, err.Error())
 	case res.Status == join.Waiting:
 		p.set(ApprovalRequired, "waiting for approval for team "+res.Team)
 	case res.Status == join.SignIn:
-		drop()
 		p.failed(j.dir)
 		p.set(SignInRequired, "the server needs a new sign-in", j.login)
 	case res.Status == join.NoAccess:
-		drop()
 		p.failed(j.dir)
 		p.set(Retrying, "the server gives this login no access to the repo")
 	case res.Status == join.Unreachable:
+		p.failed(j.dir)
 		p.set(Retrying, fmt.Sprintf("the server cannot be reached: %v", res.Unreachable))
 	case res.Status == join.Ready:
-		if res.Account != p.server {
-			s.drop(ctx, p.server, res.Account)
-		}
 		// A new pair is recorded as moved. Remote is left as it is: only a chosen
 		// one is recorded.
 		written, err := p.write(j.common, j.start, func(r *machine.Repo) {
@@ -521,6 +544,13 @@ func (p *pair) join(ctx context.Context, j joining) (machine.Repo, error) {
 		p.set(Retrying, "the join did not finish")
 	}
 	return machine.Repo{}, errNotJoined
+}
+
+// serverFailed says whether a join ended at a request to the server, not at the
+// gate or the store.
+func serverFailed(err error) bool {
+	var step *join.StepError
+	return errors.As(err, &step) && step.Step != "read the stored token" && !errors.Is(err, onboard.ErrHeld)
 }
 
 // write changes the record the attempt started from and returns it. A record
@@ -572,6 +602,9 @@ func (o *observed) waiting() {
 	if o.posted {
 		o.p.delivered()
 	}
+	o.p.mu.Lock()
+	o.p.retried = false
+	o.p.mu.Unlock()
 	o.p.set(Delivering, "")
 }
 
@@ -608,18 +641,20 @@ func (s observedPoster) Post(ctx context.Context, src client.Source, items []cli
 		return res, nil
 	}
 	var ce *client.Error
-	if !errors.As(err, &ce) || ctx.Err() != nil {
+	// A send that timed out failed; one this pair stopped did not.
+	if !errors.As(err, &ce) || errors.Is(ctx.Err(), context.Canceled) {
 		return res, err
+	}
+	// Recorded unless the gate held it, or was cut short.
+	var asked *gateError
+	if !errors.As(err, &asked) && ce.Class != client.Held && (ce.Class != client.Retryable || ce.Cause == nil) {
+		s.o.p.failed(s.o.dir)
 	}
 	switch ce.Class {
 	case client.Unauthorized:
 		// A check or head send only warns of this: end the loop. A refused
-		// batch ends it anyway, after the loop has recorded the failure.
+		// batch ends it anyway.
 		if len(items) == 0 {
-			var asked *gateError
-			if !errors.As(err, &asked) {
-				s.o.p.failed(s.o.dir)
-			}
 			s.o.refused = err
 			s.o.stop()
 		}

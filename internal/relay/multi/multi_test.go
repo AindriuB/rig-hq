@@ -1206,7 +1206,7 @@ func TestServeNamesWhyALoopStopped(t *testing.T) {
 	} {
 		p := &pair{w: &worker{s: &server{cfg: Config{Log: slog.New(slog.DiscardHandler)}, dirty: make(chan struct{}, 1),
 			sources: &loginpkg.Sources{}}}, server: s.url(), common: h.home}
-		p.stopped(context.Background(), c.err, c.account, "/it's here")
+		p.stopped(c.err, c.account, "/it's here")
 		got := p.status()
 		var commands []string
 		if c.command != "" {
@@ -1296,8 +1296,8 @@ func TestServeSaysWhyAJoinStopped(t *testing.T) {
 			if (c.state == SignInRequired) != (len(p.Commands) == 1) {
 				t.Fatalf("commands %v", p.Commands)
 			}
-			if refused := c.code == 401 || c.code == 403; refused == p.LastFailure.IsZero() {
-				t.Fatalf("last failure %v", p.LastFailure)
+			if p.LastFailure.IsZero() {
+				t.Fatalf("no last failure: %+v", p)
 			}
 		})
 	}
@@ -2481,5 +2481,410 @@ func TestServeAGateFailureIsNotARefusedLogin(t *testing.T) {
 	must(t, c.Tokens.(client.Refresher).Refresh(context.Background()))
 	if src.refreshed != 1 {
 		t.Fatalf("%d refreshes", src.refreshed)
+	}
+}
+
+// used is whether the event went to s with the token.
+func used(s *hq, id, token string) bool {
+	return slices.ContainsFunc(s.requests(), func(q hqReq) bool { return strings.Contains(q.body, id) && q.token == token })
+}
+
+func TestServeANewAttemptReadsTheLoginAgain(t *testing.T) {
+	t.Parallel()
+	put := func(t *testing.T, file, account string, c login.Credential) {
+		b, _ := json.Marshal(c)
+		must(t, secret.File(file).Set(context.Background(), account, string(b)))
+	}
+	// restart changes what the running attempt was started with.
+	restart := func(h *harness) {
+		h.update(func(f *machine.File) error { f.Repos[0].Environment = "lab-bench"; return nil })
+	}
+	for _, c := range []struct {
+		name, mode string
+		change     func(t *testing.T, h *harness, s *hq)
+	}{
+		{"another store", "oidc", func(t *testing.T, h *harness, s *hq) {
+			other := filepath.Join(h.cfgDir, "other.json")
+			put(t, other, s.url(), login.Credential{Kind: "bearer", Token: "new-token"})
+			// No login marker: only machine.json says so.
+			must(t, login.Record(h.machine, s.url(), machine.Store{Kind: "file", File: other}))
+		}},
+		{"another developer token", "oidc", func(t *testing.T, h *harness, s *hq) {
+			put(t, h.creds, s.url(), login.Credential{Kind: "bearer", Token: "new-token"})
+			restart(h)
+		}},
+		{"another repo token", "builtin", func(t *testing.T, h *harness, s *hq) {
+			f, err := machine.Load(h.machine)
+			must(t, err)
+			put(t, h.creds, f.Repos[0].Account, login.Credential{Kind: "bearer", Token: "new-token"})
+			restart(h)
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h, s := setup(t)
+			s.mode = c.mode
+			r := h.repo("app", origin("app"))
+			h.start()
+			h.arrives(s, r.event(), 10*time.Second)
+			h.state(r, s.url(), Delivering, 5*time.Second)
+			c.change(t, h, s)
+			time.Sleep(time.Second)
+			id := r.event()
+			h.arrives(s, id, 10*time.Second)
+			if !used(s, id, "new-token") {
+				t.Fatalf("sent with the old login: %+v", s.requests())
+			}
+		})
+	}
+	// The developer login also asks for the repo token.
+	t.Run("the login of a join", func(t *testing.T) {
+		h, s := setup(t)
+		r := h.repo("app", origin("app"))
+		h.start()
+		h.arrives(s, r.event(), 10*time.Second)
+		put(t, h.creds, s.url(), login.Credential{Kind: "bearer", Token: "new-token"})
+		r.git("remote", "set-url", "origin", origin("renamed"))
+		id := r.event()
+		h.arrives(s, id, 10*time.Second)
+		for _, q := range s.requests() {
+			if strings.Contains(q.uri, "renamed") && q.token != "new-token" {
+				t.Fatalf("joined with the old login: %+v", q)
+			}
+		}
+	})
+}
+
+type postFunc func() error
+
+func (f postFunc) Post(context.Context, client.Source, []client.Item) (client.Result, error) {
+	return client.Result{}, f()
+}
+
+func TestServeRecordsWhichSendsFailed(t *testing.T) {
+	t.Parallel()
+	gated := &gateError{errChanged}
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	late, done := context.WithDeadline(context.Background(), time.Now())
+	defer done()
+	for _, c := range []struct {
+		name  string
+		ctx   context.Context
+		items int
+		err   error
+		want  bool
+	}{
+		{"transport", context.Background(), 0, &client.Error{Class: client.Retryable}, true},
+		{"the send timed out", late, 0, &client.Error{Class: client.Retryable}, true},
+		{"rejected", context.Background(), 0, &client.Error{Class: client.Rejected, Status: 422}, true},
+		{"forbidden", context.Background(), 0, &client.Error{Class: client.Forbidden, Status: 403}, true},
+		{"refused check", context.Background(), 0, &client.Error{Class: client.Unauthorized, Status: 401}, true},
+		{"refused batch", context.Background(), 1, &client.Error{Class: client.Unauthorized, Status: 401}, true},
+		{"gate in a token fetch", context.Background(), 0, &client.Error{Class: client.Unauthorized, Cause: gated}, false},
+		{"held by the gate", context.Background(), 0, &client.Error{Class: client.Held, Cause: errChanged}, false},
+		{"gate cut short", late, 0, &client.Error{Class: client.Retryable, Cause: context.DeadlineExceeded}, false},
+		{"we stopped it", canceled, 0, &client.Error{Class: client.Retryable}, false},
+		{"sent", context.Background(), 1, nil, false},
+	} {
+		common, hqURL := t.TempDir(), "https://hq.example"
+		dir, err := state.Open(common, hqURL)
+		must(t, err)
+		p := &pair{w: &worker{s: &server{dirty: make(chan struct{}, 1)}}}
+		o := &observed{p: p, dir: dir, stop: func() {}}
+		_, _ = observedPoster{postFunc(func() error { return c.err }), o}.Post(c.ctx, client.Source{}, make([]client.Item, c.items))
+		if _, ok := state.NewReader(common, hqURL).LastFail(); ok != c.want {
+			t.Errorf("%s: recorded %v", c.name, ok)
+		}
+	}
+}
+
+func TestServeRecordsAFailedCheckOrHead(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name, send, reason string
+		code               int
+	}{
+		{"check forbidden", "workflowChecks", "refused access", 403},
+		{"check rejected", "workflowChecks", "422", 422},
+		{"check failing", "workflowChecks", "500", 500},
+		{"head failing", "reviewHeads", "500", 500},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h, s := setup(t)
+			s.hook = func(w http.ResponseWriter, _ *http.Request, body []byte) bool {
+				if !strings.Contains(string(body), c.send) {
+					return false
+				}
+				w.WriteHeader(c.code)
+				return true
+			}
+			h.cfg.After = (&delays{hold: true}).after
+			r := h.repo("app", origin("app"))
+			write(t, filepath.Join(r.commonDir, "fake", "tasks"),
+				`[{"id":"t-1","recordedState":"implementing","headSha":"0123456789012345678901234567890123456789",`+
+					`"fields":{"reviewRequest":"{\"v\":1,\"task\":\"t-1\",\"state\":\"implementing\"}"}}]`, 0o644)
+			h.record(s, r, func(rec *machine.Repo) { rec.ReviewHeads = c.send == "reviewHeads" })
+			h.start()
+			eventually(t, 10*time.Second, "the failure; "+h.dump(), func() bool {
+				p, _ := h.pair(r, s.url())
+				return p.State != Delivering && strings.Contains(p.Reason, c.reason) && !p.LastFailure.IsZero()
+			})
+		})
+	}
+}
+
+func TestServeRecordsAFailedJoinRequestOnly(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name, state, path string
+		code              int
+		// before runs while the server answers path.
+		before func(h *harness)
+		want   bool
+	}{
+		{"registration rejected", Retrying, "/v1/repo-registrations", 422, nil, true},
+		{"team join failing", Retrying, "/v1/join-requests", 500, nil, true},
+		{"token failing", Retrying, "/v1/relay-tokens", 500, nil, true},
+		{"denied part way", Held, "/v1/me", 0, func(h *harness) {
+			_ = machine.Update(h.machine, func(f *machine.File) error { return f.Deny(owner + "/app") })
+		}, false},
+		{"the gate cannot read", Retrying, "/v1/me", 0, func(h *harness) {
+			_ = os.WriteFile(h.machine, []byte("{"), 0o600)
+		}, false},
+		{"the store cannot be read", Retrying, "/v1/me", 0, func(h *harness) {
+			_ = os.WriteFile(h.creds, []byte("{"), 0o600)
+		}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h, s := setup(t)
+			if c.path == "/v1/join-requests" {
+				s.teams = nil
+			}
+			if c.name == "the store cannot be read" {
+				s.registered["github.com/acme/app"] = "t1"
+			}
+			s.hook = func(w http.ResponseWriter, req *http.Request, _ []byte) bool {
+				if req.URL.Path != c.path {
+					return false
+				}
+				if c.before != nil {
+					c.before(h)
+					return false
+				}
+				w.WriteHeader(c.code)
+				return true
+			}
+			h.cfg.After = (&delays{hold: true}).after
+			r := h.repo("app", origin("app"))
+			h.start()
+			server := s.url()
+			if c.state == Held {
+				server = ""
+			}
+			p := h.state(r, server, c.state, 10*time.Second)
+			eventually(t, 5*time.Second, "the reason; "+h.dump(), func() bool {
+				p, _ = h.pair(r, server)
+				return p.Reason != "starting"
+			})
+			if c.state == Held {
+				// The pair is gone; its failure time would be in the cursor directory.
+				if _, ok := state.NewReader(r.commonDir, s.url()).LastFail(); ok {
+					t.Fatal("recorded a failure")
+				}
+			} else if p.LastFailure.IsZero() == c.want {
+				t.Fatalf("last failure: %+v", p)
+			}
+		})
+	}
+}
+
+// steady gives git a config file that no other process writes, so that only the
+// test changes what a worker watches.
+func steady(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "gitconfig")
+	write(t, path, "", 0o600)
+	t.Setenv("GIT_CONFIG_GLOBAL", path)
+}
+
+// shortRetry makes a repo that could not be read be read again soon. Such a test
+// cannot run beside others.
+func (h *harness) shortRetry() {
+	old := evalRetry
+	evalRetry = 300 * time.Millisecond
+	h.t.Cleanup(func() { h.stop(); evalRetry = old })
+}
+
+func TestServeStartsAWaitingPairOnceItsCauseIsGone(t *testing.T) {
+	for _, cause := range []string{"machine.json", "git", "login"} {
+		for _, recorded := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s record=%v", cause, recorded), func(t *testing.T) {
+				h, s := setup(t)
+				s.mode = "oidc"
+				h.shimGit()
+				steady(t)
+				h.shortRetry()
+				// No delay ever ends: only a wake starts a stopped pair.
+				h.cfg.After = (&delays{hold: true}).after
+				r := h.repo("app", origin("app"))
+				var good []byte
+				var refused atomic.Bool
+				breakIt := func() {
+					switch cause {
+					case "machine.json":
+						good, _ = os.ReadFile(h.machine)
+						_ = os.WriteFile(h.machine, []byte("{"), 0o600)
+					case "git":
+						_ = os.WriteFile(filepath.Join(shimDir, "fail"), []byte(r.path+" remote get-url\n"), 0o600)
+					case "login":
+						refused.Store(true)
+					}
+				}
+				mend := func() {
+					switch cause {
+					case "machine.json":
+						must(t, os.WriteFile(h.machine, good, 0o600))
+					case "git":
+						h.breakGit("fail", r, "")
+					case "login":
+						refused.Store(false)
+						h.login(s, "new-token")
+					}
+				}
+				t.Cleanup(func() { _ = os.Remove(filepath.Join(shimDir, "fail")) })
+				// Without a record, the join is broken twice: once before the worker
+				// has seen a failure and once after.
+				rounds := 1
+				if !recorded && cause != "login" {
+					rounds = 2
+				}
+				var left atomic.Int32
+				broke := make(chan struct{}, 4)
+				s.hook = func(w http.ResponseWriter, req *http.Request, _ []byte) bool {
+					if req.URL.Path == "/v1/me" && left.Add(-1) >= 0 {
+						breakIt()
+						broke <- struct{}{}
+					}
+					if refused.Load() {
+						w.WriteHeader(401)
+						return true
+					}
+					return false
+				}
+				var id string
+				if recorded {
+					h.start()
+					h.arrives(s, r.event(), 10*time.Second)
+					h.state(r, s.url(), Delivering, 5*time.Second)
+					breakIt()
+					id = r.event()
+				} else {
+					left.Store(int32(rounds))
+					id = r.event()
+					h.start()
+				}
+				for n := range rounds {
+					if !recorded {
+						select {
+						case <-broke:
+						case <-time.After(10 * time.Second):
+							t.Fatalf("round %d did not start; status %s", n, h.dump())
+						}
+					}
+					time.Sleep(time.Second)
+					if s.has(id) {
+						t.Fatal("sent while broken")
+					}
+					mend()
+				}
+				h.arrives(s, id, 5*time.Second)
+			})
+		}
+	}
+}
+
+func TestServeRetriesAtOnceAReadThatOnlyThePairSawFail(t *testing.T) {
+	h, s := setup(t)
+	h.shimGit()
+	steady(t)
+	h.cfg.After = (&delays{hold: true}).after
+	r := h.repo("app", origin("app"))
+	var once sync.Once
+	s.hook = func(_ http.ResponseWriter, req *http.Request, _ []byte) bool {
+		if req.URL.Path == "/v1/me" {
+			once.Do(func() { _ = os.WriteFile(filepath.Join(shimDir, "once"), []byte(r.path+" remote get-url\n"), 0o600) })
+		}
+		return false
+	}
+	t.Cleanup(func() {
+		_ = os.Remove(filepath.Join(shimDir, "once"))
+		_ = os.Remove(filepath.Join(shimDir, "onced"))
+	})
+	id := r.event()
+	h.start()
+	h.arrives(s, id, 10*time.Second)
+}
+
+func TestServeWakesAPairThatCouldNotReadOnlyWhenItMayNow(t *testing.T) {
+	t.Parallel()
+	w := &worker{s: &server{dirty: make(chan struct{}, 1)}, kick: make(chan struct{}, 1), pairs: map[string]*pair{}}
+	p := &pair{w: w, kick: make(chan struct{}, 1)}
+	w.pairs["s"] = p
+	woke := func(recovered bool) bool {
+		w.wakeBlind(recovered)
+		return p.woken()
+	}
+	fail := func() { p.sawRead(context.Background(), errors.New("broken")) }
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, quiet := range []error{nil, &refusal{"held"}, errOld} {
+		p.sawRead(context.Background(), quiet)
+	}
+	p.sawRead(canceled, errors.New("broken"))
+	if woke(true) {
+		t.Fatal("woke a pair that could read")
+	}
+	fail()
+	if len(w.kick) != 1 {
+		t.Fatal("the worker was not asked to read")
+	}
+	if !woke(false) || woke(false) {
+		t.Fatal("want one wake")
+	}
+	fail()
+	if woke(false) {
+		t.Fatal("woke again with nothing mended")
+	}
+	if !woke(true) {
+		t.Fatal("not woken once the repo could be read again")
+	}
+	o := &observed{p: p, committed: true}
+	o.waiting()
+	fail()
+	if !woke(false) {
+		t.Fatal("not woken after a clean cycle")
+	}
+}
+
+func TestServeNotesAReadThatFailedAsAnAttemptStarts(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		break_ func(h *harness, r *testRepo)
+	}{
+		{"machine.json", func(h *harness, _ *testRepo) { write(h.t, h.machine, "{", 0o600) }},
+		{"git", func(h *harness, r *testRepo) { h.breakGit("fail", r, "/.git rev-parse") }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h, s := setup(t)
+			h.shimGit()
+			r := h.repo("app", origin("app"))
+			c.break_(h, r)
+			cfg := h.cfg
+			cfg.Log = slog.New(slog.DiscardHandler)
+			p := &pair{w: &worker{s: &server{cfg: cfg, dirty: make(chan struct{}, 1)}}, server: s.url(), common: r.commonDir}
+			p.attempt(context.Background())
+			if !p.blind {
+				t.Fatalf("not noted: %+v", p.st)
+			}
+		})
 	}
 }
