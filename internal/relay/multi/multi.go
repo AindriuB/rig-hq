@@ -49,9 +49,9 @@ type Config struct {
 }
 
 const (
-	rigSlots   = 2
-	fullEvery  = 5 * time.Minute // remotes are read again although nothing changed
-	evalRetry  = 10 * time.Second
+	rigSlots  = 2
+	fullEvery = 5 * time.Minute // remotes are read again although nothing changed
+	evalRetry = 10 * time.Second
 	// firstPass is how long the status file and a notice wait for repos that
 	// are still being read.
 	firstPass = 5 * time.Second

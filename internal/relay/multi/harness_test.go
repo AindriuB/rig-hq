@@ -90,7 +90,7 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 	for name, script := range map[string]string{
-		"rig": rigScript,
+		"rig":       rigScript,
 		"osascript": "#!/bin/sh\nexit 0\n", "notify-send": "#!/bin/sh\nexit 0\n",
 	} {
 		if err := os.WriteFile(filepath.Join(binDir, name), []byte(script), 0o755); err != nil {

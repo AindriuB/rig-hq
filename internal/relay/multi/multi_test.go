@@ -948,3 +948,43 @@ func TestServeStopsQuicklyAndReleasesEveryLock(t *testing.T) {
 	must(t, err)
 	must(t, unlock())
 }
+
+// A record with a login but no key, as the move may write: its token is kept.
+func TestServeRecordsTheKeyWithoutAskingForAToken(t *testing.T) {
+	t.Parallel()
+	h, s := setup(t)
+	r := h.repo("app", origin("app"))
+	s.set(func() { s.mode = "oidc" })
+	h.update(func(f *machine.File) error {
+		f.Repos = []machine.Repo{{CommonDir: r.commonDir, Server: s.url(), On: true, Team: "t1", Account: s.url(), Move: "moving"}}
+		return nil
+	})
+	h.start()
+	h.arrives(s, r.event(), 10*time.Second)
+	eventually(t, 5*time.Second, "the key is recorded", func() bool {
+		f, err := machine.Load(h.machine)
+		return err == nil && f.Repos[0].Repo == "github.com/acme/app" && f.Repos[0].Move == "moving"
+	})
+	if n := s.count("/v1/relay-tokens") + s.count("/v1/me") + s.count("/v1/repo-registrations"); n != 0 {
+		t.Fatalf("%d join requests", n)
+	}
+}
+
+func TestServeSkipsATemporaryRepoItCannotRead(t *testing.T) {
+	h, s := setup(t)
+	h.shimGit()
+	r := h.repo("tmpbroken", origin("tmpbroken"))
+	repos.TempRoots = []string{filepath.Dir(r.path)}
+	t.Cleanup(func() { h.stop(); repos.TempRoots = nil })
+	h.breakGit("fail", r, "/.git rev-parse")
+	other := h.unrecorded("other", origin("other"))
+	h.update(func(f *machine.File) error {
+		f.Repos = []machine.Repo{{CommonDir: other.commonDir, Server: s.url(), On: true, Team: "t1", Move: "moved"}}
+		return nil
+	})
+	h.start()
+	h.arrives(s, other.event(), 10*time.Second)
+	if strings.Contains(h.dump(), "tmpbroken") {
+		t.Fatalf("status lists a temporary repo: %s", h.dump())
+	}
+}

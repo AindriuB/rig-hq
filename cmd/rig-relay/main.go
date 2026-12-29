@@ -3,7 +3,6 @@ package main
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -23,6 +21,7 @@ import (
 	"github.com/AindriuB/rig-hq/internal/relay/client"
 	"github.com/AindriuB/rig-hq/internal/relay/login"
 	"github.com/AindriuB/rig-hq/internal/relay/machine"
+	"github.com/AindriuB/rig-hq/internal/relay/multi"
 	"github.com/AindriuB/rig-hq/internal/relay/oidcdev"
 	"github.com/AindriuB/rig-hq/internal/relay/relayconf"
 	"github.com/AindriuB/rig-hq/internal/relay/secret"
@@ -38,6 +37,8 @@ commands:
   run [--workflow-checks] [--review-heads] [--repo DIR] [--server URL] [--rig PATH] [--interval D] [--once] [--from-start]
       [--credential ACCOUNT] [--remote NAME] [--config FILE] [--store keychain|file] [--store-file PATH]
                          forward this clone's rig events to rig-hq
+  serve [--rig PATH] [--interval D] [--config FILE]
+                         forward every repo the allow rules cover, each to its server
   login [--server URL] (--token | --device --issuer URL --client-id ID [--scope S]...)
       [--config FILE] [--store keychain|file] [--store-file PATH]
                          store a credential; --token reads one line from stdin
@@ -87,6 +88,8 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdin i
 		return 0
 	case "run":
 		return runCmd(ctx, args[1:], getenv, stderr)
+	case "serve":
+		return serveCmd(ctx, args[1:], getenv, stderr)
 	case "login":
 		return loginCmd(ctx, args[1:], getenv, stdin, stderr)
 	case "logout":
@@ -448,61 +451,15 @@ func runRelay(ctx context.Context, p relayRun) int {
 	if err != nil {
 		return fail("%v", err)
 	}
-	wf, err := runner.WorkflowRead(ctx)
-	if err != nil {
-		return fail("%v", err)
-	}
-	logWorkflow := func(w source.WorkflowInfo) {
-		if w.Definition != nil {
-			log.Info("workflow", "workflow", w.Name, "version", w.Version, "definition", "sent")
-		} else {
-			log.Info("workflow", "workflow", w.Name, "version", w.Version, "definition", "none", "reason", w.Reason)
-		}
-	}
-	logWorkflow(wf)
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return fail("%v", err)
-	}
-	paths := &relay.Paths{CommonDir: common, Home: home, Workflow: wf.Path}
-
 	retried := false
-	loop := &relay.Loop{
-		CheckEvery: workflowCheckEvery,
-		State:      dir,
-		Scanner:    runner,
-		Poster: &client.Client{
-			BaseURL:   cfg.Server,
-			HTTP:      &http.Client{Timeout: 2 * time.Minute},
-			Tokens:    p.tokens,
-			UserAgent: "rig-relay/" + version,
-		},
-		Source:    client.Source{Repo: repoKey, Clone: cloneID, WorkflowName: wf.Name, WorkflowVersion: wf.Version, Definition: wf.Definition, Environment: cfg.Environment},
-		MaxEvents: cfg.MaxEvents,
-		MaxBytes:  cfg.MaxBytes,
-		Interval:  cfg.Interval,
-		Once:      p.once,
-		FromStart: p.fromStart,
-		Log:       log,
-	}
-	loop.Stamps = paths.Stamps
-	loop.ReadWorkflow = func(ctx context.Context) (relay.Workflow, error) {
-		w, err := runner.WorkflowRead(ctx)
-		if err != nil {
-			return relay.Workflow{}, err
-		}
-		paths.Workflow = w.Path
-		if w.Name != wf.Name || w.Version != wf.Version || !bytes.Equal(w.Definition, wf.Definition) {
-			logWorkflow(w)
-		}
-		wf = w
-		return relay.Workflow{Name: w.Name, Version: w.Version, Definition: w.Definition}, nil
-	}
-	if p.watchWorkflow {
-		loop.WorkflowChecks = runner.WorkflowChecks
-	}
-	if p.watchHeads {
-		loop.ReviewHeads = runner.ReviewHeads
+	loop, err := multi.NewLoop(ctx, multi.LoopSpec{
+		Runner: runner, CommonDir: common, State: dir, CloneID: cloneID, RepoKey: repoKey, Server: cfg.Server,
+		Tokens: p.tokens, Environment: cfg.Environment, MaxEvents: cfg.MaxEvents, MaxBytes: cfg.MaxBytes,
+		Interval: cfg.Interval, CheckEvery: workflowCheckEvery, UserAgent: "rig-relay/" + version,
+		Once: p.once, FromStart: p.fromStart, WorkflowChecks: p.watchWorkflow, ReviewHeads: p.watchHeads, Log: log,
+	})
+	if err != nil {
+		return fail("%v", err)
 	}
 	if p.failFast {
 		// A retry means the sync did not finish; the loop would report a clean stop.

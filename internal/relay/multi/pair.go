@@ -342,6 +342,13 @@ func (p *pair) attempt(ctx context.Context) (locked bool) {
 			runner: runner, gate: ask, account: rec.Account, renamed: renamed, login: signIn()}); !ok {
 			return
 		}
+	} else if rec.Repo == "" {
+		// A record with a login and no key keeps its token; the key is noted, so
+		// that a later rename is seen.
+		if err := p.noteKey(common, key); err != nil {
+			fail(err)
+			return
+		}
 	}
 
 	// Step 5: the loop.
@@ -538,9 +545,7 @@ func (p *pair) team(ctx context.Context, j joining, key string) (string, error) 
 // record writes what the join learned. A new pair is recorded as moved.
 func (p *pair) record(j joining, res join.Result) error {
 	err := machine.Update(p.w.s.cfg.MachinePath, func(f *machine.File) error {
-		i := slices.IndexFunc(f.Repos, func(r machine.Repo) bool {
-			return r.Server == p.server && r.CommonDir == j.common
-		})
+		i := recordAt(*f, j.common, p.server)
 		if i < 0 {
 			f.Repos = append(f.Repos, machine.Repo{CommonDir: j.common, Server: p.server, On: true, Move: "moved"})
 			i = len(f.Repos) - 1
@@ -551,6 +556,16 @@ func (p *pair) record(j joining, res join.Result) error {
 	})
 	p.describe(func(st *Pair) { st.Team = res.Team })
 	return err
+}
+
+// noteKey records the key of a record that names none.
+func (p *pair) noteKey(common, key string) error {
+	return machine.Update(p.w.s.cfg.MachinePath, func(f *machine.File) error {
+		if i := recordAt(*f, common, p.server); i >= 0 && f.Repos[i].Repo == "" {
+			f.Repos[i].Repo = key
+		}
+		return nil
+	})
 }
 
 // observed follows what a loop does, for the status.

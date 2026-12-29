@@ -122,12 +122,20 @@ func runnerFor(cfg Config, path, remote string, slots *source.Slots) source.Runn
 	return source.Runner{Bin: cfg.Rig, Repo: path, Remote: remote, Stderr: cfg.Stderr, Slots: slots}
 }
 
-func recordOf(f machine.File, common, server string) (machine.Repo, bool) {
-	// The last one, as Decide reads them.
+// recordAt is the index of the record of common and server, or -1. The last
+// one counts, as Decide reads them.
+func recordAt(f machine.File, common, server string) int {
 	for i := len(f.Repos) - 1; i >= 0; i-- {
 		if r := f.Repos[i]; r.Server == server && filepath.Clean(r.CommonDir) == filepath.Clean(common) {
-			return r, true
+			return i
 		}
+	}
+	return -1
+}
+
+func recordOf(f machine.File, common, server string) (machine.Repo, bool) {
+	if i := recordAt(f, common, server); i >= 0 {
+		return f.Repos[i], true
 	}
 	return machine.Repo{}, false
 }
@@ -202,6 +210,11 @@ func (w *worker) evaluate(ctx context.Context) {
 		if filepath.Clean(rec.CommonDir) == v.common && !slices.Contains(records, rec.Server) {
 			records = append(records, rec.Server)
 		}
+	}
+	// A temporary repo with no record is skipped, whether or not it can be read.
+	if temporary && len(records) == 0 && w.idle() {
+		w.apply(ctx, v, nil, nil)
+		return
 	}
 	if err != nil {
 		w.unreadable(ctx, v, records, err)
@@ -314,13 +327,18 @@ func signature(ctx context.Context, path string, rec machine.Repo) string {
 	return string(b)
 }
 
+// idle says whether no pair runs.
+func (w *worker) idle() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return len(w.pairs) == 0
+}
+
 // unreadable keeps the pairs there are: each asks its gate before it sends.
 // Repos with records get a pair, which reports what is wrong.
 func (w *worker) unreadable(ctx context.Context, v view, records []string, err error) {
 	w.failed = true
-	w.mu.Lock()
-	none := len(w.pairs) == 0
-	w.mu.Unlock()
+	none := w.idle()
 	if len(records) > 0 {
 		run := map[string]string{}
 		for _, server := range records {
