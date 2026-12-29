@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -16,9 +15,10 @@ import (
 const listName = "files.json"
 
 type saved struct {
-	Path string      `json:"path"`
-	Name string      `json:"name"` // in the run's folder
-	Mode os.FileMode `json:"mode"`
+	Service string      `json:"service"` // its label or unit
+	Path    string      `json:"path"`
+	Name    string      `json:"name"` // in the run's folder
+	Mode    os.FileMode `json:"mode"`
 }
 
 // Backup is one run's backup folder.
@@ -55,14 +55,14 @@ func (b *Backup) Move(s Service) error {
 		}
 	}
 	for _, path := range files {
-		if err := b.move(path); err != nil {
+		if err := b.move(s.Name, path); err != nil {
 			return fmt.Errorf("back up %s: %w", path, err)
 		}
 	}
 	return nil
 }
 
-func (b *Backup) move(path string) error {
+func (b *Backup) move(service, path string) error {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return err
@@ -74,7 +74,7 @@ func (b *Backup) move(path string) error {
 	if err := b.open(); err != nil {
 		return err
 	}
-	f := saved{Path: path, Name: strconv.Itoa(len(b.files)) + "-" + filepath.Base(path), Mode: st.Mode().Perm()}
+	f := saved{Service: service, Path: path, Name: strconv.Itoa(len(b.files)) + "-" + filepath.Base(path), Mode: st.Mode().Perm()}
 	if err := create(filepath.Join(b.dir, f.Name), data, f.Mode); err != nil {
 		return err
 	}
@@ -155,9 +155,10 @@ type Restored struct {
 	Conflicts []string // there with other bytes, left as they are
 }
 
-// Restore puts back each file from its newest backup in any run, not only the
-// last: an install that was killed and run again leaves services in two runs.
-// It overwrites nothing and keeps the backups.
+// Restore puts each service back from its newest backup in any run, with the
+// files that backup holds and no others: an install that was killed and run
+// again leaves services in two runs. It overwrites nothing and keeps the
+// backups.
 func Restore(machinePath string) (Restored, error) {
 	var out Restored
 	root := backupRoot(machinePath)
@@ -165,9 +166,11 @@ func Restore(machinePath string) (Restored, error) {
 	if err != nil {
 		return out, err
 	}
-	// Later runs replace earlier ones. Read every list before writing anything.
-	newest := map[string]saved{} // by Path; Name is made the full path
-	for _, n := range all {
+	// Newest first, so that of two services which had one file the newer gets
+	// it. Read every list before writing anything.
+	var files []saved // Name is made the full path
+	taken := map[string]bool{}
+	for _, n := range slices.Backward(all) {
 		dir := runDir(root, n)
 		list, err := os.ReadFile(filepath.Join(dir, listName))
 		if errors.Is(err, os.ErrNotExist) {
@@ -176,17 +179,21 @@ func Restore(machinePath string) (Restored, error) {
 		if err != nil {
 			return out, err
 		}
-		var files []saved
-		if err := json.Unmarshal(list, &files); err != nil {
+		var run []saved
+		if err := json.Unmarshal(list, &run); err != nil {
 			return out, fmt.Errorf("%s: %w", filepath.Join(dir, listName), err)
 		}
-		for _, f := range files {
-			f.Name = filepath.Join(dir, f.Name)
-			newest[f.Path] = f
+		for _, f := range run {
+			if !taken[f.Service] {
+				f.Name = filepath.Join(dir, f.Name)
+				files = append(files, f)
+			}
+		}
+		for _, f := range run {
+			taken[f.Service] = true
 		}
 	}
-	for _, path := range slices.Sorted(maps.Keys(newest)) {
-		f := newest[path]
+	for _, f := range files {
 		data, err := os.ReadFile(f.Name)
 		if err != nil {
 			return out, err
@@ -201,6 +208,10 @@ func Restore(machinePath string) (Restored, error) {
 			out.Conflicts = append(out.Conflicts, f.Path)
 		}
 	}
+	// A path can be in two services' backups; say each once.
+	slices.Sort(out.Files)
+	slices.Sort(out.Conflicts)
+	out.Files, out.Conflicts = slices.Compact(out.Files), slices.Compact(out.Conflicts)
 	return out, nil
 }
 

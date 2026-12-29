@@ -36,11 +36,15 @@ type Service struct {
 	// Problems says why the service is not understood; it is then left alone.
 	Problems []string
 
-	// Pairs holds every pair read from the service's commands and scripts. Repo
-	// and Server are those of the first command only.
+	// Pairs holds the pairs that could be read. Repo and Server are those of the
+	// first command only. In a wrapped service a pair is only what is written
+	// out in its text, which is not run: a caller must not assume that the
+	// service sends it, that it sends nothing else, or that a "" half means no
+	// repo or server.
 	Pairs []Pair
 	// Partial means something was not read, so Pairs must not be taken as all
-	// the service sends. False is not proof: a wrapper is read as text, not run.
+	// the service sends. It is set for every wrapped service. A caller must not
+	// assume that false means nothing else on the machine sends for the repo.
 	Partial bool
 
 	installable bool // the systemd service has an [Install] section

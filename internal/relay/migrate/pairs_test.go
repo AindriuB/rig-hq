@@ -170,18 +170,18 @@ func TestOldServiceGivesEveryPair(t *testing.T) {
 				b.put(t, svc{name: "x", argv: []string{script}})
 				s := b.one(t)
 				b.leftAlone(t, s, "wrapper script or shell")
-				if !slices.Equal(s.Pairs, both) || s.Partial {
+				if !slices.Equal(s.Pairs, both) || !s.Partial {
 					t.Errorf("%v partial %v", s.Pairs, s.Partial)
 				}
 			})
 		}
-		// A long option with a "c" in it is not -c, so the script is complete.
+		// A long option with a "c" in it is not -c, so the script is read.
 		t.Run(goos+" a shell with a long option", func(t *testing.T) {
 			os.RemoveAll(b.dir())
 			script := filepath.Join(b.home, "long.sh")
 			write(t, script, a+"\n"+c+"\n", 0o644)
 			b.put(t, svc{name: "x", argv: []string{"/bin/bash", "--norc", script}})
-			if s := b.one(t); !slices.Equal(s.Pairs, both) || s.Partial {
+			if s := b.one(t); !slices.Equal(s.Pairs, both) || !s.Partial {
 				t.Errorf("%v partial %v", s.Pairs, s.Partial)
 			}
 		})

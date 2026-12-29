@@ -3,6 +3,7 @@ package migrate
 import (
 	"bytes"
 	"errors"
+	"maps"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -263,7 +264,10 @@ func specifiers(w, home string) (out string, known bool) {
 
 // serviceEntry reads [Service] into e. An error means the file cannot be parsed.
 func serviceEntry(u unitFile, home string, e *entry) error {
-	var commands [][]string
+	// starts are the commands of ExecStart; others, by key, those of the other
+	// Exec lines.
+	var starts [][]string
+	others := map[string][]string{}
 	problem := func(p string) {
 		if !slices.Contains(e.problems, p) {
 			e.problems = append(e.problems, p)
@@ -281,6 +285,40 @@ func serviceEntry(u unitFile, home string, e *entry) error {
 			unread("it uses a % specifier that is not read")
 		}
 		return out
+	}
+	// split reads the commands of one Exec line.
+	split := func(value string) (commands [][]string, err error) {
+		words, quoted, err := unitWords(value)
+		if err != nil {
+			return nil, err
+		}
+		var argv []string
+		for i, w := range words {
+			mark := ""
+			if w == ";" && !quoted[i] {
+				commands, argv = append(commands, argv), nil
+				continue
+			}
+			if len(argv) == 0 {
+				w = strings.TrimLeft(w, "-+!")
+				if strings.HasPrefix(w, "@") || strings.HasPrefix(w, ":") {
+					problem("its ExecStart has a prefix that is not read")
+					w = strings.TrimLeft(w, "@:-+!")
+				}
+			} else {
+				// systemd takes $$ for $ and expands any other use of it.
+				if strings.Contains(strings.ReplaceAll(w, "$$", ""), "$") {
+					unread("its ExecStart uses a variable")
+					mark = unreadMark
+				}
+				w = strings.ReplaceAll(w, "$$", "$")
+				if _, known := specifiers(w, home); !known {
+					mark = unreadMark
+				}
+			}
+			argv = append(argv, expand(w)+mark)
+		}
+		return append(commands, argv), nil
 	}
 	for _, s := range u {
 		if s.section == "Install" && (s.key == "WantedBy" || s.key == "RequiredBy") && s.value != "" {
@@ -315,49 +353,53 @@ func serviceEntry(u unitFile, home string, e *entry) error {
 			}
 		case "ExecStart":
 			if s.value == "" {
-				commands = nil
+				starts = nil
 				continue
 			}
-			words, quoted, err := unitWords(s.value)
+			commands, err := split(s.value)
 			if err != nil {
 				return err
 			}
-			var argv []string
-			for i, w := range words {
-				mark := ""
-				if w == ";" && !quoted[i] {
-					commands, argv = append(commands, argv), nil
+			starts = append(starts, commands...)
+		default:
+			if strings.HasPrefix(s.key, "Exec") {
+				if s.value == "" {
+					delete(others, s.key)
 					continue
 				}
-				if len(argv) == 0 {
-					w = strings.TrimLeft(w, "-+!")
-					if strings.HasPrefix(w, "@") || strings.HasPrefix(w, ":") {
-						problem("its ExecStart has a prefix that is not read")
-						w = strings.TrimLeft(w, "@:-+!")
-					}
-				} else {
-					// systemd takes $$ for $ and expands any other use of it.
-					if strings.Contains(strings.ReplaceAll(w, "$$", ""), "$") {
-						unread("its ExecStart uses a variable")
-						mark = unreadMark
-					}
-					w = strings.ReplaceAll(w, "$$", "$")
-					if _, known := specifiers(w, home); !known {
-						mark = unreadMark
-					}
-				}
-				argv = append(argv, expand(w)+mark)
+				others[s.key] = append(others[s.key], s.value)
 			}
-			commands = append(commands, argv)
 		}
 	}
 	// The commands that run rig-relay, if any, decide what the unit is.
-	for _, argv := range commands {
-		if _, _, ok := command(argv, e.wd); ok {
+	for _, argv := range starts {
+		if _, ok := command(argv, e.wd); ok {
 			e.argvs = append(e.argvs, argv)
 		}
 	}
-	if len(e.argvs) > 0 && len(commands) > 1 {
+	several := len(e.argvs) > 0 && len(starts) > 1
+	// Another line counts only when it starts a relay; what it holds otherwise
+	// says nothing about the unit.
+	for _, key := range slices.Sorted(maps.Keys(others)) {
+		for _, value := range others[key] {
+			problems, hidden := slices.Clone(e.problems), e.hidden
+			commands, err := split(value)
+			found := false
+			for _, argv := range commands {
+				if _, ok := command(argv, e.wd); ok {
+					e.argvs, found = append(e.argvs, argv), true
+				}
+			}
+			if !found {
+				e.problems, e.hidden = problems, hidden
+			}
+			if err != nil && strings.Contains(value, binary) {
+				found, e.hidden = true, true
+			}
+			several = several || found
+		}
+	}
+	if several {
 		problem("it has several commands")
 	}
 	return nil

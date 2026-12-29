@@ -267,7 +267,6 @@ func TestOldServiceNotUnderstoodBehindAWrapper(t *testing.T) {
 		t.Run(goos+" other scripts", func(t *testing.T) {
 			os.RemoveAll(b.dir())
 			b.put(t, svc{name: "v", argv: []string{"/opt/bin/rig-relay-tool", "status"}})
-			b.put(t, svc{name: "w", argv: []string{"/bin/sh", "-c", "rig-relay status"}})
 			b.put(t, svc{name: "x", argv: []string{script("o.sh", "#!/bin/sh\necho run\n")}})
 			b.put(t, svc{name: "y", argv: []string{"/bin/cat", script("notes", "rig-relay is good\n")}})
 			b.put(t, svc{name: "z", argv: []string{"/opt/bin/rig-relay", "status"}})

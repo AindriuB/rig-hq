@@ -90,8 +90,10 @@ func describe(ctx context.Context, goos string, env install.Env, e entry) (Servi
 	var runs []invocation
 	found, partial := false, e.hidden
 	for _, argv := range e.argvs {
-		r, p, ok := command(argv, e.wd)
-		runs, partial, found = append(runs, r...), partial || p, found || ok
+		r, ok := command(argv, e.wd)
+		runs, found = append(runs, r...), found || ok
+		// A wrapper is read as text, not run, so it is never read in full.
+		partial = partial || ok && (len(r) == 0 || r[0].wrapped)
 	}
 	if !found {
 		return Service{}, false
@@ -155,11 +157,17 @@ func describe(ctx context.Context, goos string, env install.Env, e entry) (Servi
 const unreadMark = "\x00"
 
 // readPair fills s from one run. lost means a word of it stands for something
-// that is not known, so a value it does not give may be in there.
+// that is not known, so a value it does not give may be in there. A wrapped run
+// gives only what is written out, and no file that it names is opened.
 func readPair(ctx context.Context, goos string, env install.Env, e entry, r invocation, f flags, s *Service) (lost bool) {
-	unread := func(w string) bool {
-		return strings.Contains(w, unreadMark) || r.wrapped && strings.ContainsAny(w, "$`")
+	if r.wrapped {
+		if repo := plain(f.value["repo"]); filepath.IsAbs(repo) {
+			s.Repo = filepath.Clean(repo)
+		}
+		s.Server, _ = relayconf.NormaliseServer(plain(f.value["server"]))
+		return true
 	}
+	unread := func(w string) bool { return strings.Contains(w, unreadMark) }
 	lost = slices.ContainsFunc(r.args, unread)
 	noRepo, noServer := unread(f.value["repo"]), unread(f.value["server"]) || lost && f.value["server"] == ""
 	for k, v := range f.value {
@@ -167,10 +175,9 @@ func readPair(ctx context.Context, goos string, env install.Env, e entry, r invo
 	}
 	// run takes "." without --repo, which is no more absolute than none.
 	repo := f.value["repo"]
-	switch {
-	case filepath.IsAbs(repo):
+	if filepath.IsAbs(repo) {
 		s.Repo = filepath.Clean(repo)
-	case !r.wrapped:
+	} else {
 		s.Problems = append(s.Problems, "--repo is not an absolute path")
 	}
 	resolve(ctx, goos, env, e, f, s)
