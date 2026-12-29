@@ -170,10 +170,8 @@ func unitWords(v string) (words []string, quoted []bool, err error) {
 	for i := 0; i < len(v); i++ {
 		c := v[i]
 		switch {
-		case c == '\\':
-			if i+1 >= len(v) {
-				return nil, nil, errors.New("an escape at the end")
-			}
+		// parseUnit leaves no value ending in a backslash: it joins the next line.
+		case c == '\\' && i+1 < len(v):
 			i++
 			switch v[i] {
 			case '\\', '"', '\'':

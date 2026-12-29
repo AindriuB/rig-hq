@@ -5,6 +5,9 @@ package migrate
 
 import (
 	"context"
+	"fmt"
+	"slices"
+	"strings"
 
 	"github.com/AindriuB/rig-hq/internal/relay/install"
 	"github.com/AindriuB/rig-hq/internal/relay/machine"
@@ -39,30 +42,39 @@ type Service struct {
 // Understood reports whether the service may be moved.
 func (s Service) Understood() bool { return len(s.Problems) == 0 }
 
-// Stop stops and disables the service and its timers.
-func Stop(ctx context.Context, m install.Services, s Service, env install.Env) error { return nil }
-
-// Start enables and starts the service again.
-func Start(ctx context.Context, m install.Services, s Service, env install.Env) error { return nil }
-
-// Backup is one run's backup folder.
-type Backup struct{ dir string }
-
-// NewBackup prepares a backup beside the machine.json at machinePath.
-func NewBackup(machinePath string) *Backup { return &Backup{} }
-
-// Dir is the run's folder; "" until something has been moved.
-func (b *Backup) Dir() string { return b.dir }
-
-// Move moves the files of s into the run's folder.
-func (b *Backup) Move(s Service) error { return nil }
-
-// Restored says what Restore did.
-type Restored struct {
-	Dir       string
-	Files     []string // back in place
-	Conflicts []string // there with other bytes, left as they are
+// Stop stops and disables the service and its timers. A service that is not
+// understood is refused.
+func Stop(ctx context.Context, m install.Services, s Service, env install.Env) error {
+	if err := s.movable(); err != nil {
+		return err
+	}
+	// Timers first, so that none starts the service again.
+	for _, unit := range append(slices.Clone(s.Timers), s.Name) {
+		if err := m.DisableService(ctx, unit, env); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-// Restore puts the newest backup back.
-func Restore(machinePath string) (Restored, error) { return Restored{}, nil }
+// Start enables and starts the service again. A service a timer runs is left
+// to its timer unless it also starts by itself.
+func Start(ctx context.Context, m install.Services, s Service, env install.Env) error {
+	units := slices.Clone(s.Timers)
+	if len(units) == 0 || s.installable {
+		units = append(units, s.Name)
+	}
+	for _, unit := range units {
+		if err := m.StartService(ctx, unit, env); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s Service) movable() error {
+	if !s.Understood() {
+		return fmt.Errorf("%s is left alone: %s", s.File, strings.Join(s.Problems, "; "))
+	}
+	return nil
+}

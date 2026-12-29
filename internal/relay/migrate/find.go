@@ -153,14 +153,22 @@ func resolve(ctx context.Context, goos string, env install.Env, e entry, f flags
 		Store: f.value["store"], StoreFile: abs(f.value["store-file"]), Environment: f.value["environment"],
 	}
 	// Load's default credential file is that of this process, not of the service.
-	if o.StoreFile == "" && getenv("RIGHQ_RELAY_STORE_FILE") == "" && !setsStoreFile(cfgPath) && dir != "" {
+	file := readConfig(cfgPath)
+	if o.StoreFile == "" && getenv("RIGHQ_RELAY_STORE_FILE") == "" && file.StoreFile == nil && dir != "" {
 		o.StoreFile = filepath.Join(dir, "credentials.json")
 	}
 	cfg, err := relayconf.Load(cfgPath, o, getenv, "")
 	if err != nil {
-		s.Problems = append(s.Problems, "its settings cannot be read: "+err.Error())
-		if n, err := relayconf.NormaliseServer(o.Server); err == nil {
-			s.Server = n
+		// A service already left alone needs no second reason.
+		if s.Understood() {
+			s.Problems = append(s.Problems, "its settings cannot be read: "+err.Error())
+		}
+		// The new service must be kept off the pair, so still give the server.
+		for _, raw := range []string{o.Server, getenv("RIGHQ_RELAY_SERVER"), file.Server} {
+			if raw != "" {
+				s.Server, _ = relayconf.NormaliseServer(raw)
+				break
+			}
 		}
 		return
 	}
@@ -201,15 +209,16 @@ func savedRemote(ctx context.Context, cfgPath, repo string) (string, error) {
 	return "origin", nil
 }
 
-func setsStoreFile(cfgPath string) bool {
-	data, err := os.ReadFile(cfgPath)
-	if err != nil {
-		return false
+// readConfig picks out of the config file what relayconf.Load does not tell.
+func readConfig(cfgPath string) (f struct {
+	Server    string  `json:"server"`
+	StoreFile *string `json:"storeFile"`
+}) {
+	if data, err := readRegular(cfgPath); err == nil {
+		// Load reports a damaged file.
+		_ = json.Unmarshal(data, &f)
 	}
-	var f struct {
-		StoreFile *string `json:"storeFile"`
-	}
-	return json.Unmarshal(data, &f) == nil && f.StoreFile != nil
+	return f
 }
 
 // configDir is the folder of goos's default config.json for a service whose own
