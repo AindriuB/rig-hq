@@ -126,3 +126,45 @@ func TestRulesGitWorkingTreeIsRefused(t *testing.T) {
 		t.Errorf("written in the repo: %v", m)
 	}
 }
+
+// encoding/json would store U+FFFD, and an off record would no longer match.
+func TestRulesUpdateRefusesInvalidUTF8(t *testing.T) {
+	const bad = "/r/caf\xe9"
+	path := scratch(t)
+	if err := Update(path, func(f *File) error { return f.Deny("github.com/me/a") }); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := map[string]func(*File){
+		"rule match":  func(f *File) { f.Rules = []Rule{deny("github.com/me/" + bad[3:])} },
+		"rule server": func(f *File) { f.Rules = []Rule{allow("github.com/me/a", bad, "T")} },
+		"rule team":   func(f *File) { f.Rules = []Rule{allow("github.com/me/a", home, bad)} },
+		"store key":   func(f *File) { f.Stores = map[string]Store{bad: {Kind: "file"}} },
+		"store kind":  func(f *File) { f.Stores = map[string]Store{home: {Kind: bad}} },
+		"store file":  func(f *File) { f.Stores = map[string]Store{home: {Kind: "file", File: bad}} },
+	}
+	rt := reflect.TypeOf(Repo{})
+	for i := range rt.NumField() {
+		if rt.Field(i).Type.Kind() == reflect.String {
+			cases["repo "+rt.Field(i).Name] = func(f *File) {
+				var r Repo
+				reflect.ValueOf(&r).Elem().Field(i).SetString(bad)
+				f.Repos = []Repo{r}
+			}
+		}
+	}
+	for name, set := range cases {
+		if err := Update(path, func(f *File) error { set(f); return nil }); err == nil {
+			t.Errorf("%s: written", name)
+		}
+		if got, err := os.ReadFile(path); err != nil || string(got) != string(before) {
+			t.Errorf("%s: file changed to %q (%v)", name, got, err)
+		}
+		if err := os.WriteFile(path, before, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

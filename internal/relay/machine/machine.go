@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"unicode/utf8"
 )
 
 // Version is the only machine.json version this relay reads.
@@ -82,6 +83,11 @@ func Update(path string, fn func(*File) error) error {
 	// Never write a file that Load would refuse.
 	if err := f.validate(); err != nil {
 		return err
+	}
+	// The encoder stores invalid UTF-8 as U+FFFD, so an off record would no
+	// longer match. Sprint copies every string field's bytes as they are.
+	if !utf8.ValidString(fmt.Sprint(f)) {
+		return fmt.Errorf("write %s: a name or path is not valid UTF-8", target)
 	}
 	var out bytes.Buffer
 	enc := json.NewEncoder(&out)

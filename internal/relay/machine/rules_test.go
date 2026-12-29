@@ -98,6 +98,16 @@ func TestRulesDenyWins(t *testing.T) {
 			t.Errorf("deny %s, key %s: %+v", c.deny, c.key, d)
 		}
 	}
+	f := File{V: 1, Rules: append([]Rule{deny("github.com/me/notes")}, rules...)}
+	for name, remotes := range map[string][]Remote{
+		"second remote":            {rem("origin", "github.com/me/ok"), rem("up", "github.com/me/notes")},
+		"second key of one remote": {rem("up", "github.com/me/ok", "github.com/me/notes")},
+	} {
+		d := decide(t, f, home, remotes...)
+		if d.Allowed || d.Why != Denied || d.Remote != "up" || d.Key != "github.com/me/notes" {
+			t.Errorf("%s: %+v", name, d)
+		}
+	}
 }
 
 func TestRulesTwoServersEachWithItsTeam(t *testing.T) {
