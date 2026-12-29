@@ -298,9 +298,10 @@ func (sv *supervisor) watchMarker(ctx context.Context) {
 func (s *server) token(ctx context.Context, server, account string, store machine.Store) client.TokenSource {
 	key := [2]string{server, account}
 	s.mu.Lock()
-	old, used := s.logins[key]
+	old := s.logins[key]
 	s.mu.Unlock()
-	if used && old != store {
+	// A key never used has no source, so its drop does nothing.
+	if old != store {
 		s.drop(ctx, server, account)
 	}
 	// Recorded after the drop, so that no other pair goes ahead of it.

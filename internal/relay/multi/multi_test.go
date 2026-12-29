@@ -3031,14 +3031,19 @@ func (h *harness) oidcLogin(s *hq, access string) {
 	must(h.t, secret.File(h.creds).Set(context.Background(), s.url(), string(b)))
 }
 
-// The pairs of a server share one login. One that waits and tries again leaves
-// it to the others.
+// The pairs of a server share one login. One that waits for approval, or is
+// refused access, and tries again leaves it to the others.
 func TestServeAWaitingPairLeavesTheSharedLogin(t *testing.T) {
 	t.Parallel()
 	h, s := setup(t)
 	s.mode = "oidc"
-	var asked atomic.Int32
-	s.hook = func(w http.ResponseWriter, req *http.Request, _ []byte) bool {
+	var asked, refused atomic.Int32
+	s.hook = func(w http.ResponseWriter, req *http.Request, body []byte) bool {
+		if strings.Contains(string(body), "ev-shut") {
+			refused.Add(1)
+			w.WriteHeader(403)
+			return true
+		}
 		if req.URL.Path != "/v1/me" || req.URL.Query().Get("repo") != owner+"/waits" {
 			return false
 		}
@@ -3053,10 +3058,13 @@ func TestServeAWaitingPairLeavesTheSharedLogin(t *testing.T) {
 	h.arrives(s, app.event(), 10*time.Second)
 	h.state(app, s.url(), Delivering, 5*time.Second)
 	h.state(waits, s.url(), ApprovalRequired, 10*time.Second)
+	shut := h.repo("shut", origin("shut"))
+	shut.event()
+	eventually(t, 10*time.Second, "a refused batch", func() bool { return refused.Load() > 0 })
 	good, err := os.ReadFile(h.creds)
 	must(t, err)
 	write(t, h.creds, "{", 0o600) // the store cannot be read
-	time.Sleep(2 * time.Second)   // several retries of the waiting pair
+	time.Sleep(3 * time.Second)   // several retries of the other two
 	id := app.event()
 	h.arrives(s, id, 5*time.Second)
 	if p, _ := h.pair(app, s.url()); p.State != Delivering {
