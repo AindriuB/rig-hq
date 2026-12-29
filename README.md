@@ -437,7 +437,16 @@ when the label came from the flag or `RIGHQ_RELAY_ENVIRONMENT`; a label from
 the config file or the hostname is not written, so editing the config file
 takes effect on the running service without a reinstall.
 
-**Workflow definition.** Once per start the relay runs
+**When the relay reads.** Every `--interval` the relay looks at the modified
+time and size of a few files: rig's refs, the branches, and the workflow file,
+`~/.rig/config.json` and the repository's git config. It runs rig only when one
+of them has changed. It also scans for events on its first cycle, with
+`--once` or `--from-start`, while no cursor is saved, five minutes after the
+last scan, and after the machine has slept. A scan whose rig prints nothing for
+60 seconds is stopped and retried.
+
+**Workflow definition.** At start, and again when the workflow file,
+`~/.rig/config.json` or the git config changes, the relay runs
 `rig workflow show --json`, and sends the workflow name, version and declared
 definition (`initial`, `transitions`, final states) in the ingest envelope's
 `source.workflow`. rig's `$` pseudo-states, such as `$previous`, are left out.
@@ -601,8 +610,10 @@ Upgrade HQ first (migration 0016). Run `rig-hq admin reproject` once for
 pre-existing requests to bind them to their field event IDs. On the requesting
 clone use `rig-relay run --review-heads` with the usual repo, credential and
 server options. This is opt-in. The relay reads `rig task list --all --format json`
-at most once every 30 seconds after successful event scans. A one-shot run
-reports once. Use an interval shorter than 90 seconds to maintain coverage.
+when one of the files above changes and at least every five minutes. In
+between it sends the last result again every 30 seconds, as long as those files
+are unchanged. A one-shot run reports once. Use an interval shorter than 90
+seconds to maintain coverage.
 
 Each separate empty-event batch carries task IDs, request fingerprints, local
 branch tips and sample times. HQ requires the originating clone ID and writer
@@ -615,9 +626,12 @@ A report failure never rewinds the event cursor.
 ### Workflow guidance
 
 After migration 0017, enable `rig-relay run --workflow-checks` on the clone
-sending task events. It works alongside `--review-heads`. Every 30 seconds
-after successful scans the relay samples `rig next --json` without executing
-command gates. Restart the relay when changing workflow versions.
+sending task events. It works alongside `--review-heads`. The relay samples
+`rig next --json`, without executing command gates, when one of the files above
+changes and at least every five minutes, and sends the last result again every
+30 seconds while they are unchanged. After a check that used much CPU, the next
+waits 20 times as long, up to five minutes, so a change in a large repository
+can take a while to show.
 
 Only the latest event's clone and writer can report guidance for that task
 and workflow. HQ drops it on the next event or after 90 seconds. It reports
