@@ -171,11 +171,10 @@ func timersIn(dir string, dirs []string) ([]timer, error) {
 		for _, s := range u {
 			if s.name == "[Timer] Unit" {
 				t.units = append(t.units, s.value)
-				t.unknown = t.unknown || strings.Contains(s.value, "%")
+				t.unknown = t.unknown || strings.ContainsAny(s.value, `%\`)
 			}
 		}
-		// A continued or oddly ended line may hide a Unit=.
-		t.unknown = t.unknown || strings.Contains(string(data), `\`) || hasControl(string(data))
+		t.unknown = t.unknown || mayHideALine(string(data))
 		for _, p := range refused {
 			t.problems = append(t.problems, "in its timer, "+p)
 		}
@@ -185,6 +184,19 @@ func timersIn(dir string, dirs []string) ([]timer, error) {
 		out = append(out, t)
 	}
 	return out, nil
+}
+
+// mayHideALine reports what may make systemd see a Unit= that is not read
+// here: a continued line with more to join, or a byte that may end a line. A
+// backslash or U+0085 within a Description does neither.
+func mayHideALine(text string) bool {
+	lines := strings.Split(text, "\n")
+	for i, line := range lines {
+		if strings.HasSuffix(strings.TrimRight(line, " \t\r"), `\`) && i+1 < len(lines) && strings.TrimSpace(lines[i+1]) != "" {
+			return true
+		}
+	}
+	return strings.ContainsFunc(text, func(r rune) bool { return r < ' ' && r != '\n' && r != '\t' })
 }
 
 // userUnitDirs are the folders systemd reads for a user unit and its drop-ins.

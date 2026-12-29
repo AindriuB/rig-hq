@@ -20,15 +20,40 @@ type invocation struct {
 	unseen  bool     // the start of the program could not be read
 }
 
+// isRelay takes release files and kept versions too, such as rig-relay-0.11.1.
+func isRelay(program string) bool {
+	base := filepath.Base(program)
+	return base == binary || strings.HasPrefix(base, binary+"-")
+}
+
+// installName reports a label or unit name that install gives.
+func installName(goos, name string) bool {
+	prefix := "rig-relay-"
+	if goos == "darwin" {
+		prefix = "io.github.aindriub.rig-relay."
+	}
+	return strings.HasPrefix(name, prefix)
+}
+
+// startsRelay says whether argv[0] is rig-relay. In a file with install's own
+// name (own) it may be called anything, if it is given rig-relay's flags.
+func startsRelay(argv []string, own bool) bool {
+	if len(argv) == 0 {
+		return false
+	}
+	return isRelay(argv[0]) || own && len(argv) > 1 && (argv[1] == "run" || argv[1] == "serve") &&
+		len(parseArgs(argv[2:]).problems) == 0
+}
+
 // command says what argv runs; ok is false when rig-relay is no part of it. A
 // wrapped command is never read in full: runs holds what is written out. No
 // script is opened to look for rig-relay.
-func command(argv []string) (runs []invocation, ok bool) {
+func command(argv []string, own bool) (runs []invocation, ok bool) {
 	if len(argv) == 0 {
 		return nil, false
 	}
 	base := filepath.Base(argv[0])
-	if base == binary {
+	if startsRelay(argv, own) {
 		if len(argv) < 2 || argv[1] != "run" {
 			return nil, false
 		}
@@ -81,7 +106,7 @@ func isText(before []string) bool {
 // afterRun finds `rig-relay run` in words and returns what follows it.
 func afterRun(words []string) ([]string, bool) {
 	for i := 0; i+1 < len(words); i++ {
-		if filepath.Base(words[i]) == binary && words[i+1] == "run" {
+		if isRelay(words[i]) && words[i+1] == "run" {
 			return words[i+2:], true
 		}
 	}

@@ -14,10 +14,12 @@ import (
 // listName is the file in a run's folder that says where each file came from.
 const listName = "files.json"
 
+// saved holds names as bytes: a JSON string would change one that is not valid
+// UTF-8.
 type saved struct {
-	Service string      `json:"service"` // its label or unit
-	Path    string      `json:"path"`
-	Name    string      `json:"name"` // in the run's folder
+	Service []byte      `json:"service"` // its label or unit
+	Path    []byte      `json:"path"`
+	Name    []byte      `json:"name"` // in the run's folder
 	Mode    os.FileMode `json:"mode"`
 }
 
@@ -74,8 +76,9 @@ func (b *Backup) move(service, path string) error {
 	if err := b.open(); err != nil {
 		return err
 	}
-	f := saved{Service: service, Path: path, Name: strconv.Itoa(len(b.files)) + "-" + filepath.Base(path), Mode: st.Mode().Perm()}
-	if err := create(filepath.Join(b.dir, f.Name), data, f.Mode); err != nil {
+	name := strconv.Itoa(len(b.files)) + "-" + filepath.Base(path)
+	f := saved{Service: []byte(service), Path: []byte(path), Name: []byte(name), Mode: st.Mode().Perm()}
+	if err := create(filepath.Join(b.dir, name), data, f.Mode); err != nil {
 		return err
 	}
 	b.files = append(b.files, f)
@@ -184,28 +187,29 @@ func Restore(machinePath string) (Restored, error) {
 			return out, fmt.Errorf("%s: %w", filepath.Join(dir, listName), err)
 		}
 		for _, f := range run {
-			if !taken[f.Service] {
-				f.Name = filepath.Join(dir, f.Name)
+			if !taken[string(f.Service)] {
+				f.Name = []byte(filepath.Join(dir, string(f.Name)))
 				files = append(files, f)
 			}
 		}
 		for _, f := range run {
-			taken[f.Service] = true
+			taken[string(f.Service)] = true
 		}
 	}
 	for _, f := range files {
-		data, err := os.ReadFile(f.Name)
+		path := string(f.Path)
+		data, err := os.ReadFile(string(f.Name))
 		if err != nil {
 			return out, err
 		}
-		ok, err := putBack(f.Path, data, f.Mode)
+		ok, err := putBack(path, data, f.Mode)
 		if err != nil {
-			return out, fmt.Errorf("restore %s: %w", f.Path, err)
+			return out, fmt.Errorf("restore %s: %w", path, err)
 		}
 		if ok {
-			out.Files = append(out.Files, f.Path)
+			out.Files = append(out.Files, path)
 		} else {
-			out.Conflicts = append(out.Conflicts, f.Path)
+			out.Conflicts = append(out.Conflicts, path)
 		}
 	}
 	// A path can be in two services' backups; say each once.

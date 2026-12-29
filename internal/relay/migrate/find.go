@@ -6,13 +6,15 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
+	"time"
 
 	"github.com/AindriuB/rig-hq/internal/relay/install"
 	"github.com/AindriuB/rig-hq/internal/relay/machine"
 	"github.com/AindriuB/rig-hq/internal/relay/relayconf"
-	"github.com/AindriuB/rig-hq/internal/relay/source"
 	"github.com/AindriuB/rig-hq/internal/relay/state"
 )
 
@@ -88,11 +90,12 @@ func describe(ctx context.Context, goos string, env install.Env, e entry) (Servi
 	s := Service{File: e.file, Name: e.name, Timers: e.timers, TimerFiles: e.timerFiles}
 	var runs []invocation
 	found := false
+	own := installName(goos, e.name)
 	for _, argv := range e.argvs {
-		r, ok := command(argv)
+		r, ok := command(argv, own)
 		runs, found = append(runs, r...), found || ok
 	}
-	if !found && (!e.unread || serves(e.argvs)) {
+	if !found && (!e.unread || serves(e.argvs, own)) {
 		return Service{}, false
 	}
 	first := invocation{wrapped: true}
@@ -151,9 +154,9 @@ func describe(ctx context.Context, goos string, env install.Env, e entry) (Servi
 }
 
 // serves reports whether every command is the new service's.
-func serves(argvs [][]string) bool {
+func serves(argvs [][]string, own bool) bool {
 	for _, argv := range argvs {
-		if len(argv) < 2 || filepath.Base(argv[0]) != binary || argv[1] != "serve" {
+		if len(argv) < 2 || argv[1] != "serve" || !startsRelay(argv, own) {
 			return false
 		}
 	}
@@ -243,7 +246,7 @@ func savedRemote(ctx context.Context, cfgPath, repo string) (string, error) {
 	if err != nil || len(saved.Clones) == 0 || repo == "" {
 		return "origin", nil
 	}
-	common, err := source.Runner{Repo: repo}.CommonDir(ctx)
+	common, err := commonDir(ctx, repo)
 	if err != nil {
 		return "", err
 	}
@@ -255,6 +258,18 @@ func savedRemote(ctx context.Context, cfgPath, repo string) (string, error) {
 		return r, nil
 	}
 	return "origin", nil
+}
+
+// commonDir is the git folder of repo, as the service sees it: it runs without
+// the caller's GIT_ variables, which may point git at another repository.
+func commonDir(ctx context.Context, repo string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", "-C", repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	cmd.Env = slices.DeleteFunc(os.Environ(), func(v string) bool { return strings.HasPrefix(v, "GIT_") })
+	cmd.WaitDelay = time.Second // a child may hold the output after the kill
+	out, err := cmd.Output()
+	return strings.TrimSpace(string(out)), err
 }
 
 // readConfig picks out of the config file what relayconf.Load does not tell.

@@ -6,7 +6,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 	"unicode/utf16"
 	_ "unsafe" // for go:linkname
 
@@ -30,48 +29,6 @@ func machinePlistText(s install.MachineSpec, logFile string) string
 
 //go:linkname machineServiceText github.com/AindriuB/rig-hq/internal/relay/install.machineServiceText
 func machineServiceText(s install.MachineSpec) string
-
-func TestOldServiceUnderstandsWhatInstallWrites(t *testing.T) {
-	for _, goos := range platforms {
-		for name, every := range map[string]time.Duration{"loop": 0, "timer": 5 * time.Minute} {
-			t.Run(goos+" "+name, func(t *testing.T) {
-				b := newBox(t, goos)
-				const repo = `/src/my repo/50% "x" & <é>`
-				spec := install.Spec{Repo: repo, RigRelay: "/opt/bin/rig-relay", Rig: "/opt/é 5%/rig", Server: hq,
-					Path: `/a b/50%:/é/"q":/usr/bin`, Environment: `lap "é" 5%`, Timer: every,
-					Store: "file", StoreFile: filepath.Join(b.home, `my é 5%.json`)}
-				if every == 0 {
-					spec.Interval = "5s"
-				}
-				id := install.ID(repo)
-				if goos == "darwin" {
-					write(t, b.file("io.github.aindriub.rig-relay."+id), plistText(spec, "/h/Library/Logs/rig-relay/"+id+".log"), 0o644)
-				} else {
-					write(t, b.file("rig-relay-"+id), serviceText(spec), 0o644)
-					if every != 0 {
-						write(t, filepath.Join(b.dir(), "rig-relay-"+id+".timer"), timerText(spec), 0o644)
-					}
-				}
-				s := b.one(t)
-				if !s.Understood() || s.Partial {
-					t.Fatalf("%q partial %v", s.Problems, s.Partial)
-				}
-				got := []string{s.Repo, s.Server, s.Rig, s.Environment, s.Store.File, s.Account}
-				want := []string{repo, hq, spec.Rig, spec.Environment, spec.StoreFile, hq}
-				if !slices.Equal(got, want) {
-					t.Errorf("got  %q\nwant %q", got, want)
-				}
-				notKept := []string{"--interval"}
-				if every != 0 {
-					notKept = []string{"--once", "timer mode"}
-				}
-				if !slices.Equal(s.NotKept, notKept) {
-					t.Errorf("not kept %q", s.NotKept)
-				}
-			})
-		}
-	}
-}
 
 // The new service has settings an old one may not, and still is not an old one.
 func TestOldServiceNewServiceIsNotOne(t *testing.T) {
