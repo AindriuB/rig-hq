@@ -24,8 +24,8 @@ var platforms = []string{"darwin", "linux"}
 // box is a scratch HOME and XDG_CONFIG_HOME with a fake systemctl on PATH. No
 // test calls the real launchd platform: its launchctl cannot be replaced here.
 type box struct {
-	goos, home, xdg, log string
-	env                  install.Env
+	goos, home, xdg, log, sys string
+	env                       install.Env
 }
 
 func newBox(t *testing.T, goos string) box {
@@ -53,6 +53,10 @@ func newBox(t *testing.T, goos string) box {
 		return old(p)
 	}
 	t.Cleanup(func() { readHead = old })
+	b.sys = filepath.Join(root, "sys")
+	oldRoot := systemRoot
+	systemRoot = b.sys
+	t.Cleanup(func() { systemRoot = oldRoot })
 	b.env = install.Env{
 		Getenv: func(k string) string {
 			return map[string]string{"HOME": b.home, "XDG_CONFIG_HOME": b.xdg, "USER": "u"}[k]

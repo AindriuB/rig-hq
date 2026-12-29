@@ -36,6 +36,9 @@ type entry struct {
 	// the plain form, so what it runs may not be what it seems.
 	unread    bool
 	scheduled bool
+	// shared is set when another file has this one's label. The file may be
+	// plain, so it is still resolved.
+	shared bool
 }
 
 // Find reads the services of goos ("darwin" or "linux"). chosen is the login
@@ -103,6 +106,9 @@ func describe(ctx context.Context, goos string, env install.Env, e entry) (Servi
 		s.Problems = f.problems
 	}
 	s.Problems = append(s.Problems, e.problems...)
+	if e.shared {
+		s.Problems = append(s.Problems, "another service file has its label")
+	}
 	if slices.ContainsFunc(runs, func(r invocation) bool { return r.unseen }) {
 		s.Problems = append(s.Problems, "the first two bytes of its program rig-relay cannot be read")
 	}

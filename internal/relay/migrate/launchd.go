@@ -36,6 +36,8 @@ func launchdEntries(env install.Env) ([]entry, error) {
 		return nil, err
 	}
 	var out []entry
+	var parsed []bool
+	labels := map[string]int{}
 	for _, name := range names {
 		path := filepath.Join(dir, name)
 		e := entry{file: path}
@@ -47,24 +49,39 @@ func launchdEntries(env install.Env) ([]entry, error) {
 		if err == nil {
 			d, err = parsePlist(data)
 		}
+		if e.name, _ = d["Label"].(string); e.name != "" {
+			labels[e.name]++
+		}
 		if err == nil {
 			err = launchdEntry(d, &e)
 		}
 		named := namesRelay(data, path)
 		if err != nil {
 			e.unread, e.problems = named, append(e.problems, namesRig)
-			out = append(out, e)
+			out, parsed = append(out, e), append(parsed, false)
 			continue
 		}
 		launchdSettings(d, &e)
 		e.unread = named && len(e.problems) > 0
+		// launchd loads such a job and does not run it. It says nothing about
+		// what the job runs.
+		if d["StartInterval"] == nil && d["RunAtLoad"] == nil {
+			e.problems = append(e.problems, "it has no RunAtLoad, which rig-relay install writes without StartInterval")
+		}
+		out, parsed = append(out, e), append(parsed, true)
+	}
+	for i := range out {
+		e := &out[i]
 		switch {
+		// launchd holds one job for a label, so a stop of one stops the other.
+		case labels[e.name] > 1:
+			e.shared = true
+		case !parsed[i]:
 		case e.name == "":
 			e.problems = append(e.problems, "it has no label")
-		case !startable(dir, names, e.name, path):
+		case !startable(dir, names, e.name, e.file):
 			e.problems = append(e.problems, "it cannot be started again by its label")
 		}
-		out = append(out, e)
 	}
 	return out, nil
 }
@@ -142,7 +159,6 @@ func launchdEntry(d map[string]any, e *entry) error {
 		argv[0] = p
 	}
 	e.argvs = [][]string{argv}
-	e.name, _ = d["Label"].(string)
 	e.scheduled = d["StartInterval"] != nil
 	return nil
 }
@@ -209,32 +225,53 @@ func stringList(v any) ([]string, error) {
 	return out, nil
 }
 
-// parsePlist reads an XML property list whose root is a dictionary. A binary
-// plist is an error.
+// parsePlist reads an XML property list whose root is a dictionary, refusing
+// what `plutil -lint` refuses. A binary plist is an error.
 func parsePlist(data []byte) (map[string]any, error) {
-	dec := xml.NewDecoder(bytes.NewReader(data))
+	p := newPlistReader(bytes.TrimPrefix(data, []byte("\ufeff")))
 	var root map[string]any
+	depth := 0 // of <plist>
 	for {
-		tok, err := dec.Token()
+		tok, raw, err := p.token()
 		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
 			return nil, err
 		}
-		start, ok := tok.(xml.StartElement)
-		if !ok || start.Name.Local == "plist" {
-			continue
-		}
-		v, err := plistValue(dec, start)
-		if err != nil {
-			return nil, err
-		}
-		if d, ok := v.(map[string]any); ok && root == nil {
+		switch t := tok.(type) {
+		case xml.CharData:
+			// What follows a whole property list is not read.
+			if (root == nil || depth > 0) && !blank(raw) {
+				return nil, errors.New("text outside the dictionary")
+			}
+		case xml.Directive:
+			if depth > 0 {
+				return nil, errors.New("a directive inside <plist>")
+			}
+		case xml.EndElement:
+			// Only </plist> ends here.
+			if depth--; root == nil {
+				return nil, errors.New("an empty <plist>")
+			}
+		case xml.StartElement:
+			if t.Name.Local == "plist" {
+				if depth > 0 && root != nil {
+					return nil, errors.New("an element after the dictionary")
+				}
+				depth++
+				continue
+			}
+			v, err := p.value(t)
+			if err != nil {
+				return nil, err
+			}
+			d, ok := v.(map[string]any)
+			if !ok || root != nil {
+				return nil, errors.New("not one dictionary")
+			}
 			root = d
-			continue
 		}
-		return nil, errors.New("not one dictionary")
 	}
 	if root == nil {
 		return nil, errors.New("not a property list")
@@ -242,21 +279,62 @@ func parsePlist(data []byte) (map[string]any, error) {
 	return root, nil
 }
 
-// plistValue reads the element that start opened.
-func plistValue(dec *xml.Decoder, start xml.StartElement) (any, error) {
+type plistReader struct {
+	data []byte
+	dec  *xml.Decoder
+}
+
+func newPlistReader(data []byte) plistReader {
+	return plistReader{data, xml.NewDecoder(bytes.NewReader(data))}
+}
+
+// token gives the next token and the bytes it was written as. An element with a
+// namespace prefix is an error.
+func (p plistReader) token() (xml.Token, []byte, error) {
+	at := p.dec.InputOffset()
+	tok, err := p.dec.Token()
+	if err != nil {
+		return nil, nil, err
+	}
+	raw := p.data[at:p.dec.InputOffset()]
+	if t, ok := tok.(xml.StartElement); ok && !bytes.HasPrefix(raw, []byte("<"+t.Name.Local)) {
+		return nil, nil, errors.New("an element with a prefix")
+	}
+	return tok, raw, nil
+}
+
+// blank reports text that is written as nothing but space: no entity and no
+// CDATA.
+func blank(raw []byte) bool { return len(bytes.Trim(raw, " \t\r\n")) == 0 }
+
+// value reads the element that start opened.
+func (p plistReader) value(start xml.StartElement) (any, error) {
 	kind := start.Name.Local
+	container := kind == "dict" || kind == "array"
 	var text strings.Builder
 	dict, list, key, hasKey := map[string]any{}, []any{}, "", false
 	for {
-		tok, err := dec.Token()
+		tok, raw, err := p.token()
 		if err != nil {
 			return nil, err
 		}
 		switch t := tok.(type) {
 		case xml.CharData:
+			if container && !blank(raw) {
+				return nil, fmt.Errorf("text inside <%s>", kind)
+			}
+			if (kind == "true" || kind == "false") && len(raw) > 0 {
+				return nil, fmt.Errorf("text inside <%s>", kind)
+			}
 			text.Write(t)
+		case xml.Comment, xml.ProcInst:
+			if !container {
+				return nil, fmt.Errorf("a comment or instruction inside <%s>", kind)
+			}
+		case xml.Directive:
+			return nil, fmt.Errorf("a directive inside <%s>", kind)
 		case xml.StartElement:
-			v, err := plistValue(dec, t)
+			v, err := p.value(t)
 			if err != nil {
 				return nil, err
 			}
@@ -266,6 +344,9 @@ func plistValue(dec *xml.Decoder, start xml.StartElement) (any, error) {
 			case kind != "dict":
 				return nil, fmt.Errorf("an element inside <%s>", kind)
 			case t.Name.Local == "key":
+				if hasKey {
+					return nil, errors.New("a key with no value")
+				}
 				key, hasKey = v.(string), true
 				// Which of the two launchd takes is not known.
 				if _, twice := dict[key]; twice {
@@ -279,6 +360,9 @@ func plistValue(dec *xml.Decoder, start xml.StartElement) (any, error) {
 		case xml.EndElement:
 			switch kind {
 			case "dict":
+				if hasKey {
+					return nil, errors.New("a key with no value")
+				}
 				return dict, nil
 			case "array":
 				return list, nil

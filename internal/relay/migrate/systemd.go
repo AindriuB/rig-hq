@@ -3,14 +3,20 @@ package migrate
 import (
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode"
 
 	"github.com/AindriuB/rig-hq/internal/relay/install"
 )
+
+// systemRoot is replaced by a test, so that no system folder of this machine is
+// read.
+var systemRoot = "/"
 
 // written holds each setting install writes in a kind of unit, and the values
 // it writes: any, where they come from the clone or the command's flags.
@@ -53,11 +59,12 @@ func systemdEntries(env install.Env) ([]entry, error) {
 		config = filepath.Join(h, ".config")
 	}
 	dir := filepath.Join(config, "systemd", "user")
+	dirs := userUnitDirs(env, h, config)
 	names, err := filesIn(dir, ".service")
 	if err != nil {
 		return nil, err
 	}
-	timers, err := timersIn(dir)
+	timers, err := timersIn(dir, dirs)
 	if err != nil {
 		return nil, err
 	}
@@ -80,20 +87,24 @@ func systemdEntries(env install.Env) ([]entry, error) {
 		if strings.Contains(name, "@") {
 			e.problems = append(e.problems, "it is a template or instance unit")
 		}
-		if hasDropIn(dir, name) {
+		if hasDropIn(dirs, name) {
 			e.problems = append(e.problems, "it has a drop-in")
 		}
+		var lacking []string
 		for _, t := range timers {
 			switch {
 			case slices.Contains(t.units, name):
 				e.timers, e.timerFiles = append(e.timers, t.name), append(e.timerFiles, t.file)
 				e.problems = append(e.problems, t.problems...)
+				lacking = append(lacking, t.lacking...)
 			case t.unknown:
 				e.problems = append(e.problems, "a timer may start it, and what that timer starts cannot be read")
 			}
 		}
-		// What checkMode reports says nothing about what the unit runs.
+		// What a timer lacks and what checkMode reports say nothing about what
+		// the unit runs.
 		e.unread = named && len(e.problems) > 0
+		e.problems = append(e.problems, lacking...)
 		checkMode(u, &e)
 		out = append(out, e)
 	}
@@ -130,9 +141,11 @@ type timer struct {
 	units    []string
 	unknown  bool // it may start another, which cannot be read
 	problems []string
+	// lacking names what install writes in a timer and this one does not have.
+	lacking []string
 }
 
-func timersIn(dir string) ([]timer, error) {
+func timersIn(dir string, dirs []string) ([]timer, error) {
 	names, err := filesIn(dir, ".timer")
 	if err != nil {
 		return nil, err
@@ -148,7 +161,14 @@ func timersIn(dir string) ([]timer, error) {
 			t.problems = append(t.problems, "its timer cannot be read")
 		}
 		var refused []string
-		for _, s := range readUnit(string(data), writtenTimer, &refused) {
+		u := readUnit(string(data), writtenTimer, &refused)
+		// Without one of these the timer is not enabled again, or does not fire.
+		for _, want := range []string{"[Timer] OnBootSec", "[Timer] OnUnitActiveSec", "[Install] WantedBy"} {
+			if err == nil && !slices.ContainsFunc(u, func(s setting) bool { return s.name == want }) {
+				t.lacking = append(t.lacking, "its timer has no "+want)
+			}
+		}
+		for _, s := range u {
 			if s.name == "[Timer] Unit" {
 				t.units = append(t.units, s.value)
 				t.unknown = t.unknown || strings.Contains(s.value, "%")
@@ -159,7 +179,7 @@ func timersIn(dir string) ([]timer, error) {
 		for _, p := range refused {
 			t.problems = append(t.problems, "in its timer, "+p)
 		}
-		if hasDropIn(dir, name) {
+		if hasDropIn(dirs, name) {
 			t.problems = append(t.problems, "its timer has a drop-in")
 		}
 		out = append(out, t)
@@ -167,9 +187,34 @@ func timersIn(dir string) ([]timer, error) {
 	return out, nil
 }
 
-// hasDropIn looks in every drop-in folder of the user folder that applies to
-// unit: its own, those of its dash prefixes and that of its type.
-func hasDropIn(dir, unit string) bool {
+// userUnitDirs are the folders systemd reads for a user unit and its drop-ins.
+func userUnitDirs(env install.Env, h, config string) []string {
+	xdg := func(name, or string) string {
+		if x := env.Getenv(name); filepath.IsAbs(x) {
+			return x
+		}
+		return or
+	}
+	data := xdg("XDG_DATA_HOME", filepath.Join(h, ".local", "share"))
+	runtime := xdg("XDG_RUNTIME_DIR", filepath.Join(systemRoot, "run", "user", strconv.Itoa(os.Getuid())))
+	var out []string
+	add := func(base string, names ...string) {
+		for _, n := range names {
+			out = append(out, filepath.Join(base, "systemd", n))
+		}
+	}
+	add(config, "user", "user.control")
+	add(data, "user")
+	add(runtime, "user", "user.control", "transient", "generator.early", "generator", "generator.late")
+	for _, d := range []string{"etc", "etc/xdg", "run", "usr/local/share", "usr/share", "usr/local/lib", "usr/lib"} {
+		add(filepath.Join(systemRoot, d), "user")
+	}
+	return out
+}
+
+// hasDropIn looks in every drop-in folder of dirs that applies to unit: its own,
+// those of its dash prefixes and that of its type. No file in one is read.
+func hasDropIn(dirs []string, unit string) bool {
 	ext := filepath.Ext(unit)
 	folders := []string{unit + ".d", strings.TrimPrefix(ext, ".") + ".d"}
 	base := strings.TrimSuffix(unit, ext)
@@ -178,9 +223,11 @@ func hasDropIn(dir, unit string) bool {
 			folders = append(folders, base[:i+1]+ext+".d")
 		}
 	}
-	return slices.ContainsFunc(folders, func(f string) bool {
-		conf, err := filesIn(filepath.Join(dir, f), ".conf")
-		return err != nil || len(conf) > 0
+	return slices.ContainsFunc(dirs, func(dir string) bool {
+		return slices.ContainsFunc(folders, func(f string) bool {
+			conf, err := filesIn(filepath.Join(dir, f), ".conf")
+			return err != nil || len(conf) > 0
+		})
 	})
 }
 

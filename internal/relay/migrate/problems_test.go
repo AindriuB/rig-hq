@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -126,7 +127,7 @@ func TestOldServiceNotUnderstoodByVariablesAndDropIns(t *testing.T) {
 			b.refused(t, "it sets the variable RIGHQ_RELAY_ENVIRONMENT")
 		})
 	}
-	const tm = "[Timer]\nOnBootSec=1min\n"
+	const tm = timerUnitText
 	for name, files := range map[string]map[string]string{
 		"a-b-c.service.d": nil, "a-.service.d": nil, "a-b-.service.d": nil, "service.d": nil,
 		"a-b-c.timer.d": {"a-b-c.timer": tm}, "a-.timer.d": {"a-b-c.timer": tm}, "timer.d": {"a-b-c.timer": tm},
@@ -387,18 +388,47 @@ func TestOldServiceNotUnderstoodWhenItCannotBeStoppedOrStarted(t *testing.T) {
 		b := newBox(t, "darwin")
 		write(t, b.file("x"), strings.Replace(plist("lbl", run(), nil, ""), "<string>lbl</string>", "<!-- c --><string>lbl</string>", 1), 0o644)
 		b.leftAlone(t, b.one(t), "started again")
+	})
+	// launchd holds one job for a label, so a stop of one stops the other.
+	t.Run("two files with one label", func(t *testing.T) {
+		b := newBox(t, "darwin")
+		config(t, filepath.Join(b.configDir(), "config.json"), map[string]any{"server": "https://cfg.example"})
+		write(t, b.file("a"), plist("lbl", []string{"/opt/bin/rig-relay", "run", "--repo", "/src/a"}, nil, ""), 0o644)
 		write(t, b.file("lbl"), plist("lbl", run(), nil, ""), 0o644)
 		got := b.find(t, nil)
-		if len(got) != 2 || !got[0].Understood() {
+		if len(got) != 2 {
 			t.Fatalf("%+v", got)
 		}
-		b.leftAlone(t, got[1], "started again")
+		for i, want := range [][]Pair{pairs("/src/a", "https://cfg.example"), pairs("/src/app", "https://hq.example")} {
+			b.leftAlone(t, got[i], "another service file has its label")
+			if !slices.Equal(got[i].Pairs, want) || got[i].Partial {
+				t.Errorf("pairs %q partial %v", got[i].Pairs, got[i].Partial)
+			}
+		}
 	})
-	t.Run("another file is loaded for the label", func(t *testing.T) {
+	for name, other := range map[string]string{
+		"another program":               plist("lbl", []string{"/bin/true"}, nil, ""),
+		"arguments that are not a list": "<plist><dict><key>Label</key><string>lbl</string><key>ProgramArguments</key><true/></dict></plist>",
+	} {
+		t.Run("a label shared with "+name, func(t *testing.T) {
+			b := newBox(t, "darwin")
+			write(t, b.file("a"), other, 0o644)
+			write(t, b.file("b"), plist("lbl", run(), nil, ""), 0o644)
+			b.leftAlone(t, b.one(t), "another service file has its label")
+		})
+	}
+	// Neither a label that is not there nor another one is shared.
+	t.Run("labels of their own", func(t *testing.T) {
 		b := newBox(t, "darwin")
-		write(t, b.file("a"), plist("lbl", []string{"/bin/true"}, nil, ""), 0o644)
-		write(t, b.file("b"), plist("lbl", run(), nil, ""), 0o644)
-		b.leftAlone(t, b.one(t), "started again")
+		write(t, b.file("a"), "<plist><dict/></plist>", 0o644)
+		write(t, b.file("b"), "<plist><dict/></plist>", 0o644)
+		write(t, b.file("c"), strings.Replace(plist("c", run(), nil, ""), "<key>Label</key>", "<key>Other</key>", 1), 0o644)
+		write(t, b.file("d"), plist("d", run(), nil, ""), 0o644)
+		got := b.find(t, nil)
+		if len(got) != 2 || !got[1].Understood() {
+			t.Fatalf("%+v", got)
+		}
+		b.leftAlone(t, got[0], "no label", "it has Other"+noWrite)
 	})
 	t.Run("template", func(t *testing.T) {
 		b := newBox(t, "linux")

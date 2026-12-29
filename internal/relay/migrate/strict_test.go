@@ -241,6 +241,9 @@ func TestOldServiceRefusesAUnitSettingInstallDoesNotWrite(t *testing.T) {
 	}
 }
 
+// timerWith is a timer as install writes it, with old replaced by new.
+func timerWith(old, new string) string { return strings.Replace(timerUnitText, old, new, 1) }
+
 // A timer's service is written without Restart and [Install].
 func TestOldServiceRefusesATimerInstallDoesNotWrite(t *testing.T) {
 	oneshot := "[Service]\nType=oneshot\nExecStart=" + relayA + "\n"
@@ -248,12 +251,12 @@ func TestOldServiceRefusesATimerInstallDoesNotWrite(t *testing.T) {
 		service, timer string
 		reasons        []string
 	}{
-		"another setting":    {oneshot, "[Timer]\nPersistent=true\n", []string{"in its timer, it has [Timer] Persistent" + noWrite}},
-		"Unit":               {oneshot, "[Timer]\nUnit=x.service\n", []string{"in its timer, it has [Timer] Unit" + noWrite}},
-		"another boot delay": {oneshot, "[Timer]\nOnBootSec=5\n", []string{"in its timer, its [Timer] OnBootSec" + notAs}},
-		"another interval":   {oneshot, "[Timer]\nOnUnitActiveSec=5min\n", []string{"in its timer, its [Timer] OnUnitActiveSec" + notAs}},
-		"wanted elsewhere":   {oneshot, "[Install]\nWantedBy=default.target\n", []string{"in its timer, its [Install] WantedBy" + notAs}},
-		"continued":          {oneshot, "[Unit]\nDescription=a \\\n", []string{"in its timer, line 2 is continued with a backslash"}},
+		"another setting":    {oneshot, timerWith("[Timer]\n", "[Timer]\nPersistent=true\n"), []string{"in its timer, it has [Timer] Persistent" + noWrite}},
+		"Unit":               {oneshot, timerWith("[Timer]\n", "[Timer]\nUnit=x.service\n"), []string{"in its timer, it has [Timer] Unit" + noWrite}},
+		"another boot delay": {oneshot, timerWith("=1min", "=5"), []string{"in its timer, its [Timer] OnBootSec" + notAs}},
+		"another interval":   {oneshot, timerWith("=300s", "=5min"), []string{"in its timer, its [Timer] OnUnitActiveSec" + notAs}},
+		"wanted elsewhere":   {oneshot, timerWith("=timers.target", "=default.target"), []string{"in its timer, its [Install] WantedBy" + notAs}},
+		"continued":          {oneshot, timerWith("=x\n", "=a \\\n"), []string{"in its timer, line 2 is continued with a backslash"}},
 		"a restart":          {oneshot + "Restart=on-failure\n", timerUnitText, []string{"[Service] Restart, which rig-relay install does not write with a timer"}},
 		"a restart delay":    {oneshot + "RestartSec=30\n", timerUnitText, []string{"[Service] RestartSec, which rig-relay install does not write with a timer"}},
 		"installed itself":   {oneshot + "[Install]\nWantedBy=default.target\n", timerUnitText, []string{"[Install] WantedBy, which rig-relay install does not write with a timer"}},
