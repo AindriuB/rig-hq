@@ -21,6 +21,7 @@ import (
 
 	"github.com/AindriuB/rig-hq/internal/relay"
 	"github.com/AindriuB/rig-hq/internal/relay/client"
+	"github.com/AindriuB/rig-hq/internal/relay/login"
 	"github.com/AindriuB/rig-hq/internal/relay/machine"
 	"github.com/AindriuB/rig-hq/internal/relay/oidcdev"
 	"github.com/AindriuB/rig-hq/internal/relay/relayconf"
@@ -280,42 +281,16 @@ func openStore(cfg relayconf.Config) (secret.Store, error) {
 	return secret.Keychain()
 }
 
-// credential is the JSON stored under an account: the normalised server URL for
-// the developer credential, "svc:<clone-id>@<server>" for a service token.
-type credential struct {
-	Kind      string    `json:"kind"`
-	Token     string    `json:"token,omitempty"`
-	ID        string    `json:"id,omitempty"`
-	ExpiresAt time.Time `json:"expires_at,omitzero"`
-	Issuer    string    `json:"issuer,omitempty"`
-	ClientID  string    `json:"clientId,omitempty"`
-	Scopes    []string  `json:"scopes,omitempty"`
-	Access    string    `json:"access,omitempty"`
-	Refresh   string    `json:"refresh,omitempty"`
-	Expiry    time.Time `json:"expiry,omitzero"`
-}
-
-type staticToken string
-
-func (s staticToken) Token(context.Context) (string, error) { return string(s), nil }
-
-var (
-	errUnreadableCredential = errors.New("stored credential is unreadable")
-	errUnknownKind          = errors.New("stored credential has unknown kind")
+// The stored credential, shared with the service: see the login package.
+type (
+	credential  = login.Credential
+	staticToken = login.Static
 )
 
-// readCredential loads and decodes the credential under account.
-// secret.ErrNotFound is returned as is.
+var errUnreadableCredential = login.ErrUnreadable
+
 func readCredential(ctx context.Context, st secret.Store, account string) (credential, error) {
-	raw, err := st.Get(ctx, account)
-	if err != nil {
-		return credential{}, err
-	}
-	var cred credential
-	if json.Unmarshal([]byte(raw), &cred) != nil {
-		return credential{}, errUnreadableCredential
-	}
-	return cred, nil
+	return login.Read(ctx, st, account)
 }
 
 // Waits of the relay, which tests shorten; 0 keeps the default.
@@ -336,44 +311,9 @@ func limitLockWait(tokens client.TokenSource) {
 	}
 }
 
-// tokenSource turns a stored credential into a token source; flush saves a
-// refreshed OIDC token back under account and is nil for a bearer token. An
-// OIDC login is renewed in turn with the other processes that use it.
+// tokenSource is login.TokenSource with the relay's waits.
 func tokenSource(st secret.Store, account string, cred credential, log *slog.Logger) (client.TokenSource, func(context.Context) error, error) {
-	switch cred.Kind {
-	case "bearer":
-		return staticToken(cred.Token), nil, nil
-	case "oidc":
-		last := cred // the credential last read from the store
-		src := oidcdev.NewSource(
-			oidcdev.Config{Issuer: cred.Issuer, ClientID: cred.ClientID, Scopes: cred.Scopes},
-			oidcdev.Tokens{Access: cred.Access, Refresh: cred.Refresh, Expiry: cred.Expiry},
-			func(ctx context.Context, t oidcdev.Tokens) error {
-				n := last
-				n.Access, n.Refresh, n.Expiry = t.Access, t.Refresh, t.Expiry
-				b, err := json.Marshal(n)
-				if err != nil {
-					return err
-				}
-				return st.Set(ctx, account, string(b))
-			})
-		src.Load = func(ctx context.Context) (oidcdev.Tokens, error) {
-			c, err := readCredential(ctx, st, account)
-			if err != nil {
-				return oidcdev.Tokens{}, err
-			}
-			if c.Kind != cred.Kind || c.Issuer != cred.Issuer || c.ClientID != cred.ClientID {
-				return oidcdev.Tokens{}, oidcdev.ErrLoginReplaced
-			}
-			last = c
-			return oidcdev.Tokens{Access: c.Access, Refresh: c.Refresh, Expiry: c.Expiry}, nil
-		}
-		src.RenewLock = func(ctx context.Context) (func(), error) { return secret.RenewLock(ctx, st, account) }
-		src.RefusedWait, src.WarnAfter = refusedWait, warnWait
-		src.Log = log
-		return src, src.Flush, nil
-	}
-	return nil, nil, errUnknownKind
+	return login.TokenSource(st, account, cred, login.Options{Log: log, RefusedWait: refusedWait, WarnAfter: warnWait})
 }
 
 func runCmd(ctx context.Context, args []string, getenv func(string) string, stderr io.Writer) int {
@@ -668,8 +608,33 @@ func loginCmd(ctx context.Context, args []string, getenv func(string) string, st
 		fmt.Fprintf(stderr, "rig-relay: login: store credential: %v\n", err)
 		return 1
 	}
+	stored := machine.Store{Kind: cfg.Store}
+	if cfg.Store == "file" {
+		stored.File = cfg.StoreFile
+	}
+	loginChanged(c, stderr, func(path string) error { return login.Record(path, cfg.Server, stored) })
 	fmt.Fprintf(stderr, "rig-relay: logged in to %s\n", cfg.Server)
 	return 0
+}
+
+// loginChanged tells the service that the store changed: it runs record, if
+// any, on machine.json, then touches the login marker. A failure is only
+// reported, since the store has already changed.
+func loginChanged(c common, stderr io.Writer, record func(machinePath string) error) {
+	warn := func(err error) {
+		if err != nil {
+			fmt.Fprintf(stderr, "rig-relay: the relay service was not told of the change: %v\n", err)
+		}
+	}
+	path, err := machinePath(c)
+	if err != nil {
+		warn(err)
+		return
+	}
+	if record != nil {
+		warn(record(path))
+	}
+	warn(login.Touch(path))
 }
 
 func logoutCmd(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) int {
@@ -695,6 +660,7 @@ func logoutCmd(ctx context.Context, args []string, getenv func(string) string, s
 		fmt.Fprintf(stderr, "rig-relay: logout: %v\n", err)
 		return 1
 	}
+	loginChanged(c, stderr, nil)
 	fmt.Fprintf(stdout, "logged out of %s\n", cfg.Server)
 	return 0
 }

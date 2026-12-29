@@ -251,6 +251,10 @@ type Source struct {
 	release    func()
 	stopRetry  chan struct{}
 	unlockable bool
+	retired    bool // see Retire
+	// dropped is set by Retire: an unread store is then neither renewed past nor
+	// written over.
+	dropped atomic.Bool
 
 	// held is the login to hand out while the background save runs, which
 	// keeps sem for as long as the store takes. mu guards it.
@@ -283,8 +287,9 @@ func (s *Source) unlock() {
 	<-s.sem
 }
 
-// unsaved returns the held login's access token, while it is valid.
-func (s *Source) unsaved() (string, bool) {
+// Held returns the access token of a login being saved in the background,
+// while it is valid. It does not wait for the store.
+func (s *Source) Held() (string, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.held.Access, s.held.valid()
@@ -292,7 +297,7 @@ func (s *Source) unsaved() (string, bool) {
 
 // Token returns the access token, refreshing first when under 30 s remain.
 func (s *Source) Token(ctx context.Context) (string, error) {
-	if tok, ok := s.unsaved(); ok {
+	if tok, ok := s.Held(); ok {
 		return tok, nil
 	}
 	if err := s.lock(ctx); err != nil {
@@ -313,12 +318,18 @@ func (s *Source) Token(ctx context.Context) (string, error) {
 
 // Refresh always refreshes, unless another caller's refresh finished while waiting.
 func (s *Source) Refresh(ctx context.Context) error {
+	return s.RefreshRefused(ctx, "")
+}
+
+// RefreshRefused is Refresh for a caller that knows which access token was
+// refused: nothing is renewed if the source has another by now.
+func (s *Source) RefreshRefused(ctx context.Context, access string) error {
 	gen := s.gen.Load()
 	if err := s.lock(ctx); err != nil {
 		return err
 	}
 	defer s.unlock()
-	if s.gen.Load() != gen {
+	if s.gen.Load() != gen || (access != "" && s.t.Access != access) {
 		_ = s.saveLocked(ctx)
 		return nil
 	}
@@ -435,11 +446,17 @@ func (s *Source) persistLocked(ctx context.Context) error {
 		return nil
 	}
 	if s.Load != nil {
-		stored, err := s.load(context.WithoutCancel(ctx))
+		rctx := context.WithoutCancel(ctx)
+		if s.dropped.Load() {
+			rctx = ctx // nothing is written unread, so the wait can be given up
+		}
+		stored, err := s.load(rctx)
 		switch {
 		case errors.Is(err, ErrLoginReplaced):
 			s.dirty = false
 			return err
+		case err != nil && s.dropped.Load():
+			return fmt.Errorf("oidcdev: read saved login: %w", err)
 		case err == nil && s.newer(stored) && !same(stored, s.t):
 			s.adopt(stored) // written without the lock: it wins
 			return nil
