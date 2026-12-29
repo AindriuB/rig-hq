@@ -1,7 +1,6 @@
 package migrate
 
 import (
-	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -9,105 +8,59 @@ import (
 	"testing"
 )
 
-// Every shape the reviews found: reported, never complete, only what is written
-// out plainly, and no login file opened.
+// Shell shapes: reported, never complete, only what is written out plainly.
 func TestOldServiceWrappedIsReportedAndNeverComplete(t *testing.T) {
 	for _, goos := range platforms {
 		b := newBox(t, goos)
-		creds := filepath.Join(b.home, "credentials.json")
-		write(t, creds, "#!/bin/sh\n# rig-relay\n", 0o755)
-		script := func(name, text string) string {
-			p := filepath.Join(b.home, name)
-			write(t, p, text, 0o755)
-			return p
-		}
 		const a = "/opt/bin/rig-relay run --repo /src/a --server " + hq
 		sh := func(text string) []string { return []string{"/bin/sh", "-c", text} }
-		n := 0
 		line := func(repo string) []string {
-			n++
-			return []string{script(fmt.Sprintf("r%d.sh", n), "#!/bin/sh\n/opt/bin/rig-relay run --repo "+repo+" --server "+hq+"\n")}
+			return sh("/opt/bin/rig-relay run --repo " + repo + " --server " + hq)
 		}
-		login := " --server " + hq + " --store file --store-file " + creds
+		login := " --server " + hq + " --store file --store-file /h/credentials.json"
 		type shape struct {
 			argv []string
 			want []Pair
 		}
 		cases := map[string]shape{
-			"a repo named node":      {[]string{"/usr/bin/env", "rig-relay", "run", "--server", hq, "--store", "file", "--repo", "/src/node", "--store-file", creds}, pairs("/src/node", hq)},
-			"a repo named ruby":      {sh("exec rig-relay run --repo /src/ruby" + login), pairs("/src/ruby", hq)},
-			"a config that is creds": {sh("exec rig-relay run --repo /src/a --config " + creds), pairs("/src/a", "")},
-			"program in a variable":  {sh(`R=/opt/bin/rig-relay; exec "$R" run --repo /src/a --server ` + hq), nil},
-			"words as parameters":    {[]string{"/bin/sh", "-c", `exec /opt/bin/rig-relay "$@"`, "x", "run", "--repo", "/src/a", "--server", hq}, nil},
-			"a script in a script":   {[]string{script("o.sh", "#!/bin/sh\nexec "+script("inner.sh", "#!/bin/sh\n"+a+"\n")+"\n")}, pairs("/src/a", hq)},
-			"a sourced script":       {[]string{script("s.sh", "#!/bin/sh\n. "+script("inner2.sh", a+"\n")+"\n")}, pairs("/src/a", hq)},
-			"another subcommand":     {sh("rig-relay status"), nil},
-			"python code":            {[]string{"/usr/bin/python3", "-c", "os.system('rig-relay'); open('" + creds + "')"}, nil},
-			"a python script":        {[]string{script("p.py", "#!/usr/bin/env python3\n# rig-relay\nopen(\n'"+creds+"')\n")}, nil},
-			"python given a script":  {[]string{"/usr/bin/python3", script("q.py", "# rig-relay\nopen(\n'"+creds+"')\n")}, nil},
-			"an escaped space":       {line(`/src/my\ app`), pairs("", hq)},
-			"a wildcard":             {line("/src/ap*"), pairs("", hq)},
-			"a question mark":        {line("/src/ap?"), pairs("", hq)},
-			"a class":                {line("/src/ap[p]"), pairs("", hq)},
-			"braces":                 {line("/src/{a,b}"), pairs("", hq)},
-			"a tilde":                {line("/src/~x"), pairs("", hq)},
-			"a variable":             {line("/src/$X"), pairs("", hq)},
-			"a command's output":     {line("/src/`x`"), pairs("", hq)},
-			"a specifier":            {line("/src/%i"), pairs("", hq)},
-			"an escaped quote":       {line(`"/src/a\" b"`), pairs("", hq)},
-			"a quoted space":         {line(`'/src/my app'`), pairs("/src/my app", hq)},
-			"a backslash in quotes":  {line(`'/src/a\'`), pairs("", hq)},
-			"a hash in a word":       {line("/src/a#b"), pairs("/src/a#b", hq)},
-			"a server to normalise":  {sh("rig-relay run --repo /src/a --server HTTPS://HQ.example/"), pairs("/src/a", hq)},
-			"signs in comments":      {[]string{script("c.sh", "#!/bin/sh\n# see <\n"+a+"\n# or >\"\n/opt/bin/rig-relay run --repo /src/c --server "+hq+"\necho \"x\"\n")}, pairs("/src/a", hq, "/src/c", hq)},
-			"perl code":              {[]string{"/usr/bin/perl", "-e", "system 'rig-relay'"}, nil},
-			"no first line, nested":  {[]string{"/bin/sh", script("n.sh", "true\n"+script("inner3.sh", a+"\n")+"\n")}, pairs("/src/a", hq)},
+			"a repo named node":     {[]string{"/usr/bin/env", "rig-relay", "run", "--server", hq, "--repo", "/src/node"}, pairs("/src/node", hq)},
+			"a repo named ruby":     {sh("exec rig-relay run --repo /src/ruby" + login), pairs("/src/ruby", hq)},
+			"a config of its own":   {sh("exec rig-relay run --repo /src/a --config /h/c.json"), pairs("/src/a", "")},
+			"program in a variable": {sh(`R=/opt/bin/rig-relay; exec "$R" run --repo /src/a --server ` + hq), nil},
+			"words as parameters":   {[]string{"/bin/sh", "-c", `exec /opt/bin/rig-relay "$@"`, "x", "run", "--repo", "/src/a", "--server", hq}, nil},
+			"another subcommand":    {sh("rig-relay status"), nil},
+			"python code":           {[]string{"/usr/bin/python3", "-c", "os.system('rig-relay')"}, nil},
+			"perl code":             {[]string{"/usr/bin/perl", "-e", "system 'rig-relay'"}, nil},
+			"an escaped space":      {line(`/src/my\ app`), pairs("", hq)},
+			"a wildcard":            {line("/src/ap*"), pairs("", hq)},
+			"a question mark":       {line("/src/ap?"), pairs("", hq)},
+			"a class":               {line("/src/ap[p]"), pairs("", hq)},
+			"braces":                {line("/src/{a,b}"), pairs("", hq)},
+			"a tilde":               {line("/src/~x"), pairs("", hq)},
+			"a variable":            {line("/src/$X"), pairs("", hq)},
+			"a command's output":    {line("/src/`x`"), pairs("", hq)},
+			"a specifier":           {line("/src/%i"), pairs("", hq)},
+			"an escaped quote":      {line(`"/src/a\" b"`), pairs("", hq)},
+			"a quoted space":        {line(`'/src/my app'`), pairs("/src/my app", hq)},
+			"a backslash in quotes": {line(`'/src/a\'`), pairs("", hq)},
+			"a hash in a word":      {line("/src/a#b"), pairs("/src/a#b", hq)},
+			"a server to normalise": {sh("rig-relay run --repo /src/a --server HTTPS://HQ.example/"), pairs("/src/a", hq)},
+			"signs in a comment":    {sh(`: # see <'"; ` + a), nil},
+		}
+		// A unit's value is one line.
+		if goos == "darwin" {
+			cases["signs in comments"] = shape{sh("# see <\n" + a + "\n# or >\"\n/opt/bin/rig-relay run --repo /src/c --server " + hq + "\necho \"x\""), pairs("/src/a", hq, "/src/c", hq)}
 		}
 		for name, c := range cases {
 			t.Run(goos+" "+name, func(t *testing.T) {
 				os.RemoveAll(b.dir())
 				b.put(t, svc{name: "x", argv: c.argv})
-				got := reads(t)
 				s := b.one(t)
-				if slices.Contains(*got, creds) {
-					t.Errorf("read %v", *got)
-				}
 				b.leftAlone(t, s, "wrapper script or shell")
 				if !slices.Equal(s.Pairs, c.want) || !s.Partial {
 					t.Errorf("%q partial %v", s.Pairs, s.Partial)
 				}
 			})
-		}
-	}
-}
-
-// Scripts that run scripts are followed only so far, and once each.
-func TestOldServiceFollowsScriptsToALimit(t *testing.T) {
-	for _, goos := range platforms {
-		b := newBox(t, goos)
-		chain := func(n int) string {
-			p := filepath.Join(b.home, fmt.Sprintf("%d-%d.sh", n, 0))
-			write(t, p, "rig-relay run --repo /src/a\n", 0o755)
-			for i := 1; i < n; i++ {
-				next := filepath.Join(b.home, fmt.Sprintf("%d-%d.sh", n, i))
-				write(t, next, "#!/bin/sh\n"+strings.Repeat(p+"\n", 2), 0o755)
-				p = next
-			}
-			return p
-		}
-		b.put(t, svc{name: "x", argv: []string{chain(maxDepth)}})
-		got := reads(t)
-		// The service file, and each script once; a unit is read twice.
-		want := 1 + maxDepth
-		if goos == "linux" {
-			want += maxDepth
-		}
-		if s := b.one(t); !slices.Equal(s.Pairs, pairs("/src/a", "")) || len(*got) != want {
-			t.Errorf("%s: %v, read %v", goos, s.Pairs, *got)
-		}
-		b.put(t, svc{name: "x", argv: []string{chain(maxDepth + 1)}})
-		if got := b.find(t, nil); len(got) != 0 {
-			t.Errorf("%s: %+v", goos, got)
 		}
 	}
 }
@@ -213,45 +166,6 @@ func TestOldServiceRestoreOneServiceAtATime(t *testing.T) {
 			t.Errorf("%+v", r)
 		}
 	})
-}
-
-// With a working folder: only the program or script the service starts may be
-// named relative to it, and a bare program is looked up in PATH.
-func TestOldServiceWorkingFolder(t *testing.T) {
-	for _, goos := range platforms {
-		b := newBox(t, goos)
-		extra := "\t<key>WorkingDirectory</key>\n\t<string>" + b.home + "</string>\n"
-		if goos == "linux" {
-			extra = "WorkingDirectory=" + b.home + "\n"
-		}
-		creds := filepath.Join(b.home, "sub", "creds")
-		write(t, creds, "rig-relay\n", 0o755)
-		write(t, filepath.Join(b.home, "w.sh"), "rig-relay run --repo /src/a\n", 0o644)
-		write(t, filepath.Join(b.home, "rig-relay"), "#!/bin/sh\n", 0o755)
-		t.Run(goos+" relative in a text", func(t *testing.T) {
-			os.RemoveAll(b.dir())
-			b.put(t, svc{name: "x", argv: []string{"/bin/sh", "-c", "sub/creds; /bin/sh sub/creds; rig-relay status"}, extra: extra})
-			got := reads(t)
-			b.one(t)
-			if slices.Contains(*got, creds) {
-				t.Errorf("read %v", *got)
-			}
-		})
-		t.Run(goos+" a long option", func(t *testing.T) {
-			os.RemoveAll(b.dir())
-			b.put(t, svc{name: "x", argv: []string{"/bin/bash", "--norc", "w.sh"}, extra: extra})
-			if s := b.one(t); !slices.Equal(s.Pairs, pairs("/src/a", "")) {
-				t.Errorf("%v", s.Pairs)
-			}
-		})
-		t.Run(goos+" a bare rig-relay", func(t *testing.T) {
-			os.RemoveAll(b.dir())
-			b.put(t, svc{name: "x", argv: []string{"rig-relay", "run", "--repo", "/src/a", "--server", hq}, extra: extra})
-			if s := b.one(t); !s.Understood() {
-				t.Errorf("%v", s.Problems)
-			}
-		})
-	}
 }
 
 // systemd expands a variable in a shell's line; what is written out beside it

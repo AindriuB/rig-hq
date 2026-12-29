@@ -220,11 +220,8 @@ func TestOldServiceNotUnderstoodBehindAWrapper(t *testing.T) {
 	const tail = "--repo /src/app --server https://hq.example"
 	for _, goos := range platforms {
 		b := newBox(t, goos)
-		script := func(name, text string) string {
-			p := filepath.Join(b.home, name)
-			write(t, p, text, 0o755)
-			return p
-		}
+		named := filepath.Join(b.home, "rig-relay")
+		write(t, named, "#!/bin/sh\nexit 0\n", 0o755)
 		args := strings.Fields(tail)
 		cases := map[string]struct {
 			argv       []string
@@ -233,11 +230,8 @@ func TestOldServiceNotUnderstoodBehindAWrapper(t *testing.T) {
 			"env":               {append([]string{"/usr/bin/env", "rig-relay", "run"}, args...), "/src/app", "https://hq.example"},
 			"shell":             {[]string{"/bin/sh", "-c", "exec /opt/rig-relay run " + tail + " && echo --repo /elsewhere"}, "/src/app", "https://hq.example"},
 			"shell no words":    {[]string{"/bin/sh", "-c", `"$R" run; rig-relay run`}, "", ""},
-			"script":            {[]string{script("w1.sh", "#!/bin/sh\n# about\nexec /opt/rig-relay run \\\n  "+tail+" # --repo /old\n")}, "/src/app", "https://hq.example"},
-			"shell script":      {[]string{"/bin/sh", script("w2.sh", "#!/bin/sh\nrig-relay run "+tail+"\n")}, "/src/app", "https://hq.example"},
-			"hidden words":      {[]string{script("w3.sh", "#!/bin/sh\nR=/opt/bin/rig-relay\n$R run "+tail+"\n")}, "", ""},
 			"its name":          {[]string{"/opt/bin/rig-relay.sh", "run"}, "", ""},
-			"a script so named": {[]string{script("rig-relay", "#!/bin/sh\nexit 0\n# rig-relay\n"), "run", "--repo", "/src/app"}, "/src/app", ""},
+			"a script so named": {[]string{named, "run", "--repo", "/src/app"}, "/src/app", ""},
 		}
 		for name, c := range cases {
 			t.Run(goos+" "+name, func(t *testing.T) {
@@ -250,27 +244,10 @@ func TestOldServiceNotUnderstoodBehindAWrapper(t *testing.T) {
 				}
 			})
 		}
-		t.Run(goos+" a script in the working folder", func(t *testing.T) {
-			os.RemoveAll(b.dir())
-			script("w4", "#!/bin/sh\nrig-relay run "+tail+"\n")
-			extra := "\t<key>WorkingDirectory</key>\n\t<string>" + b.home + "</string>\n"
-			if goos == "linux" {
-				extra = "WorkingDirectory=" + b.home + "\n"
-			}
-			b.put(t, svc{name: "x", argv: []string{"/bin/sh", "w4"}, extra: extra})
-			s := b.one(t)
-			b.leftAlone(t, s, "wrapper script or shell")
-			if s.Repo != "/src/app" {
-				t.Errorf("repo %q", s.Repo)
-			}
-		})
-		t.Run(goos+" other scripts", func(t *testing.T) {
+		t.Run(goos+" other programs", func(t *testing.T) {
 			os.RemoveAll(b.dir())
 			b.put(t, svc{name: "v", argv: []string{"/opt/bin/rig-relay-tool", "status"}})
-			b.put(t, svc{name: "x", argv: []string{script("o.sh", "#!/bin/sh\necho run\n")}})
-			notes := filepath.Join(b.home, "notes")
-			write(t, notes, "rig-relay is good\n", 0o644)
-			b.put(t, svc{name: "y", argv: []string{"/bin/cat", notes}})
+			b.put(t, svc{name: "y", argv: []string{"/bin/cat", "/h/rig-relay/notes"}})
 			b.put(t, svc{name: "z", argv: []string{"/opt/bin/rig-relay", "status"}})
 			if got := b.find(t, nil); len(got) != 0 {
 				t.Errorf("found %+v", got)

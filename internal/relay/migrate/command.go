@@ -1,7 +1,8 @@
 package migrate
 
 import (
-	"bytes"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -15,179 +16,69 @@ const binary = "rig-relay"
 // invocation is one `rig-relay run` that a command leads to.
 type invocation struct {
 	args    []string // the words after `run`
-	wrapped bool     // argv does not start rig-relay itself
+	wrapped bool     // argv does not start rig-relay itself, or it is a script
+	unseen  bool     // the start of the program could not be read
 }
 
 // command says what argv runs; ok is false when rig-relay is no part of it. A
-// wrapped command is never read in full: runs holds what is written out.
-func command(argv []string, wd string, logins []string) (runs []invocation, ok bool) {
+// wrapped command is never read in full: runs holds what is written out. No
+// script is opened to look for rig-relay.
+func command(argv []string, wd string) (runs []invocation, ok bool) {
 	if len(argv) == 0 {
 		return nil, false
 	}
-	never := statAll(logins)
-	if filepath.Base(argv[0]) == binary && !isScript(argv[0], wd, never) {
+	base := filepath.Base(argv[0])
+	if base == binary {
 		// A word that systemd fills in may be `run`.
-		if len(argv) > 1 && (argv[1] == "run" || strings.Contains(argv[1], unreadMark)) {
-			return []invocation{{args: argv[2:]}}, true
+		if len(argv) < 2 || argv[1] != "run" && !strings.Contains(argv[1], unreadMark) {
+			return nil, false
 		}
-		return nil, false
+		script, unseen := programStart(argv[0], wd)
+		return []invocation{{args: argv[2:], wrapped: script, unseen: unseen}}, true
 	}
 	add := func(words []string) {
 		if args, found := afterRun(words); found {
-			runs = append(runs, invocation{args, true})
+			runs = append(runs, invocation{args: args, wrapped: true})
 		}
 	}
 	add(argv)
-	scripts, words := texts(argv, wd, never)
 	// A program named like it, such as rig-relay.sh, that is given `run` counts too.
-	named := namedInWords(words) || strings.HasPrefix(filepath.Base(argv[0]), binary) && slices.Contains(argv[1:], "run")
-	for i, text := range slices.Concat(scripts, words) {
-		// A script counts by what it holds, a word of argv only by namedInWords.
-		named = named || i < len(scripts) && strings.Contains(text, binary)
-		for _, words := range segments(text) {
+	named := strings.HasPrefix(base, binary) && slices.Contains(argv[1:], "run")
+	for i, w := range argv {
+		// systemd's mark would become part of the word it ends.
+		w = strings.TrimSuffix(w, unreadMark)
+		named = named || isText(argv[:i]) && strings.Contains(w, binary)
+		for _, words := range segments(w) {
 			add(words)
 		}
 	}
 	return runs, named || len(runs) > 0
 }
 
-// maxDepth bounds the scripts followed from the one a service starts.
-const maxDepth = 4
-
 var (
 	shells       = []string{"sh", "bash", "zsh", "dash", "ksh", "ash", "csh", "tcsh", "fish"}
 	interpreters = []string{"python", "python3", "ruby", "perl", "node"}
-	// shellNames and otherNames are how the name of a script ends.
-	shellNames = []string{".sh", ".bash", ".zsh"}
-	otherNames = []string{".py", ".rb", ".pl", ".js"}
+	// shellCode and otherCode are the options that are followed by a text.
+	shellCode = regexp.MustCompile(`^-[A-Za-z]*c[A-Za-z]*$`)
+	otherCode = regexp.MustCompile(`^(-[A-Za-z]*[ceE]|--eval)$`)
 	// redirect is dropped with its file, which is not run.
 	redirect = regexp.MustCompile(`[0-9&]*(>>?|<)(&[0-9-]|[ \t]*("[^"\n]*"|'[^'\n]*'|[^ \t\n;&|<>()"']+))`)
 )
 
-// isOne reports whether w names a program of names. A text of several words and
-// a folder, such as a repo, only end like one.
-func isOne(names []string, w string) bool {
-	if !slices.Contains(names, filepath.Base(w)) || strings.ContainsAny(w, " \t\n") {
-		return false
-	}
-	st, err := os.Stat(w)
-	return err != nil || !st.IsDir()
-}
-
-func isInterpreter(w string) bool { return isOne(interpreters, w) }
-
-func from(wd, path string) string {
-	if filepath.IsAbs(path) {
-		return path
-	}
-	return filepath.Join(wd, path)
-}
-
-// assignment is how a word that sets a variable starts.
-var assignment = regexp.MustCompile(`^\w+=`)
-
-// namedInWords reports whether a word that holds the name may lead to a relay:
-// it sets a variable, or a shell or interpreter is given it. A log's path or a
-// folder to make may not; `rig-relay run` itself is found by afterRun.
-func namedInWords(words []string) bool {
-	given := false
-	for _, w := range words {
-		if strings.Contains(w, binary) && (given || assignment.MatchString(w)) {
+// isText reports whether the word after before is a text that a shell or an
+// interpreter runs, not the path of a script or of anything else.
+func isText(before []string) bool {
+	n := len(before)
+	for i := 0; i < n-1; i++ {
+		name := filepath.Base(before[i])
+		code := slices.Contains(shells, name) && shellCode.MatchString(before[n-1]) ||
+			slices.Contains(interpreters, name) && otherCode.MatchString(before[n-1])
+		// After a script's path the options are the script's own.
+		if code && !strings.ContainsAny(strings.Join(before[i+1:n-1], " "), "./") {
 			return true
 		}
-		given = given || isOne(shells, w) || isInterpreter(w)
 	}
 	return false
-}
-
-// texts is what argv runs as text: the scripts that its words and those scripts
-// name, and the words themselves. What is opened goes by what the file is, never by what an
-// option means, and never is it a login.
-func texts(argv []string, wd string, never []os.FileInfo) (out, words []string) {
-	// systemd's mark would become part of the word it ends.
-	argv = slices.Clone(argv)
-	for i := range argv {
-		argv[i] = strings.TrimSuffix(argv[i], unreadMark)
-	}
-	seen := map[string]bool{}
-	// keep adds the files that rig-relay's options name to those never opened.
-	keep := func(words []string) {
-		for i, w := range words {
-			name, value, has := strings.Cut(strings.TrimLeft(w, "-"), "=")
-			if !strings.HasPrefix(w, "-") || !slices.Contains(valueFlags, name) {
-				continue
-			}
-			if !has && i+1 < len(words) {
-				value = words[i+1]
-			}
-			// A folder, such as the repo, holds scripts.
-			if st, err := os.Stat(from(wd, value)); err == nil && !st.IsDir() {
-				never = append(never, st)
-			}
-		}
-	}
-	var look func(commands [][]string, depth int)
-	// open reads path when it is a script; before is the word in front of it.
-	open := func(path, before string, depth int) {
-		path = from(wd, path)
-		if depth >= maxDepth || seen[path] {
-			return
-		}
-		ext := filepath.Ext(path)
-		given := isOne(shells, before) || isInterpreter(before)
-		st, err := os.Stat(path)
-		// A folder is no script, though it is executable and may hold logins.
-		if err != nil || st.IsDir() || !given && st.Mode()&0o111 == 0 && !slices.Contains(shellNames, ext) && !slices.Contains(otherNames, ext) {
-			return
-		}
-		text, ok := scriptText(path, never)
-		if !ok {
-			// A path among the logins still says that rig-relay is named.
-			if within(path, never) {
-				out = append(out, path)
-			}
-			return
-		}
-		seen[path] = true
-		out = append(out, text)
-		// The lines of another language are not commands.
-		first, _, _ := strings.Cut(text, "\n")
-		shebang := strings.HasPrefix(first, "#!")
-		if !isInterpreter(before) && (shebang && strings.Contains(first, "sh") || !shebang && !slices.Contains(otherNames, ext)) {
-			look(segments(text), depth+1)
-		}
-	}
-	// look follows the full paths of a script; a bare name is looked up in PATH.
-	// A quoted text in it, as after "sh -c", is read as lines of it too.
-	look = func(commands [][]string, depth int) {
-		keep(slices.Concat(commands...))
-		for _, words := range commands {
-			before, other := "", slices.ContainsFunc(words, isInterpreter)
-			for _, w := range words {
-				if filepath.IsAbs(w) {
-					open(w, before, depth)
-				}
-				if !other && depth < maxDepth {
-					look(segments(w), depth+1)
-				}
-				before = w
-			}
-		}
-	}
-	// Every option is known before the first file is opened.
-	keep(argv)
-	for _, w := range argv {
-		keep(slices.Concat(segments(w)...))
-	}
-	before := ""
-	for i, w := range argv {
-		if i > 0 || strings.Contains(w, "/") {
-			open(w, before, 0)
-		}
-		before = w
-	}
-	look([][]string{argv}, 0)
-	return out, argv
 }
 
 // afterRun finds `rig-relay run` in words and returns what follows it.
@@ -200,52 +91,34 @@ func afterRun(words []string) ([]string, bool) {
 	return nil, false
 }
 
-// scriptText reads path when it is a text file and no login.
-func scriptText(path string, never []os.FileInfo) (string, bool) {
-	if within(path, never) {
-		return "", false
+// readHead reads the first two bytes of a regular file. A test replaces it to
+// record what is opened.
+var readHead = func(path string) ([]byte, error) {
+	// A pipe would block.
+	if st, err := os.Stat(path); err != nil || !st.Mode().IsRegular() {
+		return nil, errors.New("not a regular file")
 	}
-	data, err := readRegular(path)
-	if err != nil || bytes.IndexByte(data, 0) >= 0 {
-		return "", false
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
 	}
-	return string(data), true
+	defer f.Close()
+	head := make([]byte, 2)
+	_, err = io.ReadFull(f, head)
+	return head, err
 }
 
-// within reports whether path is one of never or is inside one of them, as it
-// is written or where its links lead.
-func within(path string, never []os.FileInfo) bool {
-	for _, p := range []string{path, canonical(path)} {
-		for {
-			st, err := os.Stat(p)
-			if err == nil && slices.ContainsFunc(never, func(n os.FileInfo) bool { return os.SameFile(st, n) }) {
-				return true
-			}
-			if p == filepath.Dir(p) {
-				break
-			}
-			p = filepath.Dir(p)
-		}
+// programStart says whether the program is a script. unseen means that cannot
+// be told: a bare name is not looked up.
+func programStart(program, wd string) (script, unseen bool) {
+	if !strings.Contains(program, "/") {
+		return false, true
 	}
-	return false
-}
-
-func statAll(paths []string) (out []os.FileInfo) {
-	for _, p := range paths {
-		if st, err := os.Stat(p); err == nil {
-			out = append(out, st)
-		}
+	if !filepath.IsAbs(program) {
+		program = filepath.Join(wd, program)
 	}
-	return out
-}
-
-// isScript reports whether the program argv starts is a text file, not a binary.
-func isScript(path, wd string, never []os.FileInfo) bool {
-	if !strings.Contains(path, "/") {
-		return false
-	}
-	_, ok := scriptText(from(wd, path), never)
-	return ok
+	head, err := readHead(program)
+	return string(head) == "#!", err != nil
 }
 
 // plain is w when it is written out, or "" when a shell or systemd may read it

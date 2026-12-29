@@ -5,9 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -18,7 +18,7 @@ import (
 	"github.com/AindriuB/rig-hq/internal/relay/state"
 )
 
-// maxFile bounds what is read of a service file or a wrapper script.
+// maxFile bounds what is read of a service or config file.
 const maxFile = 1 << 20
 
 // readFile is replaced by a test that records what is opened.
@@ -46,9 +46,7 @@ type entry struct {
 // Find reads the services of goos ("darwin" or "linux"). chosen is the login
 // store machine.json already holds for each server.
 //
-// Known limit: a script that is neither executable nor named like one is opened
-// only straight after the name of a shell or interpreter. After options, "." or
-// "source" it is not, so a relay that only it starts is not found.
+// Known limit: a relay started from inside a script is not found.
 func Find(ctx context.Context, goos string, env install.Env, chosen map[string]machine.Store) ([]Service, error) {
 	var entries []entry
 	var err error
@@ -92,12 +90,12 @@ func describe(ctx context.Context, goos string, env install.Env, e entry) (Servi
 	s := Service{File: e.file, Name: e.name, Timers: e.timers, TimerFiles: e.timerFiles, installable: e.installable}
 	var runs []invocation
 	found, partial := false, e.hidden
-	logins := loginFolders(goos, env, e.env)
 	for _, argv := range e.argvs {
-		r, ok := command(argv, e.wd, logins)
+		r, ok := command(argv, e.wd)
 		runs, found = append(runs, r...), found || ok
-		// A wrapper is read as text, not run, so it is never read in full.
-		partial = partial || ok && (len(r) == 0 || r[0].wrapped)
+		// A wrapper is read as text, not run, so it is never read in full, and
+		// a program that was not seen may be one.
+		partial = partial || ok && (len(r) == 0 || r[0].wrapped || r[0].unseen)
 	}
 	if !found {
 		if !e.names {
@@ -118,6 +116,9 @@ func describe(ctx context.Context, goos string, env install.Env, e entry) (Servi
 		s.Problems = append(s.Problems, f.problems...)
 	}
 	s.Problems = append(s.Problems, e.problems...)
+	if slices.ContainsFunc(runs, func(r invocation) bool { return r.unseen }) {
+		s.Problems = append(s.Problems, "the first two bytes of its program rig-relay cannot be read")
+	}
 	for name := range e.env {
 		if strings.HasPrefix(name, "RIGHQ_RELAY_") {
 			s.Problems = append(s.Problems, "it sets the variable "+name)
@@ -316,32 +317,21 @@ func configDir(goos string, env install.Env, own map[string]string) string {
 	return filepath.Join(h, ".config", "rig-relay")
 }
 
-// loginFolders is where rig-relay keeps logins and keys, for a service whose
-// own variables are own and for this process. No script is opened in them.
-func loginFolders(goos string, env install.Env, own map[string]string) (out []string) {
-	// The Linux keychain's lock ignores XDG_CONFIG_HOME.
-	noXDG := maps.Clone(own)
-	if noXDG == nil {
-		noXDG = map[string]string{}
-	}
-	noXDG["XDG_CONFIG_HOME"] = ""
-	out = []string{configDir(goos, env, own), configDir(goos, env, noXDG)}
-	if p, err := relayconf.DefaultPath(); err == nil {
-		out = append(out, filepath.Dir(p))
-	}
-	return out
-}
-
-// byVariable says that argv may leave what it runs to a variable, and that one
-// of the service's variables names rig-relay.
+// byVariable says that argv runs one of the service's variables that names
+// rig-relay: as the program, before `run`, or in a shell's or interpreter's text.
 func (e *entry) byVariable(argv []string) bool {
-	if len(argv) == 0 || filepath.Base(argv[0]) == binary ||
-		!slices.ContainsFunc(argv, func(w string) bool { return strings.Contains(w, "$") }) {
+	if len(argv) == 0 || filepath.Base(argv[0]) == binary {
 		return false
 	}
-	for _, v := range e.env {
-		if strings.Contains(v, binary) {
-			return true
+	for name, v := range e.env {
+		if name == "" || !strings.Contains(v, binary) {
+			continue
+		}
+		use := regexp.MustCompile(`\$\{?` + regexp.QuoteMeta(name) + `\b`)
+		for i, w := range argv {
+			if use.MatchString(w) && (i == 0 || isText(argv[:i]) || i+1 < len(argv) && argv[i+1] == "run") {
+				return true
+			}
 		}
 	}
 	return false

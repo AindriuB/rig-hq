@@ -43,7 +43,8 @@ type Service struct {
 	// repo or server.
 	Pairs []Pair
 	// Partial means something was not read, so Pairs must not be taken as all
-	// the service sends. It is set for every wrapped service. A caller must not
+	// the service sends. It is set for every wrapped service, and for one whose
+	// program could not be seen. A caller must not
 	// assume that false means nothing else on the machine sends for the repo.
 	Partial bool
 

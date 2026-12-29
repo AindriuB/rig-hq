@@ -44,6 +44,15 @@ func newBox(t *testing.T, goos string) box {
 	t.Setenv("XDG_CONFIG_HOME", b.xdg)
 	t.Setenv("GIT_CONFIG_GLOBAL", "/dev/null")
 	t.Setenv("GIT_CONFIG_SYSTEM", "/dev/null")
+	// Tests name a relay here; whatever is on this machine is never opened.
+	old := readHead
+	readHead = func(p string) ([]byte, error) {
+		if p == "/opt/bin/rig-relay" {
+			return []byte("\x7fE"), nil
+		}
+		return old(p)
+	}
+	t.Cleanup(func() { readHead = old })
 	b.env = install.Env{
 		Getenv: func(k string) string {
 			return map[string]string{"HOME": b.home, "XDG_CONFIG_HOME": b.xdg, "USER": "u"}[k]
@@ -200,7 +209,7 @@ func TestOldServiceFoundByItsCommand(t *testing.T) {
 				want[b.file(name)] = repo
 			}
 			want[b.put(t, svc{name: "com.me.sender", argv: run()})] = "/src/app"
-			want[b.put(t, svc{name: "second", argv: []string{"rig-relay", "run", "--repo=/src/two", "-server", "https://other.example"}})] = "/src/two"
+			want[b.put(t, svc{name: "second", argv: []string{"/opt/bin/rig-relay", "run", "--repo=/src/two", "-server", "https://other.example"}})] = "/src/two"
 
 			b.put(t, svc{name: "backup", argv: []string{"/usr/bin/rsync", "run", "--repo", "/src/app"}})
 			b.put(t, svc{name: "tail", argv: []string{"/usr/bin/tail", "-f", "/var/log/rig-relay/x.log"}})
@@ -407,7 +416,7 @@ Environment=
 Environment=XDG_CONFIG_HOME=%h/cfg
 ExecStart=/bin/false
 ExecStart=
-ExecStart=-rig-relay run \
+ExecStart=-/opt/bin/rig-relay run \
 # a comment inside
   --repo "%h/a\sb\'c" \
   --environment x$$y --server https://hq.example --credential ";"

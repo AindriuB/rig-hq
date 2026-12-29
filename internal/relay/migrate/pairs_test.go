@@ -17,98 +17,13 @@ func reads(t *testing.T) *[]string {
 		got = append(got, p)
 		return old(p)
 	}
-	t.Cleanup(func() { readFile = old })
+	oldHead := readHead
+	readHead = func(p string) ([]byte, error) {
+		got = append(got, p)
+		return oldHead(p)
+	}
+	t.Cleanup(func() { readFile, readHead = old, oldHead })
 	return &got
-}
-
-func TestOldServiceNeverReadsALoginFile(t *testing.T) {
-	for _, goos := range platforms {
-		b := newBox(t, goos)
-		creds := filepath.Join(b.home, "credentials.json")
-		flags := "--repo /src/app --server https://hq.example --store file --store-file " + creds
-		script := filepath.Join(b.home, "w.sh")
-		write(t, script, "#!/bin/sh\nexec /opt/bin/rig-relay run "+flags+"\n", 0o755)
-		for name, c := range map[string]struct {
-			argv []string
-			mode os.FileMode
-		}{
-			"direct":             {append([]string{"/opt/bin/rig-relay", "run"}, strings.Fields(flags)...), 0o600},
-			"env":                {append([]string{"/usr/bin/env", "rig-relay", "run"}, strings.Fields(flags)...), 0o600},
-			"executable":         {append([]string{"/usr/bin/env", "rig-relay", "run"}, strings.Fields(flags)...), 0o755},
-			"shell text":         {[]string{"/bin/sh", "-c", "exec /opt/bin/rig-relay run " + flags}, 0o600},
-			"executable, text":   {[]string{"/bin/sh", "-c", "exec /opt/bin/rig-relay run " + flags}, 0o755},
-			"script":             {[]string{script}, 0o600},
-			"another program":    {[]string{"/usr/bin/rsync", creds, "/backup"}, 0o600},
-			"text of a program":  {[]string{"/bin/sh", "-c", "cat " + creds}, 0o600},
-			"input of a command": {[]string{"/bin/sh", "-c", "exec /opt/bin/rig-relay run " + flags + " < " + creds}, 0o600},
-			"interpreter text":   {[]string{"/usr/bin/python3", "-c", "open('" + creds + "')"}, 0o600},
-		} {
-			t.Run(goos+" "+name, func(t *testing.T) {
-				os.RemoveAll(b.dir())
-				os.Remove(creds)
-				write(t, creds, "#!/bin/sh\n# rig-relay\n", c.mode)
-				b.put(t, svc{name: "x", argv: c.argv})
-				got := reads(t)
-				b.find(t, nil)
-				if slices.Contains(*got, creds) {
-					t.Errorf("read %v", *got)
-				}
-			})
-		}
-	}
-}
-
-func TestOldServiceFoundBehindAScriptOfAnyShape(t *testing.T) {
-	const line = "exec /opt/bin/rig-relay run --repo /src/app --server https://hq.example\n"
-	for _, goos := range platforms {
-		b := newBox(t, goos)
-		plain := filepath.Join(b.home, "plain.sh")
-		write(t, plain, line, 0o644)
-		bang := filepath.Join(b.home, "bang.sh")
-		write(t, bang, "#!/bin/sh\n"+line, 0o644)
-		ran := filepath.Join(b.home, "ran.sh")
-		write(t, ran, "#!/bin/sh\n"+line, 0o755)
-		for name, argv := range map[string][]string{
-			"no first line":          {"/bin/sh", plain},
-			"with options":           {"/usr/bin/env", "bash", "--norc", "+e", "-o", "pipefail", plain},
-			"named in the text":      {"/bin/sh", "-c", "exec " + bang},
-			"text, no first line":    {"/bin/bash", "-lc", "cd /tmp; X=1 " + plain},
-			"a shell in the text":    {"/bin/sh", "-c", "exec /bin/sh " + plain},
-			"behind another program": {"/usr/bin/caffeinate", "-s", ran},
-			"an interpreter":         {"/usr/bin/python3", bang},
-			"executable in the text": {"/bin/sh", "-c", "caffeinate -s " + ran},
-		} {
-			t.Run(goos+" "+name, func(t *testing.T) {
-				os.RemoveAll(b.dir())
-				b.put(t, svc{name: "x", argv: argv})
-				s := b.one(t)
-				b.leftAlone(t, s, "wrapper script or shell")
-				if s.Repo != "/src/app" || s.Server != "https://hq.example" {
-					t.Errorf("repo %q server %q", s.Repo, s.Server)
-				}
-			})
-		}
-	}
-}
-
-// What a shell does not run as text is not read as text: a binary, or a bare
-// name, which is looked up in PATH.
-func TestOldServiceIgnoresWhatIsNotAScript(t *testing.T) {
-	for _, goos := range platforms {
-		b := newBox(t, goos)
-		tool := filepath.Join(b.home, "tool")
-		write(t, tool, "\x00\nrig-relay run --repo /src/app\n", 0o755)
-		write(t, filepath.Join(b.home, "relay"), "rig-relay run --repo /src/app\n", 0o644)
-		extra := "\t<key>WorkingDirectory</key>\n\t<string>" + b.home + "</string>\n"
-		if goos == "linux" {
-			extra = "WorkingDirectory=" + b.home + "\n"
-		}
-		b.put(t, svc{name: "x", argv: []string{"/bin/sh", "-c", "exec " + tool}})
-		b.put(t, svc{name: "y", argv: []string{"/bin/sh", "-c", "relay"}, extra: extra})
-		if got := b.find(t, nil); len(got) != 0 {
-			t.Errorf("%s: %+v", goos, got)
-		}
-	}
 }
 
 func TestOldServiceTimerNamedWithASpecifier(t *testing.T) {
@@ -159,15 +74,13 @@ func TestOldServiceGivesEveryPair(t *testing.T) {
 	for _, goos := range platforms {
 		b := newBox(t, goos)
 		for name, text := range map[string]string{
-			"two lines":       a + " &\n" + c + "\n",
-			"one line":        a + " & " + c + "; wait\n",
-			"loop and output": "set -eu\nexport PATH=/usr/bin:$PATH\nwhile true; do\n  " + a + " >> \"/tmp/a b.log\" 2>&1\n  " + c + " > /dev/null\n  sleep 5\ndone\n",
+			"two commands":    a + " & " + c,
+			"one line":        a + " & " + c + "; wait",
+			"loop and output": "set -eu; export PATH=/usr/bin:$PATH; while true; do " + a + " >> \"/tmp/a b.log\" 2>&1; " + c + " > /dev/null; sleep 5; done",
 		} {
 			t.Run(goos+" "+name, func(t *testing.T) {
 				os.RemoveAll(b.dir())
-				script := filepath.Join(b.home, "w.sh")
-				write(t, script, "#!/bin/sh\n"+text, 0o755)
-				b.put(t, svc{name: "x", argv: []string{script}})
+				b.put(t, svc{name: "x", argv: []string{"/bin/sh", "-c", text}})
 				s := b.one(t)
 				b.leftAlone(t, s, "wrapper script or shell")
 				if !slices.Equal(s.Pairs, both) || !s.Partial {
@@ -175,16 +88,6 @@ func TestOldServiceGivesEveryPair(t *testing.T) {
 				}
 			})
 		}
-		// A long option with a "c" in it is not -c, so the script is read.
-		t.Run(goos+" a shell with a long option", func(t *testing.T) {
-			os.RemoveAll(b.dir())
-			script := filepath.Join(b.home, "long.sh")
-			write(t, script, a+"\n"+c+"\n", 0o644)
-			b.put(t, svc{name: "x", argv: []string{"/bin/bash", "--norc", script}})
-			if s := b.one(t); !slices.Equal(s.Pairs, both) || !s.Partial {
-				t.Errorf("%v partial %v", s.Pairs, s.Partial)
-			}
-		})
 		t.Run(goos+" understood", func(t *testing.T) {
 			os.RemoveAll(b.dir())
 			b.put(t, svc{name: "x", argv: run()})
@@ -229,30 +132,17 @@ func TestOldServiceSaysWhenItsPairsAreNotComplete(t *testing.T) {
 		} {
 			t.Run(goos+" "+name, func(t *testing.T) {
 				os.RemoveAll(b.dir())
-				script := filepath.Join(b.home, "w.sh")
-				write(t, script, "#!/bin/sh\n"+a+"\n"+c.line+"\n", 0o755)
-				b.put(t, svc{name: "x", argv: []string{script}})
+				b.put(t, svc{name: "x", argv: []string{"/bin/sh", "-c", a + "; " + c.line}})
 				s := b.one(t)
 				if !slices.Equal(s.Pairs, c.want) || !s.Partial {
 					t.Errorf("%v partial %v", s.Pairs, s.Partial)
 				}
 			})
 		}
-		t.Run(goos+" unknown options first", func(t *testing.T) {
-			os.RemoveAll(b.dir())
-			script := filepath.Join(b.home, "w.sh")
-			write(t, script, "#!/bin/sh\n"+a+" $EXTRA\n", 0o755)
-			b.put(t, svc{name: "x", argv: []string{script}})
-			if s := b.one(t); !slices.Equal(s.Pairs, one) || !s.Partial {
-				t.Errorf("%v partial %v", s.Pairs, s.Partial)
-			}
-		})
-		inner := filepath.Join(b.home, "inner.sh")
-		write(t, inner, "#!/bin/sh\n"+a+"\n", 0o755)
 		for name, argv := range map[string][]string{
-			"hidden in the text": {"/bin/sh", "-c", inner + "; $R run"},
-			"text":               {"/bin/sh", "-c", a + "; $R run"},
-			"variable":           {"/usr/bin/env", "RIGHQ_RELAY_X=1", "rig-relay", "run", "--repo", "/src/a", "--server", hq},
+			"unknown options first": {"/bin/sh", "-c", a + " $EXTRA"},
+			"hidden in the text":    {"/bin/sh", "-c", a + "; $R run"},
+			"variable":              {"/usr/bin/env", "RIGHQ_RELAY_X=1", "rig-relay", "run", "--repo", "/src/a", "--server", hq},
 		} {
 			t.Run(goos+" "+name, func(t *testing.T) {
 				os.RemoveAll(b.dir())

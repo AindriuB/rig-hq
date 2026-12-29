@@ -136,7 +136,8 @@ func launchdEntry(d map[string]any, e *entry) error {
 			argv = []string{p}
 		} else {
 			// argv[0] is then only the name the program is given.
-			renamed = filepath.Base(p) != binary && strings.Contains(argv[0], binary)
+			renamed = filepath.Base(p) != binary && strings.Contains(argv[0], binary) &&
+				len(argv) > 1 && argv[1] == "run"
 			argv[0] = p
 		}
 	}

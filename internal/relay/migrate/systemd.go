@@ -42,7 +42,7 @@ func systemdEntries(env install.Env) ([]entry, error) {
 		var u unitFile
 		if err == nil {
 			u = parseUnit(string(data))
-			err = serviceEntry(u, env, h, &e)
+			err = serviceEntry(u, h, &e)
 		}
 		if err != nil {
 			if bytes.Contains(data, []byte(binary)) || namesBinary(path) {
@@ -264,7 +264,7 @@ func specifiers(w, home string) (out string, known bool) {
 }
 
 // serviceEntry reads [Service] into e. An error means the file cannot be parsed.
-func serviceEntry(u unitFile, env install.Env, home string, e *entry) error {
+func serviceEntry(u unitFile, home string, e *entry) error {
 	// starts are the commands of ExecStart; others, by key, those of the other
 	// Exec lines.
 	var starts [][]string
@@ -304,7 +304,8 @@ func serviceEntry(u unitFile, env install.Env, home string, e *entry) error {
 			}
 			if named {
 				named = false
-				renamed = renamed || filepath.Base(argv[0]) != binary && strings.Contains(w, binary)
+				renamed = renamed || filepath.Base(argv[0]) != binary && strings.Contains(w, binary) &&
+					i+1 < len(words) && words[i+1] == "run"
 				continue
 			}
 			if len(argv) == 0 {
@@ -340,8 +341,6 @@ func serviceEntry(u unitFile, env install.Env, home string, e *entry) error {
 		case "EnvironmentFile":
 			if s.value != "" {
 				unread("it has an EnvironmentFile")
-				// byVariable: a file so named may set what is run.
-				e.env["EnvironmentFile"] = expand(s.value)
 			}
 		case "WorkingDirectory":
 			wd := expand(strings.TrimPrefix(s.value, "-"))
@@ -386,12 +385,11 @@ func serviceEntry(u unitFile, env install.Env, home string, e *entry) error {
 		}
 	}
 	// The commands that run rig-relay, if any, decide what the unit is.
-	logins := loginFolders("linux", env, e.env)
 	for _, argv := range starts {
 		if e.byVariable(argv) {
 			e.names, e.hidden = true, true
 		}
-		if _, ok := command(argv, e.wd, logins); ok {
+		if _, ok := command(argv, e.wd); ok {
 			e.argvs = append(e.argvs, argv)
 		}
 	}
@@ -405,7 +403,7 @@ func serviceEntry(u unitFile, env install.Env, home string, e *entry) error {
 			found := false
 			for _, argv := range commands {
 				renamed = renamed || e.byVariable(argv)
-				if _, ok := command(argv, e.wd, logins); ok {
+				if _, ok := command(argv, e.wd); ok {
 					e.argvs, found = append(e.argvs, argv), true
 				}
 			}
