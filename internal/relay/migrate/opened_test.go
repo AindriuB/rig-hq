@@ -184,9 +184,10 @@ func TestOldServiceWhatIsOpened(t *testing.T) {
 		// Without a suffix, an interpreter or a first line says the language.
 		inner := put("inner.sh", text, 0o755)
 		for name, argv := range map[string][]string{
-			"given to python": {"/usr/bin/python3", put("py", inner+"\n", 0o644)},
-			"a first line":    {put("fl", "#!/usr/bin/env python3\n"+inner+"\n", 0o755)},
-			"python text":     {"/usr/bin/python3", "-c", "# rig-relay\nrun('" + inner + "')"},
+			"given to python":  {"/usr/bin/python3", put("py", inner+"\n", 0o644)},
+			"a first line":     {put("fl", "#!/usr/bin/env python3\n"+inner+"\n", 0o755)},
+			"python text":      {"/usr/bin/python3", "-c", "# rig-relay\nrun('" + inner + "')"},
+			"python in a text": {"/bin/sh", "-c", "# rig-relay\npython3 -c 'run " + inner + "'"},
 		} {
 			t.Run(goos+" "+name, func(t *testing.T) {
 				os.RemoveAll(b.dir())
@@ -361,6 +362,7 @@ func TestOldServiceWordsThatLookLikeSomethingElse(t *testing.T) {
 		"a script before $":     "/bin/sh -c 'echo $X; exec " + w + "'",
 		"a $ after the script":  "/bin/sh -c 'exec " + w + " $X'",
 		"a next command":        "@/bin/true ; " + relayA,
+		"a text in a text":      "/bin/sh -c \"sh -c 'exec " + w + "'\"",
 	} {
 		t.Run(name, func(t *testing.T) { found(t, line) })
 	}

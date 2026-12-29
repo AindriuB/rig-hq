@@ -137,13 +137,17 @@ func texts(argv []string, wd string, never []os.FileInfo) (out []string) {
 		}
 	}
 	// look follows the full paths of a script; a bare name is looked up in PATH.
+	// A quoted text in it, as after "sh -c", is read as lines of it too.
 	look = func(commands [][]string, depth int) {
 		keep(slices.Concat(commands...))
 		for _, words := range commands {
-			before := ""
+			before, other := "", slices.ContainsFunc(words, isInterpreter)
 			for _, w := range words {
 				if filepath.IsAbs(w) {
 					open(w, before, depth)
+				}
+				if !other && depth < maxDepth && strings.ContainsAny(w, " \t\n;&|") {
+					look(segments(w), depth+1)
 				}
 				before = w
 			}
