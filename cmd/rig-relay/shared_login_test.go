@@ -570,7 +570,7 @@ func TestSharedLoginOnboardGivesUpOnAHeldLock(t *testing.T) { // AC7
 			defer cancel()
 			var out, errOut bytes.Buffer
 			code := run(ctx, args, os.Getenv, strings.NewReader(""), &out, &errOut)
-			if code != 1 || !strings.Contains(errOut.String(), "waiting for another process") {
+			if code != 1 || !strings.Contains(errOut.String(), "gave up after") {
 				t.Fatalf("exit %s: %s", strconv.Itoa(code), errOut.String())
 			}
 			if n, refused := is.counts(); n+refused != 0 {
