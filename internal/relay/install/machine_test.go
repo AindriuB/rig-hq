@@ -105,6 +105,7 @@ func TestMachineUnitPlist(t *testing.T) {
 	b := newMachineBox(t, "")
 	s := machineSpec()
 	s.Rig, s.Config = "/a b/&<x>/rig", "/a b/&<x>/config.json"
+	s.Path = "/nonexistent" // so the host's git cannot change the PATH
 	if err := (launchd{}).InstallMachine(context.Background(), s, b.env); err != nil {
 		t.Fatal(err)
 	}
@@ -117,7 +118,10 @@ func TestMachineUnitPlist(t *testing.T) {
 		"KeepAlive":         map[string]any{"SuccessfulExit": false},
 		"StandardOutPath":   log,
 		"StandardErrorPath": log,
-		"ProgramArguments":  []any{"/x/rig-relay", "serve", "--rig", s.Rig, "--interval", "2s", "--config", s.Config},
+		"EnvironmentVariables": map[string]any{
+			"PATH": "/a b/&<x>:/x:/usr/bin:/bin:/usr/sbin:/sbin",
+		},
+		"ProgramArguments": []any{"/x/rig-relay", "serve", "--rig", s.Rig, "--interval", "2s", "--config", s.Config},
 	} {
 		if !reflect.DeepEqual(m[k], want) {
 			t.Errorf("%s: got %#v want %#v", k, m[k], want)
@@ -182,6 +186,8 @@ func TestMachineUnitRefusesBadSpec(t *testing.T) {
 	for name, edit := range map[string]func(*MachineSpec){
 		"relative config": func(s *MachineSpec) { s.Config = "config.json" },
 		"relative rig":    func(s *MachineSpec) { s.Rig = "rig" },
+		"relative relay":  func(s *MachineSpec) { s.RigRelay = "rig-relay" },
+		"newline in PATH": func(s *MachineSpec) { s.Path = "/bin\nExecStartPre=/bin/x" },
 		"newline":         func(s *MachineSpec) { s.Config = "/a\nExecStartPre=/bin/x" },
 		"no interval":     func(s *MachineSpec) { s.Interval = "" },
 	} {
@@ -195,6 +201,27 @@ func TestMachineUnitRefusesBadSpec(t *testing.T) {
 	}
 	if f, c := b.files(t), b.calls(t); f != nil || c != nil {
 		t.Errorf("refused install wrote %v and ran %v", f, c)
+	}
+}
+
+// A service that never started must not be reported as installed.
+func TestMachineUnitFailedInstallIsAnError(t *testing.T) {
+	for _, c := range []struct {
+		m    Machine
+		fail string
+	}{
+		{launchd{}, "bootstrap*"},
+		{systemd{}, "*daemon-reload*"},
+		{systemd{}, "*enable*"},
+		{systemd{}, "*restart*"},
+	} {
+		b := newMachineBox(t, c.fail+") exit 5;;")
+		if err := c.m.InstallMachine(context.Background(), machineSpec(), b.env); err == nil {
+			t.Errorf("%T: failing %s accepted", c.m, c.fail)
+		}
+		if strings.Contains(b.out.String(), "installed") {
+			t.Errorf("%T: failing %s printed %q", c.m, c.fail, b.out)
+		}
 	}
 }
 
