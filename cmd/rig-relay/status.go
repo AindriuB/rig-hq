@@ -144,13 +144,8 @@ func statusCmd(ctx context.Context, args []string, getenv func(string) string, s
 	}
 
 	now := time.Now()
-	// The record's team is for the record's own key: after a rename the rules
-	// say, as for install and serve. The older relay's record names no key.
-	team := cmp.Or(rec.Team, legacy.Team)
-	if rec.Repo != "" && rec.Repo != repoKey {
-		team = ""
-	}
-	team = cmp.Or(team, mf.RuleTeam(cfg.Server, repoKey))
+	// After a rename the rules say, as for install and serve.
+	team := cmp.Or(savedTeam(rec, legacy, repoKey), mf.RuleTeam(cfg.Server, repoKey))
 	f := onboard.Facts{Command: onboard.CmdStatus, Now: now, Server: cfg.Server, Repo: repoKey, Dir: absRepo, Team: team}
 	ack, hasAck := ps.LastAck()
 	failed, hasFail := ps.LastFail()

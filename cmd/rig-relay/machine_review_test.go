@@ -1439,6 +1439,9 @@ func revokesBoth(t *testing.T, cloneID bool) {
 	if code != 0 || len(e.deletes()) != 2 || e.hasK(a) || e.hasK(b) {
 		t.Fatalf("exit %d, %d deletes, kept a %t b %t: %s %s", code, len(e.deletes()), e.hasK(a), e.hasK(b), out, errOut)
 	}
+	if strings.Contains(out, "also signed out") { // the same repo, cloned again
+		t.Errorf("named as another repo: %s", out)
+	}
 	for _, r := range e.machineFile().Repos {
 		if r.Account != "" {
 			t.Errorf("record %+v", r)
@@ -2011,5 +2014,197 @@ func TestMachineCmdLoginUninstallTakesTheKeyOfEachRecordsRemote(t *testing.T) { 
 	}
 	if got[e.server] != "github.com/Org/Repo2" || got[other.url()] != "github.com/Org/Up2" {
 		t.Errorf("recorded %v", got)
+	}
+}
+
+// allowTeam adds a rule for server and team.
+func (e *ienv) allowTeam(pattern, server, team string) {
+	e.t.Helper()
+	if code, _, errOut := e.run("", "allow", pattern, "--server", server, "--team", team,
+		"--config", filepath.Join(e.cfgDir, "config.json")); code != 0 {
+		e.t.Fatalf("allow: %d %s", code, errOut)
+	}
+}
+
+// The team of an older relay is for the key it had then: after a rename and
+// uninstall --repo, the rule's team counts, at each server.
+func TestMachineCmdLoginTheOldRelaysTeamEndsWithARename(t *testing.T) { // off rule, 9; f-ddh2
+	off := func(t *testing.T) *ienv {
+		e := newIenv(t)
+		e.hq.teams = []string{"alpha", "beta"}
+		e.login()
+		if code, _, errOut := e.add(e.repo, "--team", "alpha"); code != 0 {
+			t.Fatalf("install: %d %s", code, errOut)
+		}
+		e.setRecord(func(r *relayconf.Clone) { r.Team = "alpha" })
+		e.allowTeam("github.com/Org2/*", e.server, "beta")
+		e.allowTeam("github.com/Org2/*", "https://b.example", "beta")
+		e.gitRemote("remote", "set-url", "origin", "git@github.com:Org2/B.git")
+		if code, _, errOut := e.cli("uninstall", "--repo", e.repo); code != 0 {
+			t.Fatalf("uninstall: %d %s", code, errOut)
+		}
+		for _, r := range e.records() {
+			if r.Repo != "github.com/Org2/B" || r.Team != "" {
+				t.Errorf("record %+v", r)
+			}
+		}
+		e.hq.set(func() { e.hq.repoState = "not_registered" })
+		return e
+	}
+	// joined checks the team that HQ was asked for and that was recorded.
+	joined := func(t *testing.T, e *ienv, before int) {
+		t.Helper()
+		if got := e.hq.calls("POST", "/v1/repo-registrations")[before:]; len(got) != 1 || !strings.Contains(got[0].Body, `"beta"`) {
+			t.Errorf("registrations %+v", got)
+		}
+		if r, _ := recordOf(e.machineFile(), e.common(e.repo), e.server); !r.On || r.Repo != "github.com/Org2/B" || r.Team != "beta" {
+			t.Errorf("record %+v", r)
+		}
+		if !slices.ContainsFunc(e.machineFile().Rules, func(r machine.Rule) bool {
+			return r.Match == "github.com/Org2/B" && r.Server == e.server && r.Team == "beta"
+		}) {
+			t.Errorf("rules %+v", e.machineFile().Rules)
+		}
+	}
+	t.Run("install", func(t *testing.T) {
+		e := off(t)
+		before := len(e.hq.calls("POST", "/v1/repo-registrations"))
+		if code, out, errOut := e.add(e.repo); code != 0 {
+			t.Fatalf("install: %d %s %s", code, out, errOut)
+		}
+		joined(t, e, before)
+	})
+	t.Run("status and the allow it shows", func(t *testing.T) {
+		e := off(t)
+		before := len(e.hq.calls("POST", "/v1/repo-registrations"))
+		r, out := e.status()
+		_, text, _ := e.cli("status", "--repo", e.repo, "--rig", filepath.Join(e.bin, "rig"))
+		want := "rig-relay allow 'github.com/Org2/B' --server '" + e.server + "' --team 'beta'"
+		if r.Team != "beta" || !strings.Contains(text, "team: beta") || strings.Contains(out+text, "alpha") ||
+			len(r.NextAction) != 1 || !strings.HasPrefix(r.NextAction[0], want) {
+			t.Fatalf("team %q, next %q\n%s", r.Team, r.NextAction, text)
+		}
+		if code, out, errOut := e.shown("", r.NextAction[0]); code != 0 {
+			t.Fatalf("%q: %d %s %s", r.NextAction[0], code, out, errOut)
+		}
+		e.listed(e.repo)
+		e.rescan(e.repo)
+		sent := len(e.sent())
+		e.service()
+		e.until("the new key is sent", func() bool { return slices.Contains(e.sent()[sent:], "github.com/Org2/B") })
+		joined(t, e, before)
+	})
+}
+
+// With no rename, the older relay's team is kept, also through uninstall --repo.
+func TestMachineCmdLoginTheOldRelaysTeamIsKept(t *testing.T) { // off rule, 9
+	for name, off := range map[string]bool{"no record": false, "turned off between": true} {
+		t.Run(name, func(t *testing.T) {
+			e := newIenv(t)
+			e.hq.teams = []string{"alpha", "beta"}
+			e.oldInstall(e.server, `,"team":"alpha"`)
+			if off {
+				if code, _, errOut := e.uninstallSaved(); code != 0 {
+					t.Fatalf("uninstall: %d %s", code, errOut)
+				}
+				if r, out := e.status(); r.Team != "alpha" {
+					t.Errorf("status %s", out)
+				}
+			}
+			e.login() // an older relay recorded no store
+			if code, out, errOut := e.add(e.repo); code != 0 {
+				t.Fatalf("install: %d %s %s", code, out, errOut)
+			}
+			if r := e.record(); !r.On || r.Team != "alpha" {
+				t.Errorf("record %+v", r)
+			}
+		})
+	}
+}
+
+// uninstall gives a record its first key and team. An older relay's token that
+// is still stored may be for another repo, so the first join asks for one.
+func TestMachineCmdLoginAnOldTokenIsNotUsedAfterUninstall(t *testing.T) { // off rule, 9; AC3
+	e := newIenv(t)
+	e.oldInstall(e.server, `,"team":"t1"`)
+	e.gitRemote("remote", "set-url", "origin", "git@github.com:Org2/B.git")
+	e.hq.set(func() { e.hq.revokeCode = 500 })
+	if code, _, errOut := e.uninstallSaved(); code != 1 {
+		t.Fatalf("uninstall: %d %s", code, errOut)
+	}
+	e.hq.set(func() { e.hq.revokeCode = 0 })
+	e.login() // an older relay recorded no store
+	e.allow("github.com/Org2/B")
+	e.listed(e.repo)
+	e.rescan(e.repo)
+	e.service()
+	e.until("it is sent", func() bool { return len(e.sent()) > 0 })
+	for _, c := range e.hq.calls("POST", "/v1/events") {
+		if c.Token == "svc-old" {
+			t.Error("sent with the older relay's token")
+		}
+	}
+}
+
+// Another repo whose git directory is gone loses its login to an uninstall of
+// the folder it was at: it is named, with a command that signs in that repo.
+func TestMachineCmdLoginUninstallNamesEachOtherRepoItSignsOut(t *testing.T) { // off rule, 10; f-t8r4
+	for name, revokeErr := range map[string]bool{"its token is revoked": false, "it cannot be revoked": true} {
+		t.Run(name, func(t *testing.T) {
+			e := newIenv(t)
+			e.login()
+			root := e.real(t.TempDir())
+			src, x, w, away := filepath.Join(root, "src"), filepath.Join(root, "x's.git"), filepath.Join(root, "w"), filepath.Join(root, "away")
+			e.git(root, "init", "-q", "-b", "main", src)
+			e.git(src, "commit", "-q", "--allow-empty", "-m", "a")
+			e.git(root, "clone", "-q", "--bare", src, x)
+			e.git(x, "worktree", "add", "-q", w, "main")
+			e.git(x, "remote", "set-url", "origin", "git@github.com:Org/X.git")
+			if code, out, errOut := e.add(w); code != 0 {
+				t.Fatalf("install x: %d %s %s", code, out, errOut)
+			}
+			e.git(x, "worktree", "remove", w)
+			if code, out, errOut := e.add(e.newRepo(w, "Y")); code != 0 {
+				t.Fatalf("install y: %d %s %s", code, out, errOut)
+			}
+			if err := os.Rename(x, away); err != nil {
+				t.Fatal(err)
+			}
+			if revokeErr {
+				e.hq.set(func() { e.hq.revokeCode = 500 })
+			}
+			code, out, errOut := e.cli("uninstall", "--repo", w)
+			if (code != 0) != revokeErr {
+				t.Fatalf("uninstall: %d %s %s", code, out, errOut)
+			}
+			named, commands := lines(out, "also signed out: "), lines(out, "rig-relay install ")
+			if revokeErr {
+				if len(named) != 0 || len(commands) != 0 {
+					t.Fatalf("named, though its login did not end: %s", out)
+				}
+				return
+			}
+			if len(named) != 1 || !strings.Contains(named[0], `"github.com/Org/X"`) || !strings.Contains(named[0], x) ||
+				!strings.Contains(named[0], "its login ended") || len(commands) != 1 {
+				t.Fatalf("named %q, commands %q in %s", named, commands, out)
+			}
+			// Only the output is new: X stays on, and Y alone is off.
+			for _, r := range e.machineFile().Repos {
+				if r.On != (r.CommonDir == x) || r.Account != "" {
+					t.Errorf("record %+v", r)
+				}
+			}
+			if err := os.Rename(away, x); err != nil {
+				t.Fatal(err)
+			}
+			if code, out, errOut := e.shown("", commands[0]); code != 0 {
+				t.Fatalf("%q: %d %s %s", commands[0], code, out, errOut)
+			}
+			for _, r := range e.machineFile().Repos {
+				if r.On != (r.CommonDir == x) || (r.Account != "") != (r.CommonDir == x) {
+					t.Errorf("after %q: record %+v", commands[0], r)
+				}
+			}
+		})
 	}
 }

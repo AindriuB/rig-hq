@@ -480,8 +480,9 @@ func (p *pair) attempt(ctx context.Context) (how ending) {
 	lost := s.lost[pairID{common, p.server}]
 	s.mu.Unlock()
 	// A record with a key and no team is one uninstall renamed: the repo is not
-	// registered under the key, and a stored token may be for the old one.
-	retargeted := !unnamed && start.rec.Team == ""
+	// registered under the key, and a stored token may be for the old one. So may
+	// one that no record names: uninstall gives a first record a key and a team.
+	retargeted := !unnamed && (start.rec.Team == "" || account == "")
 	if account == "" || renamed || lost || retargeted || unnamed && strings.HasPrefix(account, "svc:") {
 		done, other, err := s.claimCloneID(common, cloneID, start.key)
 		if err != nil {

@@ -377,6 +377,18 @@ func setRecord(f *machine.File, gitDir, server string, change func(*machine.Repo
 	change(&f.Repos[i])
 }
 
+// savedTeam is the team known for key: the record's own if it is for that key.
+// An older relay's names no key, so it counts only where the record names none.
+func savedTeam(rec machine.Repo, legacy relayconf.Clone, key string) string {
+	switch rec.Repo {
+	case "":
+		return cmp.Or(rec.Team, legacy.Team)
+	case key:
+		return rec.Team
+	}
+	return ""
+}
+
 // tokenAccount is the record's entry for a repo token, or "".
 func tokenAccount(r machine.Repo) string {
 	if strings.HasPrefix(r.Account, "svc:") {
@@ -990,12 +1002,7 @@ func (in *installer) addRepo(ctx context.Context, common string, fl repoFlags) i
 	}
 	// The team: the flag, the record, the invite, the rules, the saved default,
 	// else the only one.
-	recorded := cmp.Or(prior.Team, legacy.Team)
-	// After a rename both are the old key's; the older relay's names no key.
-	if prior.Repo != "" && prior.Repo != repoKey {
-		recorded = ""
-	}
-	team := cmp.Or(fl.team, recorded, inviteTeam)
+	team := cmp.Or(fl.team, savedTeam(prior, legacy, repoKey), inviteTeam)
 	if team == "" {
 		team = mf.RuleTeam(server, repoKey)
 	}
@@ -1495,6 +1502,17 @@ func uninstallRepo(ctx context.Context, c common, repo string, getenv func(strin
 			}
 		}
 	}
+	if len(gone) > 0 {
+		// One of the repo that is here now, cloned again, is no other repo.
+		keys := keysNow(ctx, absRepo, saved.Clones[id.cloneID].Remote, records)
+		same := []string{keys[""]}
+		for _, r := range records {
+			same = append(same, cmp.Or(keys[r.Remote], r.Repo))
+		}
+		others := slices.DeleteFunc(slices.Clone(gone), func(r machine.Repo) bool { return r.Repo != "" && slices.Contains(same, r.Repo) })
+		// Last, when it is known which tokens are revoked.
+		defer func() { nameOthers(ctx, stdout, mf, cfgPath, "", others, nil, revoked, true) }()
+	}
 	named := c.server // what a flag or variable names
 	if named == "" {
 		named = getenv("RIGHQ_RELAY_SERVER")
@@ -1531,9 +1549,8 @@ func uninstallRepo(ctx context.Context, c common, repo string, getenv func(strin
 		fmt.Fprintf(stderr, "rig-relay: uninstall: the repo could not be turned off: %v\n", merr)
 		exit = 1
 	} else if off := offDir(gitDir, given, id, records, saved); off != "" || len(records) > 0 {
-		chosen := saved.Clones[id.cloneID].Remote // an older relay's
 		guess := guessed(gitDir, given, id, records, saved)
-		if n, was, err := turnOff(ctx, mpath, off, absRepo, chosen, records, named, saved.Server); err != nil {
+		if n, was, err := turnOff(ctx, mpath, off, absRepo, saved.Clones[id.cloneID], records, named, saved.Server); err != nil {
 			fmt.Fprintf(stderr, "rig-relay: uninstall: the repo could not be turned off: %v\n", err)
 			exit = 1
 		} else if n == 0 {
@@ -1549,7 +1566,9 @@ func uninstallRepo(ctx context.Context, c common, repo string, getenv func(strin
 			fmt.Fprintf(stdout, "turned off: %s\n", absRepo)
 			if gitDir == "" {
 				// Last, when it is known which tokens are revoked.
-				defer func() { nameOthers(ctx, stdout, mf, cfgPath, filepath.Join(given, ".git"), records, was, revoked) }()
+				defer func() {
+					nameOthers(ctx, stdout, mf, cfgPath, filepath.Join(given, ".git"), records, was, revoked, false)
+				}()
 			}
 		}
 	}
@@ -1851,8 +1870,10 @@ func guessed(gitDir, given string, id identity, records []machine.Repo, saved re
 
 // nameOthers says which repos uninstall turned off beside the one whose git
 // directory is own, for a folder that is away: each with what turns it back on.
-// was is each record that was on, and revoked the tokens that are gone.
-func nameOthers(ctx context.Context, stdout io.Writer, f machine.File, cfgPath, own string, records, was []machine.Repo, revoked map[string]bool) {
+// was is each record that was on, and revoked the tokens that are gone. With
+// there, the folder is there and now another repo's: the records are of git
+// directories that are not found, and only their logins ended.
+func nameOthers(ctx context.Context, stdout io.Writer, f machine.File, cfgPath, own string, records, was []machine.Repo, revoked map[string]bool, there bool) {
 	// One that was off already is named if its login ended now.
 	for _, r := range records {
 		if revoked[r.Account] && !slices.ContainsFunc(was, func(w machine.Repo) bool { return w.CommonDir == r.CommonDir && w.Server == r.Server }) {
@@ -1867,7 +1888,7 @@ func nameOthers(ctx context.Context, stdout io.Writer, f machine.File, cfgPath, 
 	}
 	for _, dir := range dirs {
 		var commands []string
-		key, ended, when := "", "", "to turn it back on"
+		what, key, ended, when := "turned off", "", "", "to turn it back on"
 		for _, r := range was {
 			if filepath.Clean(r.CommonDir) != dir {
 				continue
@@ -1884,28 +1905,43 @@ func nameOthers(ctx context.Context, stdout io.Writer, f machine.File, cfgPath, 
 			if err != nil {
 				path, when = cmp.Or(r.Path, dir), "it cannot be read now; to turn it back on when it is back"
 			}
+			if there {
+				// Not the recorded folder: that would name the repo there now.
+				path, what, when = dir, "signed out", "its git directory is not found now; to sign it in again when it is back"
+				if filepath.Base(dir) == ".git" {
+					path = filepath.Dir(dir)
+				}
+			}
 			commands = append(commands, multi.InstallCommand(cfgPath, path, r.Server, f.Stores[r.Server])+multi.ConfigFlag(cfgPath))
 		}
-		fmt.Fprintf(stdout, "also turned off: %q with the git directory %s, which was recorded at that folder;%s %s, run:\n%s\n",
-			key, dir, ended, when, strings.Join(commands, "\n"))
+		fmt.Fprintf(stdout, "also %s: %q with the git directory %s, which was recorded at that folder;%s %s, run:\n%s\n",
+			what, key, dir, ended, when, strings.Join(commands, "\n"))
 	}
+}
+
+// keysNow is the key of the repo at absRepo by each remote that a record names,
+// and by chosen, an older relay's, for "".
+func keysNow(ctx context.Context, absRepo, chosen string, records []machine.Repo) map[string]string {
+	keys := map[string]string{}
+	for _, r := range append([]machine.Repo{{}}, records...) {
+		if remote, err := source.ResolveRemote(ctx, absRepo, cmp.Or(r.Remote, chosen)); err == nil {
+			keys[r.Remote], _ = source.Runner{Repo: absRepo, Remote: remote}.RepoKey(ctx)
+		}
+	}
+	return keys
 }
 
 // turnOff records the clone as off for the server of each of its records, of
 // each allow rule and of each of named, and says how many records are off. For
-// a clone that is away, was is each record that was on until now.
-func turnOff(ctx context.Context, mpath, gitDir, absRepo, chosen string, records []machine.Repo, named ...string) (n int, was []machine.Repo, err error) {
+// a clone that is away, was is each record that was on until now. legacy is what
+// an older relay saved for the clone.
+func turnOff(ctx context.Context, mpath, gitDir, absRepo string, legacy relayconf.Clone, records []machine.Repo, named ...string) (n int, was []machine.Repo, err error) {
 	// The key lets the repo's own allow rule turn it on again. It is the one of
 	// now, by the remote each record has chosen.
 	keys, path := map[string]string{}, absRepo
 	paths := map[string]string{} // of each recorded path, the clone's now
 	if gitDir != "" {
-		for _, r := range append([]machine.Repo{{}}, records...) {
-			name := cmp.Or(r.Remote, chosen)
-			if remote, err := source.ResolveRemote(ctx, absRepo, name); err == nil {
-				keys[r.Remote], _ = source.Runner{Repo: absRepo, Remote: remote}.RepoKey(ctx)
-			}
-		}
+		keys = keysNow(ctx, absRepo, legacy.Remote, records)
 		if p, err := repos.PathFor(ctx, gitDir, ""); err == nil {
 			path = p
 		}
@@ -1916,6 +1952,10 @@ func turnOff(ctx context.Context, mpath, gitDir, absRepo, chosen string, records
 			}
 		}
 	}
+	// The older relay's team is for the key from before a rename.
+	renamed := slices.ContainsFunc(records, func(r machine.Repo) bool {
+		return r.Repo != "" && keys[r.Remote] != "" && r.Repo != keys[r.Remote]
+	})
 	err = machine.Update(mpath, func(f *machine.File) error {
 		var servers []string
 		for _, r := range records {
@@ -1971,12 +2011,15 @@ func turnOff(ctx context.Context, mpath, gitDir, absRepo, chosen string, records
 					// The old key's team goes with it.
 					if r.Repo != "" {
 						r.Team = ""
+					} else if !renamed {
+						// It counts only while the record names no repo.
+						r.Team = cmp.Or(r.Team, legacy.Team)
 					}
 					r.Repo = key
 				}
 				// The remote the key is of goes with it, as install records it.
 				if keys[r.Remote] != "" {
-					r.Remote = cmp.Or(r.Remote, chosen)
+					r.Remote = cmp.Or(r.Remote, legacy.Remote)
 				}
 				r.Path = cmp.Or(paths[r.Path], path)
 			})
