@@ -110,7 +110,11 @@ func TestGateQuietReadsAsTheSeparateRunsDid(t *testing.T) {
 		"a newline in a URL":       configs([]string{"remote.origin.url", "git@github.com:acme/a\ngit@github.com:acme/b"}),
 		"a tab in a remote's name": configs([]string{"remote.a\tb.url", origin}),
 		"a local path":             set("remote", "add", "disk", "/tmp/somewhere"),
-		"no remote":                func(t *testing.T, d string) string { return d },
+		"a partial clone": configs(
+			[]string{"remote.origin.url", origin},
+			[]string{"remote.origin.promisor", "true"},
+			[]string{"remote.origin.partialclonefilter", "blob:none"}),
+		"no remote": func(t *testing.T, d string) string { return d },
 		"a remotes file": func(t *testing.T, d string) string {
 			must(t, os.MkdirAll(filepath.Join(d, ".git", "remotes"), 0o700))
 			write(t, filepath.Join(d, ".git", "remotes", "old"), "URL: git@other.example:acme/one.git\nURL: git@other.example:acme/two.git\n", 0o600)
