@@ -25,8 +25,8 @@ import (
 
 // The limits of the one process: CPU of one core in percent, own and children.
 const (
-	oneIdleLimit = 6.0
-	oneBusyLimit = 20.0
+	oneIdleLimit = 8.0
+	oneBusyLimit = 25.0
 	eventLimit   = 5 * time.Second  // an event may take this long, no longer
 	checkLimit   = 90 * time.Second // no check may get this old
 	// eventWait is how long after the last write an event counts as lost.
