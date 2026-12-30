@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -1152,7 +1153,7 @@ func (h *harness) attemptWith(s *hq, r *testRepo, tune func(*relay.Loop, func())
 	cfg.Log = slog.New(slog.DiscardHandler)
 	cfg.After = time.After
 	srv := &server{cfg: cfg, home: h.home, slots: source.NewSlots(1), dirty: make(chan struct{}, 1),
-		logins: map[[2]string]machine.Store{}, lost: map[pairID]bool{},
+		logins: map[[2]string]machine.Store{}, lost: map[pairID]bool{}, joining: map[string]int{},
 		sources: &login.Sources{Store: login.MachineStores(h.machine), Options: login.Options{LockWait: h.lockWait}}}
 	p := &pair{w: &worker{s: srv}, server: s.url(), common: r.commonDir, kick: make(chan struct{}, 1)}
 	// The deadline only ends a hang; an attempt that reaches its loop is ended there.
@@ -3358,4 +3359,267 @@ func TestServeAJoinUsesTheStoreNowRecorded(t *testing.T) {
 	if named < 3 {
 		t.Fatalf("%d requests of a join: %+v", named, s.requests())
 	}
+}
+
+// copyRepo is cp -R of r: the copy has r's clone id and cursor. Call it while
+// nothing runs, and record the copy for the relay to find it.
+func (h *harness) copyRepo(r *testRepo, name, origin string) *testRepo {
+	h.t.Helper()
+	dir := filepath.Join(filepath.Dir(r.path), name)
+	if out, err := exec.Command("cp", "-R", r.path, dir).CombinedOutput(); err != nil {
+		h.t.Fatalf("cp: %v %s", err, out)
+	}
+	c := &testRepo{t: h.t, name: name, path: dir, commonDir: filepath.Join(dir, ".git"), n: r.n + 100}
+	c.git("remote", "set-url", "origin", origin)
+	return c
+}
+
+func (h *harness) cloneID(r *testRepo, s *hq) string {
+	h.t.Helper()
+	d, err := state.Open(r.commonDir, s.url())
+	must(h.t, err)
+	id, err := d.CloneID()
+	must(h.t, err)
+	return id
+}
+
+func (h *harness) account(r *testRepo, s *hq) string {
+	h.t.Helper()
+	f, err := machine.Load(h.machine)
+	must(h.t, err)
+	rec, _ := recordOf(f, r.commonDir, s.url())
+	return rec.Account
+}
+
+func (h *harness) entry(account string) string {
+	h.t.Helper()
+	v, err := secret.File(h.creds).Get(context.Background(), account)
+	must(h.t, err)
+	return v
+}
+
+// ended is how many tokens s has ended.
+func (s *hq) ended() (n int) {
+	s.set(func() { n = len(s.refuse) })
+	return n
+}
+
+func (s *hq) mints() (n int) {
+	s.set(func() { n = s.minted })
+	return n
+}
+
+// bothArrive sends an event from each repo and waits for them.
+func (h *harness) bothArrive(s *hq, a, b *testRepo) {
+	h.t.Helper()
+	x, y := a.event(), b.event()
+	h.arrives(s, x, 15*time.Second)
+	h.arrives(s, y, 15*time.Second)
+}
+
+// original is a repo that has delivered, on a harness that is then stopped.
+func original(t *testing.T) (*harness, *hq, *testRepo) {
+	t.Helper()
+	h, s := setup(t)
+	h.shortRetry()
+	app := h.repo("app", origin("app"))
+	h.start()
+	h.arrives(s, app.event(), 10*time.Second)
+	h.stop()
+	return h, s, app
+}
+
+func TestServeACopyPointedAtAnotherRepoEndsNoTokenOfTheOriginal(t *testing.T) {
+	t.Parallel()
+	h, s, app := original(t)
+	id, entry := h.cloneID(app, s), h.entry(h.account(app, s))
+	two := h.copyRepo(app, "app2", origin("app2"))
+	two.record(h.home)
+	h.start()
+	h.bothArrive(s, app, two)
+	h.stop()
+	h.start()
+	h.bothArrive(s, app, two)
+	if n := s.ended(); n != 0 {
+		t.Fatalf("%d tokens ended", n)
+	}
+	if h.cloneID(app, s) != id || h.entry(h.account(app, s)) != entry {
+		t.Fatal("the original has another id or entry")
+	}
+	if got := h.cloneID(two, s); got == id || h.account(two, s) != "svc:"+got+"@"+s.url() {
+		t.Fatalf("copy id %q, account %q", got, h.account(two, s))
+	}
+}
+
+func TestServeACopyWithTheSameRemoteCanBeRenamed(t *testing.T) {
+	t.Parallel()
+	h, s, app := original(t)
+	two := h.copyRepo(app, "app2", origin("app"))
+	two.record(h.home)
+	h.start()
+	h.bothArrive(s, app, two)
+	two.git("remote", "set-url", "origin", origin("app2"))
+	eventually(t, 10*time.Second, "the new key is registered", func() (ok bool) {
+		s.set(func() { ok = s.registered["github.com/acme/app2"] != "" })
+		return ok
+	})
+	h.bothArrive(s, app, two)
+}
+
+func TestServeAMovedCloneKeepsItsCloneID(t *testing.T) {
+	t.Parallel()
+	h, s, app := original(t)
+	id, entry := h.cloneID(app, s), h.entry("svc:"+h.cloneID(app, s)+"@"+s.url())
+	dir := filepath.Join(filepath.Dir(app.path), "moved")
+	must(t, os.Rename(app.path, dir))
+	moved := &testRepo{t: t, name: "moved", path: dir, commonDir: filepath.Join(dir, ".git"), n: 100}
+	moved.record(h.home)
+	h.start()
+	h.arrives(s, moved.event(), 10*time.Second)
+	if h.cloneID(moved, s) != id || h.account(moved, s) != "svc:"+id+"@"+s.url() || h.entry(h.account(moved, s)) != entry {
+		t.Fatalf("id %q then %q, account %q", id, h.cloneID(moved, s), h.account(moved, s))
+	}
+	if n := s.ended(); n != 0 || s.mints() != 1 {
+		t.Fatalf("%d tokens ended, %d asked for", n, s.mints())
+	}
+	// A copy put at the old path still has a record there, which names the entry
+	// the moved clone now uses.
+	h.stop()
+	back := h.copyRepo(moved, "app", origin("app2"))
+	h.start()
+	h.bothArrive(s, moved, back)
+	if h.cloneID(moved, s) != id || h.cloneID(back, s) == id || h.entry("svc:"+id+"@"+s.url()) != entry {
+		t.Fatalf("ids %q and %q, or the shared entry was written", h.cloneID(moved, s), h.cloneID(back, s))
+	}
+	if n := s.ended(); n != 0 {
+		t.Fatalf("%d tokens ended", n)
+	}
+}
+
+func TestServeKeepsTheEntryOfAnOldRelayToken(t *testing.T) {
+	t.Parallel()
+	h, s := setup(t)
+	app := h.repo("app", origin("app"))
+	id := h.cloneID(app, s)
+	account := "svc:" + id + "@" + s.url()
+	b, _ := json.Marshal(login.Credential{Kind: "bearer", Token: "old-relay-token", ID: "id-0", Repo: "github.com/acme/app"})
+	must(t, secret.File(h.creds).Set(context.Background(), account, string(b)))
+	// Neither a second path to this folder nor a folder whose id cannot be read
+	// is a copy.
+	link := filepath.Join(filepath.Dir(app.path), "link")
+	must(t, os.Symlink(app.path, link))
+	broken := filepath.Join(filepath.Dir(app.path), "broken", ".git")
+	must(t, os.MkdirAll(filepath.Join(broken, "rig-relay", "clone-id"), 0o700))
+	h.update(func(f *machine.File) error {
+		for _, dir := range []string{filepath.Join(link, ".git"), broken} {
+			f.Repos = append(f.Repos, machine.Repo{CommonDir: dir, Server: "https://nothing.example", On: true, Team: "t1", Move: "moved"})
+		}
+		return nil
+	})
+	h.start()
+	h.arrives(s, app.event(), 10*time.Second)
+	if s.mints() != 0 || h.cloneID(app, s) != id || h.account(app, s) != account || h.entry(account) != string(b) {
+		t.Fatalf("%d tokens asked for, id %q then %q, entry %s", s.mints(), id, h.cloneID(app, s), h.entry(account))
+	}
+}
+
+func TestServeARestartGivesACopyNoFurtherID(t *testing.T) {
+	t.Parallel()
+	h, s, app := original(t)
+	two := h.copyRepo(app, "app2", origin("app2"))
+	two.record(h.home)
+	h.start()
+	h.bothArrive(s, app, two)
+	ids, mints := [2]string{h.cloneID(app, s), h.cloneID(two, s)}, s.mints()
+	h.stop()
+	h.start()
+	h.bothArrive(s, app, two)
+	if got := [2]string{h.cloneID(app, s), h.cloneID(two, s)}; got != ids || s.mints() != mints {
+		t.Fatalf("ids %v then %v, tokens %d then %d", ids, got, mints, s.mints())
+	}
+}
+
+func TestServeTwoCopiesJoiningAtOnceGetTwoIDs(t *testing.T) {
+	t.Parallel()
+	h, s := setup(t)
+	app := h.unrecorded("app", origin("app"))
+	h.cloneID(app, s)
+	two := h.copyRepo(app, "app2", origin("app2"))
+	// Both joins are under way before either is recorded.
+	var asked atomic.Int32
+	both := make(chan struct{})
+	s.hook = func(_ http.ResponseWriter, req *http.Request, _ []byte) bool {
+		if req.URL.Path == "/v1/me" {
+			if asked.Add(1) == 2 {
+				close(both)
+			}
+			select {
+			case <-both:
+			case <-time.After(10 * time.Second):
+			}
+		}
+		return false
+	}
+	app.record(h.home)
+	two.record(h.home)
+	h.start()
+	h.bothArrive(s, app, two)
+	if a, b := h.cloneID(app, s), h.cloneID(two, s); a == b {
+		t.Fatalf("both have id %q", a)
+	}
+}
+
+func TestServeACopyUnderTwoServersGetsOneNewID(t *testing.T) {
+	t.Parallel()
+	h, s := setup(t)
+	other := newHQ(t)
+	h.login(other, "other-token")
+	h.allow(rule, other, "t1")
+	// Slow, so that the second pair comes while the first replaces the id.
+	h.cfg.remove = func(path string) error {
+		time.Sleep(500 * time.Millisecond)
+		return os.Remove(path)
+	}
+	app := h.repo("app", origin("app"))
+	h.start()
+	id := app.event()
+	h.arrives(s, id, 10*time.Second)
+	h.arrives(other, id, 10*time.Second)
+	h.stop()
+	two := h.copyRepo(app, "app2", origin("app2"))
+	two.record(h.home)
+	h.start()
+	id = two.event()
+	h.arrives(s, id, 15*time.Second)
+	h.arrives(other, id, 15*time.Second)
+	got := h.cloneID(two, s)
+	if a, b := h.account(two, s), h.account(two, other); got == h.cloneID(app, s) || a != "svc:"+got+"@"+s.url() || b != "svc:"+got+"@"+other.url() {
+		t.Fatalf("id %q, accounts %q and %q", got, a, b)
+	}
+}
+
+func TestServeSendsNothingWhileACopyCannotGetItsOwnID(t *testing.T) {
+	t.Parallel()
+	h, s, app := original(t)
+	var mended atomic.Bool
+	h.cfg.remove = func(path string) error {
+		if !mended.Load() {
+			return errors.New("not permitted")
+		}
+		return os.Remove(path)
+	}
+	two := h.copyRepo(app, "app2", origin("app2"))
+	two.record(h.home)
+	h.start()
+	id := two.event()
+	p := h.state(two, s.url(), Retrying, 10*time.Second)
+	eventually(t, 5*time.Second, "the reason names the clone id; status "+h.dump(), func() bool {
+		p, _ = h.pair(two, s.url())
+		return strings.Contains(p.Reason, "clone id")
+	})
+	if got := s.carrying("acme/app2"); len(got) != 0 {
+		t.Fatalf("sent for the copy: %v", got)
+	}
+	mended.Store(true)
+	h.arrives(s, id, 15*time.Second)
 }

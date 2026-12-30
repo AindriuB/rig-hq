@@ -48,6 +48,8 @@ type Config struct {
 	home string // where ~/.rig is, for tests; "" means the user's home
 	// sleep times a loop's waits, for tests; nil means time.After.
 	sleep func(time.Duration) <-chan time.Time
+	// remove deletes a copied clone id, for tests; nil means os.Remove.
+	remove func(string) error
 }
 
 const (
@@ -82,6 +84,9 @@ type server struct {
 	// logins holds, by server and account, the store of every token source used.
 	logins map[[2]string]machine.Store
 	lost   map[pairID]bool // the last token request got no usable answer
+
+	idMu    sync.Mutex     // held to give a copied clone its own id, over no request
+	joining map[string]int // the folders joining now
 }
 
 // Run serves until ctx ends. It then stops every pair and saves renewed logins.
@@ -98,6 +103,9 @@ func Run(ctx context.Context, cfg Config) error {
 	if cfg.Notify == nil {
 		cfg.Notify = notice.Show
 	}
+	if cfg.remove == nil {
+		cfg.remove = os.Remove
+	}
 	if cfg.After == nil {
 		cfg.After = time.After
 	}
@@ -110,7 +118,7 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 	s := &server{
 		cfg: cfg, home: home, slots: source.NewSlots(rigSlots), dirty: make(chan struct{}, 1),
-		logins: map[[2]string]machine.Store{}, lost: map[pairID]bool{},
+		logins: map[[2]string]machine.Store{}, lost: map[pairID]bool{}, joining: map[string]int{},
 		sources: &login.Sources{Store: login.MachineStores(cfg.MachinePath), Options: login.Options{Log: cfg.Log, LockWait: loginWait}},
 	}
 	s.supervise(ctx)

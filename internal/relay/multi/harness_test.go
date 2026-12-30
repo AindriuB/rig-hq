@@ -349,6 +349,7 @@ type hq struct {
 	registered map[string]string    // repo -> team
 	tokens     map[string]string    // repo token -> repo
 	minted     int
+	live       map[string]string // repo and clone id -> the token that is live
 	// refuse answers 401 to every request with one of these tokens; "*" is all.
 	refuse map[string]bool
 	// hook, if set, may answer a request itself and then returns true.
@@ -357,7 +358,7 @@ type hq struct {
 
 func newHQ(t *testing.T) *hq {
 	s := &hq{mode: "builtin", teams: []string{"t1", "t2"}, got: map[string]time.Time{}, repoOf: map[string]string{},
-		registered: map[string]string{}, tokens: map[string]string{}, refuse: map[string]bool{}}
+		registered: map[string]string{}, tokens: map[string]string{}, live: map[string]string{}, refuse: map[string]bool{}}
 	s.srv = httptest.NewServer(http.HandlerFunc(s.serve))
 	t.Cleanup(s.srv.Close)
 	return s
@@ -394,6 +395,7 @@ func (s *hq) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	var m struct {
 		Repo, Team string
+		CloneID    string `json:"clone_id"`
 		Source     struct{ Repo string }
 		Events     []struct{ Event struct{ ID string } }
 	}
@@ -429,8 +431,20 @@ func (s *hq) serve(w http.ResponseWriter, r *http.Request) {
 		s.minted++
 		tok := fmt.Sprintf("svc-token-%d-%p", s.minted, s)
 		s.tokens[tok] = m.Repo
+		// A new token ends the live one of the same repo and clone id.
+		name := m.Repo + "|" + m.CloneID
+		if old := s.live[name]; old != "" {
+			s.refuse[old] = true
+		}
+		s.live[name] = tok
 		reply(201, map[string]any{"id": fmt.Sprintf("id-%d", s.minted), "token": tok, "expires_at": time.Now().Add(time.Hour)})
 	case r.Method == http.MethodDelete:
+		id := strings.TrimPrefix(r.URL.Path, "/v1/relay-tokens/id-")
+		for tok := range s.tokens {
+			if strings.HasPrefix(tok, "svc-token-"+id+"-") {
+				s.refuse[tok] = true
+			}
+		}
 		w.WriteHeader(204)
 	default:
 		w.WriteHeader(404)

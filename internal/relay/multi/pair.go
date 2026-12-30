@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"net/http"
 	"os"
@@ -329,6 +330,13 @@ func (p *pair) attempt(ctx context.Context) (how ending) {
 	lost := s.lost[pairID{common, p.server}]
 	s.mu.Unlock()
 	if account == "" || renamed || lost {
+		var done func()
+		if cloneID, done, err = s.ownCloneID(common, dir); err != nil {
+			p.sawRead(ctx, err)
+			fail(err)
+			return
+		}
+		defer done()
 		written, err := p.join(ctx, joining{common: common, cloneID: cloneID, start: start, store: store, dir: dir,
 			gate: gate(read(start.path), start, locked), renamed: renamed, lost: lost, login: signIn()})
 		if errors.Is(err, errChanged) {
@@ -496,6 +504,59 @@ type joining struct {
 	renamed, lost          bool
 }
 
+// ownCloneID is the id the folder common joins under. A folder that has the id
+// of another one (cp -R copies it) first gets its own: the server ends the
+// token of the same repo and clone id at each new one. Call done once the join
+// is recorded or given up.
+func (s *server) ownCloneID(common string, dir *state.Dir) (id string, done func(), err error) {
+	s.idMu.Lock()
+	defer s.idMu.Unlock()
+	if id, err = dir.CloneID(); err != nil {
+		return "", nil, err
+	}
+	f, err := machine.Load(s.cfg.MachinePath)
+	if err != nil {
+		return "", nil, err
+	}
+	others := slices.Collect(maps.Keys(s.joining))
+	for _, r := range f.Repos {
+		others = append(others, r.CommonDir)
+	}
+	if anotherHas(common, id, others) {
+		if err := s.cfg.remove(filepath.Join(filepath.Dir(dir.Path()), "clone-id")); err != nil {
+			return "", nil, fmt.Errorf("replace the copied clone id: %w", err)
+		}
+		if id, err = dir.CloneID(); err != nil {
+			return "", nil, err
+		}
+	}
+	s.joining[common]++
+	return id, func() {
+		s.idMu.Lock()
+		defer s.idMu.Unlock()
+		if s.joining[common]--; s.joining[common] == 0 {
+			delete(s.joining, common)
+		}
+	}, nil
+}
+
+// anotherHas says whether one of others is a folder, not common, that has the
+// clone id. A folder that is gone or cannot be read has none.
+func anotherHas(common, id string, others []string) bool {
+	mine, err := os.Stat(common)
+	if err != nil {
+		return false
+	}
+	return slices.ContainsFunc(others, func(other string) bool {
+		theirs, err := os.Stat(other)
+		if err != nil || os.SameFile(mine, theirs) {
+			return false
+		}
+		got, err := state.NewReader(other, "").CloneID()
+		return err == nil && got == id
+	})
+}
+
 // errNotJoined says the status tells why the pair waits.
 var errNotJoined = errors.New("not joined")
 
@@ -504,15 +565,13 @@ var errNotJoined = errors.New("not joined")
 func (p *pair) join(ctx context.Context, j joining) (machine.Repo, error) {
 	s := p.w.s
 	id := pairID{j.common, p.server}
-	svc := ""
-	if strings.HasPrefix(j.start.rec.Account, "svc:") {
-		svc = j.start.rec.Account
-	}
 	asked := false
 	res, err := join.Join(ctx, join.Request{
 		Client: &onboard.Client{Server: p.server, HTTP: &http.Client{Timeout: 30 * time.Second},
 			Token: (&askedTokens{TokenSource: s.token(ctx, p.server, p.server, j.start.store), gate: j.gate}).Token, Gate: j.gate},
-		Repo: j.start.key, CloneID: j.cloneID, Store: j.store, Account: svc,
+		// No Account: the entry is this clone id's, not the one the record names,
+		// which may be another folder's.
+		Repo: j.start.key, CloneID: j.cloneID, Store: j.store,
 		NewToken: j.renamed || j.lost,
 		// The team the gate compares with.
 		Team:        func(string, onboard.Me) (string, error) { return j.start.team, nil },
