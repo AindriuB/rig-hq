@@ -114,11 +114,7 @@ func redacted(name string) string {
 // look reads the repo and then machine.json, last, so that a change written
 // during a slow git counts. held is the path to keep while it is the repo's.
 func look(ctx context.Context, machinePath, server, common, held string, temporary bool) (basis, error) {
-	path, err := repos.PathFor(ctx, common, held)
-	if err != nil {
-		return basis{}, err
-	}
-	remotes, err := source.Runner{Repo: path}.Remotes(ctx)
+	path, remotes, err := readRepo(ctx, common, held)
 	if err != nil {
 		return basis{path: path}, err
 	}
@@ -127,6 +123,28 @@ func look(ctx context.Context, machinePath, server, common, held string, tempora
 		return basis{path: path}, err
 	}
 	return basisOf(machinePath, f, common, server, path, machineRemotes(remotes), temporary)
+}
+
+// readRepo gives the path of the repo common, held while it is still its own,
+// and the remotes read there. path is set if only the remotes fail.
+func readRepo(ctx context.Context, common, held string) (path string, remotes []source.Remote, err error) {
+	// One read gives both while held is still the repo's.
+	var belongs bool
+	var heldErr error
+	if held != "" {
+		remotes, belongs, heldErr = source.Runner{Repo: held}.RemotesIn(ctx, common)
+		if belongs && heldErr == nil {
+			return held, remotes, nil
+		}
+	}
+	if path, err = repos.PathFor(ctx, common, held); err != nil {
+		return "", nil, err
+	}
+	if path == held {
+		return path, remotes, heldErr
+	}
+	remotes, err = source.Runner{Repo: path}.Remotes(ctx)
+	return path, remotes, err
 }
 
 // gate reads everything again and gives the key only while it is all as the
