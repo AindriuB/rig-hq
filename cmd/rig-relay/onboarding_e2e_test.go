@@ -588,8 +588,26 @@ func TestOnboardingE2EApprovalBoundary(t *testing.T) {
 	e.admin("member", "add", "team-a", "amy")
 	e.admin("member", "add", "team-c", "carl")
 	amy, carl := e.userToken("amy"), e.userToken("carl")
+	obs := e.observer()
 	invite := e.invite("team-a", "dev")
 	clone := e.newClone(onbRepoURL, 3)
+
+	// The relay sends nothing for a repo that waits, so another sender stores
+	// its events, from a copy that leaves the clone's cursor alone.
+	seed := filepath.Join(t.TempDir(), "seed")
+	if err := os.CopyFS(seed, os.DirFS(clone)); err != nil {
+		t.Fatal(err)
+	}
+	seedFlags := []string{"--server", e.server, "--store", "file", "--store-file", filepath.Join(e.home, "seed", "creds.json"),
+		"--config", filepath.Join(e.home, "seed", "config.json")}
+	if r := e.relayRaw(e.userToken("xavier", "rig.events:write")+"\n", append([]string{"login", "--token"}, seedFlags...)...); r.code != 0 {
+		t.Fatalf("seed login: %s %s", r.stdout, r.stderr)
+	}
+	if r := e.relayRaw("", append([]string{"run", "--once", "--repo", seed, "--environment", "x"}, seedFlags...)...); r.code != 0 {
+		t.Fatalf("seed run: %s %s", r.stdout, r.stderr)
+	}
+	e.waitTasks(obs, onbRepoKey, "", 3) // projected, so "none" below means hidden
+	seeded := e.count(`select count(*) from events`)
 
 	r := e.relay(clone, invite+"\n", "install", "--invite", "-", "--team", "team-b", "--json")
 	rep := r.want(t, "approval_required", 3)
@@ -601,9 +619,9 @@ func TestOnboardingE2EApprovalBoundary(t *testing.T) {
 	if !joinCmd || !repoCmd {
 		t.Fatalf("next_action lacks the join and repo approve commands: %v", rep.NextAction)
 	}
-	// A repo that waits gets no token, so nothing is sent.
-	if got := e.count(`select count(*) from events`); got != 0 {
-		t.Fatalf("server stores %d events of a repo that waits", got)
+	// A repo that waits gets no token, so install sends nothing.
+	if got := e.count(`select count(*) from events`); seeded == 0 || got != seeded {
+		t.Fatalf("server stores %d events of a repo that waits, %d were seeded", got, seeded)
 	}
 	dev := e.devToken()
 	for name, tok := range map[string]string{"A member amy": amy, "C member carl": carl, "dev (team-a)": dev} {
