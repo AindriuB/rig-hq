@@ -3,9 +3,43 @@
 package relaybench
 
 import (
+	"fmt"
+	"net/http/httptest"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 )
+
+// HQ drops a check 90 s after its observedAt, however lately it was sent.
+func TestOneProcessResentCheckAges(t *testing.T) {
+	hq := &server{seen: map[string]time.Time{}}
+	hq.reset()
+	body := fmt.Sprintf(`{"source":{"clone":"c","workflowChecks":[{"task":"t","observedAt":%q}]}}`,
+		time.Now().Add(-10*time.Minute).Format(time.RFC3339Nano))
+	for range 3 {
+		hq.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("POST", "/", strings.NewReader(body)))
+	}
+	_, _, _, oldest := hq.report()
+	if misses := (oneRun{written: 1, oldest: oldest}).deliveryMisses(); len(misses) != 1 {
+		t.Errorf("oldest check %s, delivery misses %q; want the old check", oldest, misses)
+	}
+}
+
+// A load left running after a Fatalf writes once the scratch HOME is gone.
+func TestLoadEndsWithItsWindow(t *testing.T) {
+	ended, left := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(left)
+		underLoad(func(stop <-chan struct{}) { <-stop; close(ended) }, runtime.Goexit) // as Fatalf does
+	}()
+	<-left
+	select {
+	case <-ended:
+	default:
+		t.Error("the load is still running")
+	}
+}
 
 func TestOneProcessVerdict(t *testing.T) {
 	within := oneRun{idle: 1.99, busy: 9.99, written: 1, slowest: 5 * time.Second, oldest: 90*time.Second - time.Millisecond}

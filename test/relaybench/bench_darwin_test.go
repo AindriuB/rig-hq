@@ -46,8 +46,8 @@ type server struct {
 	posts    int
 	events   int
 	checks   int
-	seen     map[string]time.Time // clone/task -> last check
-	oldest   time.Duration        // longest a task went without one
+	seen     map[string]time.Time // clone/task -> observedAt of its last check
+	oldest   time.Duration        // oldest a check got, as HQ ages it
 	measured bool
 }
 
@@ -55,7 +55,10 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Source struct {
 			Clone          string
-			WorkflowChecks []struct{ Task string }
+			WorkflowChecks []struct {
+				Task       string
+				ObservedAt time.Time
+			}
 		}
 		Events []json.RawMessage
 	}
@@ -70,7 +73,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if at, ok := s.seen[key]; ok && s.measured {
 			s.oldest = max(s.oldest, time.Since(at))
 		}
-		s.seen[key] = time.Now()
+		s.seen[key] = c.ObservedAt
 	}
 	fmt.Fprintf(w, `{"accepted":%d,"duplicates":0,"gaps":[]}`, len(body.Events))
 }
@@ -89,6 +92,23 @@ func (s *server) report() (posts, events, checks int, oldest time.Duration) {
 		oldest = max(oldest, time.Since(at))
 	}
 	return s.posts, s.events, s.checks, oldest
+}
+
+// underLoad calls window while load runs. It stops load and waits for it even if
+// window ends in a Fatalf: a load left running writes under the real HOME.
+func underLoad(load func(stop <-chan struct{}), window func()) {
+	stop, over := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(over)
+		if load != nil {
+			load(stop)
+		}
+	}()
+	defer func() {
+		close(stop)
+		<-over
+	}()
+	window()
 }
 
 // cpu is a live process's CPU in mach time units, its own and that of the
@@ -316,28 +336,22 @@ func TestRelayCPU(t *testing.T) {
 	time.Sleep(30 * time.Second)
 
 	measure := func(name string, limit float64, load func(stop <-chan struct{})) {
-		stop, over := make(chan struct{}), make(chan struct{})
-		go func() {
-			defer close(over)
-			if load != nil {
-				load(stop)
-			}
-		}()
-		hq.reset()
 		var own, children uint64
-		for _, r := range relays {
-			o, c := cpu(t, r.Process.Pid)
-			own, children = own-o, children-c
-		}
-		start := time.Now()
-		time.Sleep(*window)
-		for _, r := range relays {
-			o, c := cpu(t, r.Process.Pid)
-			own, children = own+o, children+c
-		}
-		elapsed := time.Since(start).Seconds()
-		close(stop)
-		<-over
+		var elapsed float64
+		underLoad(load, func() {
+			hq.reset()
+			for _, r := range relays {
+				o, c := cpu(t, r.Process.Pid)
+				own, children = own-o, children-c
+			}
+			start := time.Now()
+			time.Sleep(*window)
+			for _, r := range relays {
+				o, c := cpu(t, r.Process.Pid)
+				own, children = own+o, children+c
+			}
+			elapsed = time.Since(start).Seconds()
+		})
 		alive()
 		posts, events, checks, oldest := hq.report()
 		percent := func(u uint64) float64 { return 100 * float64(u) / hz / elapsed }

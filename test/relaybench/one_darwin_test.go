@@ -259,22 +259,18 @@ func TestOneProcessCPU(t *testing.T) {
 	}
 
 	measure := func(label string, load func(stop <-chan struct{})) float64 {
-		stop, over := make(chan struct{}), make(chan struct{})
-		go func() {
-			defer close(over)
-			if load != nil {
-				load(stop)
-			}
-		}()
-		b.hq.reset()
-		own, children := cpu(t, serve.Process.Pid)
-		start := time.Now()
-		time.Sleep(*window)
-		own2, children2 := cpu(t, serve.Process.Pid)
-		elapsed := time.Since(start).Seconds()
-		usage := rusage(t, serve.Process.Pid)
-		close(stop)
-		<-over
+		var own, children, own2, children2 uint64
+		var elapsed float64
+		var usage [64]uint64
+		underLoad(load, func() {
+			b.hq.reset()
+			own, children = cpu(t, serve.Process.Pid)
+			start := time.Now()
+			time.Sleep(*window)
+			own2, children2 = cpu(t, serve.Process.Pid)
+			elapsed = time.Since(start).Seconds()
+			usage = rusage(t, serve.Process.Pid)
+		})
 		alive()
 		posts, events, checks, oldest := b.hq.report()
 		run.oldest = max(run.oldest, oldest)
