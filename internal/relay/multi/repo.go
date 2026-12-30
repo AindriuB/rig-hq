@@ -95,14 +95,6 @@ func (w *worker) servers(own string) []string {
 	return append(slices.Collect(maps.Keys(w.pairs)), own)
 }
 
-func (w *worker) kickPairs() {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	for _, p := range w.pairs {
-		p.wake()
-	}
-}
-
 func (w *worker) run(ctx context.Context) {
 	defer w.wg.Wait()
 	tick := time.NewTicker(watchEvery)
@@ -372,23 +364,47 @@ func (w *worker) idle() bool {
 	return len(w.pairs) == 0
 }
 
-// unreadable keeps the pairs there are: each asks its gate before it sends.
-// Repos with records get a pair, which reports what is wrong.
+// unreadable keeps the pairs there are, running or not: each asks its gate
+// before it sends. Repos with records get a pair, which reports what is wrong.
 func (w *worker) unreadable(ctx context.Context, v view, records []string, err error) {
 	w.failed = true
-	none := w.idle()
-	if len(records) > 0 {
-		run := map[string]string{}
-		for _, server := range records {
-			run[server] = ""
+	run := map[string]string{}
+	for _, server := range records {
+		run[server] = ""
+	}
+	w.mu.Lock()
+	for server := range w.pairs {
+		run[server] = ""
+	}
+	was, evaluated := slices.Clone(w.static), w.evaluated
+	w.mu.Unlock()
+	// Just started: the run before knew of pairs that have no record.
+	if !evaluated {
+		was = w.lastSeen(v.common, clean(reasonOf(err)))
+	}
+	static := slices.DeleteFunc(was, func(p Pair) bool {
+		_, runs := run[p.Server]
+		return p.Server == "" || runs
+	})
+	if len(run)+len(static) == 0 {
+		static = []Pair{{CommonDir: v.common, Path: v.path, State: Retrying, Reason: clean(reasonOf(err))}}
+	}
+	w.apply(ctx, v, static, run)
+}
+
+// lastSeen is the pairs the last status file has for common, not yet read again.
+func (w *worker) lastSeen(common, reason string) (out []Pair) {
+	last, err := ReadStatus(StatusPath(w.s.cfg.MachinePath))
+	if err != nil {
+		return nil // the supervisor reports it
+	}
+	for _, p := range last.Pairs {
+		if p.CommonDir == common {
+			p.State, p.Reason, p.Commands = Retrying, reason, nil
+			out = append(out, p)
 		}
-		w.apply(ctx, v, nil, run)
-		return
 	}
-	if !none {
-		return
-	}
-	w.apply(ctx, v, []Pair{{CommonDir: v.common, Path: v.path, State: Retrying, Reason: clean(reasonOf(err))}}, nil)
+	return out
 }
 
 func reasonOf(err error) string {

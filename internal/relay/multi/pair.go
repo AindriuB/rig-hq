@@ -69,7 +69,7 @@ type pair struct {
 // held the pair, and asks the worker to read too.
 func (p *pair) sawRead(ctx context.Context, err error) {
 	var held *refusal
-	if err == nil || ctx.Err() != nil || errors.As(err, &held) || errors.Is(err, errOld) {
+	if err == nil || ctx.Err() != nil || errors.As(err, &held) || errors.Is(err, errOld) || errors.Is(err, errChanged) {
 		return
 	}
 	p.mu.Lock()
@@ -506,6 +506,7 @@ func (p *pair) attempt(ctx context.Context) (how ending) {
 		// that a later rename is seen.
 		written, err := p.write(common, start, func(r *machine.Repo) { r.Repo = start.key })
 		if err != nil {
+			p.sawRead(ctx, err)
 			return p.stopped(ctx, err, account, start.path)
 		}
 		start.rec = written
@@ -536,7 +537,7 @@ func (p *pair) attempt(ctx context.Context) (how ending) {
 		return
 	}
 	loop.Shared = p.w.shared
-	watch := &observed{p: p, dir: dir}
+	watch := &observed{p: p, dir: dir, every: max(s.cfg.CheckEvery, checkResend)}
 	lctx, stop := context.WithCancel(ctx)
 	defer stop()
 	watch.stop = stop
@@ -563,6 +564,7 @@ func (p *pair) attempt(ctx context.Context) (how ending) {
 	if s.cfg.Tune != nil {
 		s.cfg.Tune(loop)
 	}
+	watch.clock = clockOf(loop)
 	p.setRunning(true)
 	code := loop.Run(lctx)
 	p.setRunning(false)
@@ -777,6 +779,7 @@ func (p *pair) join(ctx context.Context, j joining) (machine.Repo, error) {
 			r.Repo, r.Path, r.Team, r.Account = j.start.key, j.start.path, res.Team, res.Account
 		})
 		if err != nil {
+			p.sawRead(ctx, err) // a repair of machine.json then starts the pair
 			p.set(Retrying, err.Error())
 			return machine.Repo{}, err
 		}
@@ -836,11 +839,33 @@ type observed struct {
 
 	committed, postFailed, posted bool
 	refused                       error
+
+	// A failed check or head send is sent again within every, unless there is
+	// nothing left to send. failedAt is when the last one failed, by clock; 0
+	// after a batch, which is tried until it is taken.
+	every, failedAt time.Duration
+	clock           func() time.Duration
+}
+
+// checkResend is how often the loop sends a kept check or head again.
+const checkResend = 30 * time.Second
+
+// clockOf is the time as the loop counts it, from an arbitrary start.
+func clockOf(l *relay.Loop) func() time.Duration {
+	if l.Clock != nil {
+		return func() time.Duration { _, mono := l.Clock(); return mono }
+	}
+	start := time.Now()
+	return func() time.Duration { return time.Since(start) }
 }
 
 // waiting is called between cycles: after one with no failure, the pair is
 // delivering.
 func (o *observed) waiting() {
+	// Past the time it would have been sent again, with some to spare.
+	if o.failedAt != 0 && o.clock()-o.failedAt > o.every+o.every/3 {
+		o.postFailed, o.failedAt = false, 0
+	}
 	if !o.committed || o.postFailed {
 		return
 	}
@@ -880,7 +905,10 @@ type observedPoster struct {
 
 func (s observedPoster) Post(ctx context.Context, src client.Source, items []client.Item) (client.Result, error) {
 	res, err := s.Poster.Post(ctx, src, items)
-	s.o.postFailed = err != nil
+	s.o.postFailed, s.o.failedAt = err != nil, 0
+	if err != nil && len(items) == 0 && s.o.clock != nil {
+		s.o.failedAt = max(s.o.clock(), 1)
+	}
 	if err == nil {
 		s.o.posted = true
 		return res, nil

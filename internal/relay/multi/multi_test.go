@@ -3543,3 +3543,111 @@ func TestServeLoginFirstJoinAsksForItsOwnToken(t *testing.T) { // AC3, AC4
 		})
 	}
 }
+
+func TestServeLoginAJoinIsRecordedOnceTheFileIsMended(t *testing.T) { // AC6, f-5cwg
+	t.Parallel()
+	h, s := setup(t)
+	s.mode = "oidc"
+	s.registered["github.com/acme/app"] = "t1"
+	h.cfg.After = (&delays{hold: true}).after
+	r := h.repo("app", origin("app"))
+	var damaged sync.Once
+	var whole []byte
+	mend := make(chan struct{})
+	s.hook = func(_ http.ResponseWriter, req *http.Request, _ []byte) bool {
+		if req.URL.Path == "/v1/me" {
+			damaged.Do(func() {
+				whole, _ = os.ReadFile(h.machine)
+				_ = os.WriteFile(h.machine, []byte("{"), 0o600)
+				close(mend)
+			})
+		}
+		return false
+	}
+	h.start()
+	id := r.event()
+	<-mend
+	time.Sleep(2 * time.Second)
+	write(t, h.machine, string(whole), 0o600)
+	h.arrives(s, id, 5*time.Second)
+}
+
+func TestServeLoginAPairStaysInTheStatusWhileGitFails(t *testing.T) { // AC7, f-mfxk
+	h, s := setup(t)
+	h.shimGit()
+	h.shortRetry()
+	other := newHQ(t)
+	other.set(func() {
+		other.hook = func(w http.ResponseWriter, _ *http.Request, _ []byte) bool {
+			w.WriteHeader(503)
+			return true
+		}
+	})
+	h.login(other, "dev-token")
+	h.allow(owner+"/*", other, "t1")
+	r := h.repo("app", origin("app"))
+	h.start()
+	h.arrives(s, r.event(), 10*time.Second)
+	h.state(r, other.url(), Retrying, 10*time.Second)
+	both := func(when string) {
+		t.Helper()
+		for _, server := range []string{s.url(), other.url()} {
+			if _, ok := h.pair(r, server); !ok {
+				t.Fatalf("%s: no pair for %s; status %s", when, server, h.dump())
+			}
+		}
+	}
+	broken := func() {
+		t.Helper()
+		eventually(t, 10*time.Second, "git is seen to fail", func() bool {
+			p, _ := h.pair(r, s.url())
+			return p.State == Retrying
+		})
+		time.Sleep(time.Second)
+	}
+	h.breakGit("fail", r, " remote")
+	h.update(func(f *machine.File) error { return f.Deny("github.com/elsewhere/x") })
+	broken()
+	both("running")
+	h.stop()
+	h.start()
+	time.Sleep(2 * time.Second)
+	both("after a restart")
+}
+
+func TestServeLoginAFailedCheckDoesNotStayShown(t *testing.T) { // AC8, f-3bsp
+	t.Parallel()
+	h, s := setup(t)
+	// The loops run on a clock 15 times as fast: a minute is 4 s.
+	const speed = 15
+	base := time.Now()
+	h.cfg.Tune = func(l *relay.Loop) {
+		l.Clock = func() (time.Time, time.Duration) {
+			d := time.Since(base) * speed
+			return base.Add(d).Round(0), d
+		}
+	}
+	r := h.repo("app", origin("app"))
+	failed := make(chan struct{})
+	var once sync.Once
+	s.hook = func(w http.ResponseWriter, _ *http.Request, body []byte) (refused bool) {
+		if strings.Contains(string(body), "workflowChecks") {
+			once.Do(func() {
+				// From here the repo has no open check and no new event.
+				write(t, filepath.Join(r.commonDir, "fake", "next"), `{"items":[]}`, 0o644)
+				write(t, filepath.Join(r.commonDir, "refs", "rig", "tasks", "done"), "x", 0o644)
+				w.WriteHeader(500)
+				refused = true
+				close(failed)
+			})
+		}
+		return refused
+	}
+	h.start()
+	<-failed
+	h.state(r, s.url(), Retrying, 10*time.Second)
+	p := h.state(r, s.url(), Delivering, 60*time.Second/speed)
+	if p.LastFailure.IsZero() {
+		t.Error("the failure is forgotten")
+	}
+}
