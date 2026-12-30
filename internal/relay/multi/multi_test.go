@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -2695,6 +2696,12 @@ func (h *harness) shortRetry() {
 	h.t.Cleanup(func() { h.stop(); evalRetry = old })
 }
 
+// failedRuns is how many git runs the shim has failed.
+func failedRuns() int {
+	b, _ := os.ReadFile(filepath.Join(shimDir, "failed"))
+	return strings.Count(string(b), "\n")
+}
+
 func TestServeStartsAWaitingPairOnceItsCauseIsGone(t *testing.T) {
 	for _, cause := range []string{"machine.json", "git", "login"} {
 		for _, recorded := range []bool{true, false} {
@@ -2705,7 +2712,6 @@ func TestServeStartsAWaitingPairOnceItsCauseIsGone(t *testing.T) {
 				steady(t)
 				h.shortRetry()
 				// No delay ever ends: only a wake starts a stopped pair.
-				h.cfg.After = (&delays{hold: true}).after
 				r := h.repo("app", origin("app"))
 				var good []byte
 				var refused atomic.Bool
@@ -2739,11 +2745,15 @@ func TestServeStartsAWaitingPairOnceItsCauseIsGone(t *testing.T) {
 					rounds = 2
 				}
 				var left atomic.Int32
-				broke := make(chan struct{}, 4)
+				// stops is how often the pair had stopped when it was broken.
+				broke := make(chan int, 4)
+				delayed := &delays{hold: true}
+				h.cfg.After = delayed.after
 				s.hook = func(w http.ResponseWriter, req *http.Request, _ []byte) bool {
 					if req.URL.Path == "/v1/me" && left.Add(-1) >= 0 {
+						stops := len(delayed.all())
 						breakIt()
-						broke <- struct{}{}
+						broke <- stops
 					}
 					if refused.Load() {
 						w.WriteHeader(401)
@@ -2752,10 +2762,12 @@ func TestServeStartsAWaitingPairOnceItsCauseIsGone(t *testing.T) {
 					return false
 				}
 				var id string
+				var stops int
 				if recorded {
 					h.start()
-					h.arrives(s, r.event(), 10*time.Second)
-					h.state(r, s.url(), Delivering, 5*time.Second)
+					h.arrives(s, r.event(), 30*time.Second)
+					h.state(r, s.url(), Delivering, 30*time.Second)
+					stops = len(delayed.all())
 					breakIt()
 					id = r.event()
 				} else {
@@ -2766,18 +2778,25 @@ func TestServeStartsAWaitingPairOnceItsCauseIsGone(t *testing.T) {
 				for n := range rounds {
 					if !recorded {
 						select {
-						case <-broke:
-						case <-time.After(10 * time.Second):
+						case stops = <-broke:
+						case <-time.After(30 * time.Second):
 							t.Fatalf("round %d did not start; status %s", n, h.dump())
 						}
 					}
-					time.Sleep(time.Second)
+					// Mended only once the failure is seen, however slow the machine.
+					eventually(t, 30*time.Second, "the pair to stop; "+h.dump(), func() bool { return len(delayed.all()) > stops })
+					if cause == "git" {
+						// With the pair stopped, a failed run is the worker's.
+						seen := failedRuns()
+						eventually(t, 30*time.Second, "the worker to see it", func() bool { return failedRuns() > seen })
+					}
 					if s.has(id) {
 						t.Fatal("sent while broken")
 					}
 					mend()
 				}
-				h.arrives(s, id, 5*time.Second)
+				// No delay ends, so this is a wake however long it takes.
+				h.arrives(s, id, 30*time.Second)
 			})
 		}
 	}
@@ -2887,6 +2906,40 @@ func (f sendFunc) Post(ctx context.Context, src client.Source, items []client.It
 	return f(ctx, src, items)
 }
 
+// expiring is a context whose time runs out when the test says, so that a busy
+// machine cannot end it before the send is where it is to hang.
+type expiring struct {
+	context.Context
+	done chan struct{}
+	once sync.Once
+}
+
+func (e *expiring) expire()               { e.once.Do(func() { close(e.done) }) }
+func (e *expiring) Done() <-chan struct{} { return e.done }
+func (e *expiring) Err() error {
+	select {
+	case <-e.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
+// fetching runs a function as a token fetch starts, after the gate.
+type fetching struct {
+	client.TokenSource
+	began func()
+}
+
+func (f fetching) Token(ctx context.Context) (string, error) {
+	f.began()
+	return f.TokenSource.Token(ctx)
+}
+
+func (f fetching) Refresh(ctx context.Context) error {
+	return f.TokenSource.(client.Refresher).Refresh(ctx)
+}
+
 // Each way a send can fail, through a real attempt: what the pair shows, whether
 // the failure is recorded and whether the loop ends.
 func TestServeShowsEachWayASendFails(t *testing.T) {
@@ -2900,11 +2953,13 @@ func TestServeShowsEachWayASendFails(t *testing.T) {
 		// issuer, if set, makes the login one that is due: "hangs", "gone", or
 		// "held" for a renewal another process holds.
 		issuer string
-		limit  time.Duration                 // of a check send; 0 is the loop's own
-		before func(h *harness, r *testRepo) // runs just before the send
-		state  string
-		failed bool
-		ends   bool
+		// timesOut ends a check send's time where it hangs; late ends it
+		// before the send starts.
+		timesOut, late bool
+		before         func(h *harness, r *testRepo) // runs just before the send
+		state          string
+		failed         bool
+		ends           bool
 	}
 	code := func(n int) func(http.ResponseWriter, *http.Request, func()) {
 		return func(w http.ResponseWriter, _ *http.Request, _ func()) { w.WriteHeader(n) }
@@ -2914,7 +2969,7 @@ func TestServeShowsEachWayASendFails(t *testing.T) {
 	broken := func(http.ResponseWriter, *http.Request, func()) { panic(http.ErrAbortHandler) }
 	deny := func(h *harness, _ *testRepo) { h.update(func(f *machine.File) error { return f.Deny(owner + "/app") }) }
 	damage := func(h *harness, _ *testRepo) { write(h.t, h.machine, "{", 0o600) }
-	const limit = 500 * time.Millisecond
+	unreadable := func(h *harness, _ *testRepo) { write(h.t, h.creds, "{", 0o600) }
 	var rows []row
 	for _, events := range []bool{check, batch} {
 		for _, r := range []row{
@@ -2928,6 +2983,7 @@ func TestServeShowsEachWayASendFails(t *testing.T) {
 			{name: "issuer unreachable", issuer: "gone", state: Retrying, failed: true, ends: true},
 			{name: "held by the gate", before: deny, state: Held, ends: true},
 			{name: "the gate cannot read", before: damage, state: Retrying, ends: true},
+			{name: "the store cannot be read", before: unreadable, state: Retrying, failed: true, ends: true},
 		} {
 			r.events = events
 			rows = append(rows, r)
@@ -2935,10 +2991,10 @@ func TestServeShowsEachWayASendFails(t *testing.T) {
 	}
 	// Only a check or head send has a limit of its own.
 	rows = append(rows,
-		row{name: "timed out at the server", answer: hang, limit: limit, state: Retrying, failed: true},
-		row{name: "timed out in a renewal another process holds", issuer: "held", limit: limit, state: Retrying, failed: true},
-		row{name: "timed out at an issuer that hangs", issuer: "hangs", limit: limit, state: Retrying, failed: true},
-		row{name: "timed out in the gate", limit: -1, state: Retrying},
+		row{name: "timed out at the server", answer: hang, timesOut: true, state: Retrying, failed: true},
+		row{name: "timed out in a renewal another process holds", issuer: "held", timesOut: true, state: Retrying, failed: true},
+		row{name: "timed out at an issuer that hangs", issuer: "hangs", timesOut: true, state: Retrying, failed: true},
+		row{name: "timed out in the gate", late: true, state: Retrying},
 		row{name: "gave up waiting for a renewal", events: batch, issuer: "held", state: Retrying, failed: true, ends: true},
 	)
 	for _, c := range rows {
@@ -2953,9 +3009,17 @@ func TestServeShowsEachWayASendFails(t *testing.T) {
 			if c.events {
 				r.event()
 			}
+			// out ends the time of the check send under way.
+			var out atomic.Pointer[expiring]
+			runOut := func() {
+				if e := out.Load(); e != nil {
+					e.expire()
+				}
+			}
 			if c.issuer != "" {
 				quit := make(chan struct{})
 				issuer := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, req *http.Request) {
+					runOut()
 					select {
 					case <-req.Context().Done():
 					case <-quit:
@@ -2975,7 +3039,7 @@ func TestServeShowsEachWayASendFails(t *testing.T) {
 				must(t, err)
 				t.Cleanup(release)
 				if c.events {
-					h.lockWait = limit
+					h.lockWait = 500 * time.Millisecond
 				}
 			}
 			var end func()
@@ -2983,6 +3047,9 @@ func TestServeShowsEachWayASendFails(t *testing.T) {
 				s.hook = func(w http.ResponseWriter, req *http.Request, _ []byte) bool {
 					if req.URL.Path != "/v1/events" {
 						return false
+					}
+					if c.timesOut {
+						runOut()
 					}
 					c.answer(w, req, end)
 					return true
@@ -2992,14 +3059,23 @@ func TestServeShowsEachWayASendFails(t *testing.T) {
 			p := h.attemptWith(s, r, func(l *relay.Loop, cancel func()) {
 				end = cancel
 				send, wait := l.Poster, l.Wait
+				if c.timesOut && c.issuer == "held" {
+					// No request says the wait for the lock has begun: a moment
+					// after the fetch starts, which the gate is no part of.
+					tokens := send.(observedPoster).Poster.(*client.Client).Tokens.(*askedTokens)
+					tokens.TokenSource = fetching{tokens.TokenSource, func() { time.AfterFunc(200*time.Millisecond, runOut) }}
+				}
 				l.Poster = sendFunc(func(ctx context.Context, src client.Source, items []client.Item) (client.Result, error) {
 					if c.before != nil {
 						c.before(h, r)
 					}
-					if c.limit != 0 && len(items) == 0 {
-						var done context.CancelFunc
-						ctx, done = context.WithTimeout(ctx, c.limit)
-						defer done()
+					if (c.timesOut || c.late) && len(items) == 0 {
+						e := &expiring{Context: ctx, done: make(chan struct{})}
+						if c.late {
+							e.expire()
+						}
+						out.Store(e)
+						ctx = e
 					}
 					return send.Post(ctx, src, items)
 				})
@@ -3110,5 +3186,127 @@ func TestServeARenewalByAnotherProcessTakesEffect(t *testing.T) {
 	h.arrives(s, id, 10*time.Second)
 	if !used(s, id, "access-2") {
 		t.Fatalf("sent with the old login: %+v", s.requests())
+	}
+}
+
+// Every cause of an Unauthorized send, on one side or the other: only a new
+// sign-in repairs it, or the pair tries again and says why.
+func TestServeAsksForASignInOnlyWhenOneHelps(t *testing.T) {
+	t.Parallel()
+	refusing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(401) }))
+	t.Cleanup(refusing.Close)
+	send := func(tokens client.TokenSource) error {
+		c := &client.Client{BaseURL: refusing.URL, Tokens: tokens}
+		_, err := c.Post(context.Background(), client.Source{}, nil)
+		return err
+	}
+	// stored sends with the login of a file store that holds value.
+	stored := func(value string, mode os.FileMode) func(*testing.T) error {
+		return func(t *testing.T) error {
+			file := filepath.Join(t.TempDir(), "private", "creds.json")
+			write(t, file, value, mode)
+			must(t, os.Chmod(file, mode))
+			src := &login.Sources{Store: func(string) (secret.Store, error) { return secret.File(file), nil }}
+			return send(src.Source(refusing.URL, "a"))
+		}
+	}
+	recorded := func(machineJSON string) func(*testing.T) error {
+		return func(t *testing.T) error {
+			path := filepath.Join(t.TempDir(), "machine.json")
+			write(t, path, machineJSON, 0o600)
+			src := &login.Sources{Store: login.MachineStores(path)}
+			return send(src.Source(refusing.URL, "a"))
+		}
+	}
+	// noToken and afterRefusal are the errors the client makes of a cause.
+	noToken := func(cause error) func(*testing.T) error {
+		return func(*testing.T) error {
+			return &client.Error{Class: client.Unauthorized, Detail: "no token available", Cause: cause}
+		}
+	}
+	afterRefusal := func(cause error) func(*testing.T) error {
+		return func(*testing.T) error {
+			return &client.Error{Class: client.Unauthorized, Status: 401, Detail: "token refresh failed", Cause: cause}
+		}
+	}
+	wrapped := func(err error) error { return fmt.Errorf("oidcdev: %w", err) }
+	for _, c := range []struct {
+		name  string
+		err   func(*testing.T) error
+		state string
+	}{
+		{"a 401 with nothing to renew", func(*testing.T) error { return send(login.Static("t")) }, SignInRequired},
+		{"a 401 for a pasted token", stored(`{"a":"{\"kind\":\"bearer\",\"token\":\"t\"}"}`, 0o600), SignInRequired},
+		{"no stored login", stored(`{}`, 0o600), SignInRequired},
+		{"no store recorded", recorded(`{"v":1}`), SignInRequired},
+		{"an unreadable credential", stored(`{"a":"nonsense"}`, 0o600), SignInRequired},
+		{"an unknown credential", stored(`{"a":"{\"kind\":\"other\"}"}`, 0o600), SignInRequired},
+		{"no refresh token", noToken(wrapped(oidcdev.ErrNoRefreshToken)), SignInRequired},
+		{"a rejected refresh", afterRefusal(wrapped(oidcdev.ErrRefreshRejected)), SignInRequired},
+		{"a replaced login", noToken(wrapped(oidcdev.ErrLoginReplaced)), SignInRequired},
+
+		{"a damaged store file", stored(`{`, 0o600), Retrying},
+		{"a store file others can read", stored(`{}`, 0o644), Retrying},
+		{"a damaged machine.json", recorded(`{`), Retrying},
+		{"an unknown store", recorded(fmt.Sprintf(`{"v":1,"stores":{%q:{"kind":"other"}}}`, refusing.URL)), Retrying},
+		{"a locked keychain", noToken(errors.New("secret: keychain get: exit status 36")), Retrying},
+		{"a store not read after a 401", afterRefusal(errors.New("oidcdev: read saved login: permission denied")), Retrying},
+		{"a renewal not saved", afterRefusal(errors.New("oidcdev: persist refreshed tokens: disk full")), Retrying},
+		{"an issuer that refuses otherwise", noToken(errors.New("oidcdev: refresh failed: invalid_client")), Retrying},
+		{"an issuer unreachable", noToken(wrapped(oidcdev.ErrIssuerUnreachable)), Retrying},
+		{"an issuer unreachable after a 401", afterRefusal(wrapped(oidcdev.ErrIssuerUnreachable)), Retrying},
+		{"a renewal not done in time", noToken(wrapped(context.DeadlineExceeded)), Retrying},
+		{"a cancelled fetch", noToken(wrapped(context.Canceled)), Retrying},
+		{"a retired source", noToken(oidcdev.ErrRetired), Retrying},
+		// The fetch failed and the refresh then found a pasted token: no 401.
+		{"a pasted token not read at first", noToken(errors.New("a stored token cannot be refreshed")), Retrying},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			err := c.err(t)
+			var ce *client.Error
+			if !errors.As(err, &ce) || ce.Class != client.Unauthorized {
+				t.Fatalf("not an unauthorized send: %v", err)
+			}
+			p := &pair{server: refusing.URL, w: &worker{s: &server{sources: &login.Sources{},
+				cfg: Config{Log: slog.New(slog.DiscardHandler)}}}}
+			p.stopped(context.Background(), err, refusing.URL, "/repo")
+			st := p.status()
+			if st.State != c.state || (st.State == SignInRequired) != (len(st.Commands) == 1) || st.Reason == "" {
+				t.Fatalf("state %q (%s), commands %v", st.State, st.Reason, st.Commands)
+			}
+		})
+	}
+}
+
+// The store changes and only machine.json says so: a join for the new name must
+// read it, not use the source of the old one.
+func TestServeAJoinUsesTheStoreNowRecorded(t *testing.T) {
+	t.Parallel()
+	h, s := setup(t)
+	r := h.repo("app", origin("app"))
+	h.start()
+	h.arrives(s, r.event(), 10*time.Second)
+	h.state(r, s.url(), Delivering, 5*time.Second)
+	other := filepath.Join(h.cfgDir, "other.json")
+	b, _ := json.Marshal(login.Credential{Kind: "bearer", Token: "new-token"})
+	must(t, secret.File(other).Set(context.Background(), s.url(), string(b)))
+	must(t, login.Record(h.machine, s.url(), machine.Store{Kind: "file", File: other}))
+	time.Sleep(time.Second) // no join, so the new store is not yet used
+	r.git("remote", "set-url", "origin", origin("new-name"))
+	h.arrives(s, r.event(), 20*time.Second)
+	named := 0
+	for _, q := range s.requests() {
+		uri, _ := url.QueryUnescape(q.uri)
+		if uri == "/v1/events" || !strings.Contains(uri+q.body, owner+"/new-name") {
+			continue
+		}
+		named++
+		if q.token != "new-token" {
+			t.Fatalf("%s %s with %q", q.method, q.uri, q.token)
+		}
+	}
+	// Who am I, the registration and the token.
+	if named < 3 {
+		t.Fatalf("%d requests of a join: %+v", named, s.requests())
 	}
 }

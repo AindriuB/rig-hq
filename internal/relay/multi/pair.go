@@ -441,6 +441,10 @@ func (p *pair) stopped(ctx context.Context, err error, account, path string) end
 	case ce.Class == client.Unauthorized && !errors.Is(ce.Cause, oidcdev.ErrIssuerUnreachable) && !errors.Is(ce.Cause, context.DeadlineExceeded):
 		// The next attempt reads the login again.
 		s.drop(ctx, p.server, account)
+		if !needsSignIn(ce) {
+			p.set(Retrying, text)
+			break
+		}
 		command := "rig-relay login --server " + quote(p.server)
 		if strings.HasPrefix(account, "svc:") {
 			command = "rig-relay install --repo " + quote(path)
@@ -452,6 +456,24 @@ func (p *pair) stopped(ctx context.Context, err error, account, path string) end
 		p.set(Retrying, text)
 	}
 	return ended
+}
+
+// needsSignIn says whether only a new sign-in repairs an Unauthorized error.
+// The causes are those of join.classify, which join does not export; any other,
+// such as a store that cannot be read, is tried again.
+func needsSignIn(e *client.Error) bool {
+	// No cause: the server answered 401 and there was nothing to renew.
+	if e.Cause == nil {
+		return true
+	}
+	for _, cause := range []error{secret.ErrNotFound, login.ErrUnreadable, login.ErrUnknownKind,
+		oidcdev.ErrNoRefreshToken, oidcdev.ErrRefreshRejected, oidcdev.ErrLoginReplaced} {
+		if errors.Is(e.Cause, cause) {
+			return true
+		}
+	}
+	// A pasted token the server answered 401. login has no sentinel for this.
+	return e.Status == http.StatusUnauthorized && e.Cause.Error() == "a stored token cannot be refreshed"
 }
 
 // failed records when the pair last failed, for the status.

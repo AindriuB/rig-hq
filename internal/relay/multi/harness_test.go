@@ -66,7 +66,7 @@ exit 0
 const gitShim = `#!/bin/sh
 S="$(dirname "$0")"
 if [ -s "$S/hang" ] && printf '%s' "$*" | grep -qF -f "$S/hang"; then exec sleep 60; fi
-if [ -s "$S/fail" ] && printf '%s' "$*" | grep -qF -f "$S/fail"; then echo "fatal: broken" >&2; exit 128; fi
+if [ -s "$S/fail" ] && printf '%s' "$*" | grep -qF -f "$S/fail"; then echo >> "$S/failed"; echo "fatal: broken" >&2; exit 128; fi
 if [ -s "$S/once" ] && printf '%s' "$*" | grep -qF -f "$S/once" && mv "$S/once" "$S/onced" 2>/dev/null; then echo "fatal: once" >&2; exit 128; fi
 if [ -s "$S/hook" ] && printf '%s' "$*" | grep -qF -f "$S/hook" && mv "$S/hookrun" "$S/hookran" 2>/dev/null; then sh "$S/hookran"; fi
 exec REALGIT "$@"
