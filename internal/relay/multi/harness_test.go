@@ -37,6 +37,8 @@ for a in "$@"; do
   prev="$a"
 done
 [ -d "$REPO" ] || exit 2
+# The real rig runs git; a test that hangs git sets this.
+[ -f "$S/gitfirst" ] && git -C "$REPO" rev-parse --git-dir >/dev/null 2>&1
 D="$REPO/.git/fake"
 if [ -f "$REPO/.git" ]; then G=$(sed 's/^gitdir: //' "$REPO/.git"); D="${G%/worktrees/*}/fake"; fi
 if [ -f "$S/slow" ]; then
@@ -65,6 +67,7 @@ exit 0
 // one such run, or runs a script once before it.
 const gitShim = `#!/bin/sh
 S="$(dirname "$0")"
+if [ -f "$S/count" ]; then echo "$*" >> "$S/count"; fi
 if [ -s "$S/hang" ] && printf '%s' "$*" | grep -qF -f "$S/hang"; then exec sleep 60; fi
 if [ -s "$S/fail" ] && printf '%s' "$*" | grep -qF -f "$S/fail"; then echo >> "$S/failed"; echo "fatal: broken" >&2; exit 128; fi
 if [ -s "$S/once" ] && printf '%s' "$*" | grep -qF -f "$S/once" && mv "$S/once" "$S/onced" 2>/dev/null; then echo "fatal: once" >&2; exit 128; fi
@@ -211,6 +214,19 @@ func (h *harness) breakGit(how string, r *testRepo, args string) {
 		h.t.Cleanup(func() { _ = os.Remove(filepath.Join(shimDir, how)) })
 	}
 	write(h.t, filepath.Join(shimDir, how), pattern, 0o600)
+}
+
+// countGit starts a list of the git runs from now on; the function gives it. It
+// needs shimGit.
+func (h *harness) countGit() func() []string {
+	path := filepath.Join(shimDir, "count")
+	h.t.Cleanup(func() { _ = os.Remove(path) })
+	write(h.t, path, "", 0o600)
+	return func() []string {
+		b, err := os.ReadFile(path)
+		must(h.t, err)
+		return strings.FieldsFunc(string(b), func(r rune) bool { return r == '\n' })
+	}
 }
 
 // onGit runs script once, before the first git run on r that holds args. It

@@ -386,6 +386,11 @@ func (r Runner) rig(ctx context.Context, args ...string) (out []byte, at time.Ti
 }
 
 func (r Runner) run(ctx context.Context, name string, args ...string) ([]byte, error) {
+	return r.runEnv(ctx, nil, name, args...)
+}
+
+// runEnv is run with the environment env; nil is this process's.
+func (r Runner) runEnv(ctx context.Context, env []string, name string, args ...string) ([]byte, error) {
 	limit := r.Limit
 	if limit == 0 {
 		limit = defaultLimit
@@ -393,6 +398,7 @@ func (r Runner) run(ctx context.Context, name string, args ...string) ([]byte, e
 	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Env = env
 	cmd.WaitDelay = time.Second // as in Scan, so a child holding the pipes cannot outlast ctx
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
