@@ -659,7 +659,7 @@ func TestRevokeProofUnknownToken(t *testing.T) { // AC14
 		if len(e.deletes()) != 0 || e.recordID(id) != "tok-id-1" {
 			t.Error("a DELETE was sent or R was dropped")
 		}
-		p.run(t, "rerun", 0, func() (int, string, string) { return e.at(e.repo, "uninstall") })
+		p.run(t, "rerun", 1, func() (int, string, string) { return e.at(e.repo, "uninstall") })
 		p.check(t)
 		if !e.hq.revoked["tok-id-1"] {
 			t.Error("the rerun did not revoke")
