@@ -1218,11 +1218,14 @@ func uninstallRepo(ctx context.Context, c common, repo string, getenv func(strin
 	if named == "" {
 		named = getenv("RIGHQ_RELAY_SERVER")
 	}
-	if named != "" {
-		if n, err := relayconf.NormaliseServer(named); err == nil {
-			named = n
+	normal := func(s string) string {
+		if n, err := relayconf.NormaliseServer(s); err == nil {
+			return n
 		}
+		return s
 	}
+	// Entries and records are named by the normal form, however it was typed.
+	named, saved.Server = normal(named), normal(saved.Server)
 	// The servers of the repo, the one first that a saved token id belongs to.
 	var servers []string
 	add := func(s string) {
