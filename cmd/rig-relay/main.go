@@ -46,21 +46,22 @@ commands:
                          store a credential; --token reads one line from stdin
   logout [--server URL] [--config FILE] [--store keychain|file] [--store-file PATH]
                          delete the stored credential
-  install [--repo DIR] [--invite INVITE|-] [--remote NAME] [--team T] [--from-start] [--json]
-      [--interval D | --timer D] [--rig PATH] [--server URL]
-      [--config FILE] [--store keychain|file] [--store-file PATH]
-                         sign in, register DIR with a team, sync it and keep the relay running as a
-                         service (systemd user unit on Linux, LaunchAgent on macOS); --invite - reads
-                         the invite from stdin, as does RIGHQ_RELAY_INVITE=-. D is a duration such as
-                         30s or 5m; --timer D (at least 1m) runs one scan every D instead of a loop
-                         and cannot be combined with --interval
+  install [--repo DIR] [--scan DIR] [--invite INVITE|-] [--remote NAME] [--team T] [--from-start] [--json]
+      [--interval D] [--rig PATH] [--server URL] [--config FILE] [--store keychain|file] [--store-file PATH]
+                         set up the one service for this machine (a systemd user unit on Linux, a
+                         LaunchAgent on macOS) and add the repo: sign in, allow it, register it with a team, sync it.
+                         With no --repo, --invite, --remote, --team or --from-start it adds no repo.
+                         --invite - reads the invite from stdin, as does RIGHQ_RELAY_INVITE=-. --scan
+                         finds the repos under DIR that use rig. --interval is for all repos;
+                         D is a duration such as 30s or 5m
   status [--repo DIR] [--rig PATH] [--json] [--server URL]
       [--config FILE] [--store keychain|file] [--store-file PATH]
-                         show where onboarding stands; exit 0 ready, 3 approval required,
-                         4 sign-in required, 5 sync failed, 6 not visible, 7 not installed
-  uninstall --repo DIR [--server URL] [--config FILE] [--store keychain|file] [--store-file PATH]
-                         remove that service and revoke its service token; the checkpoint and
-                         the developer credential stay
+                         show every repo; with --repo, where that one stands: exit 0 ready,
+                         3 approval required, 4 sign-in required, 5 sync failed, 6 not visible,
+                         7 not installed
+  uninstall [--repo DIR] [--server URL] [--config FILE] [--store keychain|file] [--store-file PATH]
+                         with --repo: turn that repo off and revoke its service token; the service,
+                         the checkpoint and the developer credential stay. Without: remove the service
   allow PATTERN --server URL --team T [--remove] [--config FILE]
                          let repos that match PATTERN (host/owner/name or host/owner/*) be sent to URL
   deny PATTERN [--remove] [--config FILE]
@@ -349,6 +350,9 @@ func runCmd(ctx context.Context, args []string, getenv func(string) string, stde
 		fmt.Fprintf(stderr, "rig-relay: %v\n", err)
 		return 1
 	}
+	if !loginServer(&c, getenv, stderr) {
+		return 2
+	}
 	cfg, code := loadConf(c, relayconf.Overrides{Rig: *rigBin, Interval: *interval, Environment: *environment}, getenv, stderr)
 	if code != 0 {
 		return code
@@ -408,6 +412,10 @@ type relayRun struct {
 	failFast      bool // give up at the first retry instead of backing off
 	log           *slog.Logger
 	stderr        io.Writer
+	// locked says the caller holds the clone's lock. gate is asked before each
+	// request; nil sends as asked.
+	locked bool
+	gate   func(context.Context) (string, error)
 }
 
 // runRelay holds the clone's lock and runs the loop; it returns run's exit code.
@@ -426,30 +434,47 @@ func runRelay(ctx context.Context, p relayRun) int {
 	if err != nil {
 		return fail("%v", err)
 	}
-	unlock, err := dir.Lock()
-	if errors.Is(err, state.ErrLocked) {
-		return fail("another relay is running for this clone")
-	}
-	if err != nil {
-		return fail("lock: %v", err)
-	}
-	// The lock is the open file the closure holds: if nothing references the
-	// closure the file is finalised and the lock silently released. Keep it
-	// reachable for the whole run.
-	defer func() {
-		if err := unlock(); err != nil {
-			log.Error("release lock", "err", err)
+	if !p.locked {
+		unlock, err := dir.Lock()
+		if errors.Is(err, state.ErrLocked) {
+			return fail("another relay is running for this clone")
 		}
-	}()
+		if err != nil {
+			return fail("lock: %v", err)
+		}
+		// The lock is the open file the closure holds: if nothing references the
+		// closure the file is finalised and the lock silently released. Keep it
+		// reachable for the whole run.
+		defer func() {
+			if err := unlock(); err != nil {
+				log.Error("release lock", "err", err)
+			}
+		}()
+	}
 	cloneID, err := dir.CloneID()
 	if err != nil {
 		return fail("%v", err)
 	}
 	runner.Remote = p.remote
+	// The remote install recorded for this server, else one an older relay saved.
+	var unread error // why machine.json could not say
+	if runner.Remote == "" && p.cfgPath != "" {
+		f, err := machine.Load(filepath.Join(filepath.Dir(p.cfgPath), "machine.json"))
+		if err != nil {
+			unread = err
+		} else {
+			rec, _ := recordOf(f, common, cfg.Server)
+			runner.Remote = rec.Remote
+		}
+	}
 	if runner.Remote == "" && p.cfgPath != "" {
 		if s, err := relayconf.ReadSaved(p.cfgPath, ""); err == nil {
 			runner.Remote = s.Clones[cloneID].Remote
 		}
+	}
+	// It may hold the chosen remote, which never falls back to another.
+	if runner.Remote == "" && unread != nil {
+		return fail("the remote chosen for this repo cannot be read: %v; repair the file or give --remote", unread)
 	}
 	repoKey, err := runner.RepoKey(ctx)
 	if err != nil {
@@ -458,7 +483,7 @@ func runRelay(ctx context.Context, p relayRun) int {
 	retried := false
 	loop, err := multi.NewLoop(ctx, multi.LoopSpec{
 		Runner: runner, CommonDir: common, State: dir, CloneID: cloneID, RepoKey: repoKey, Server: cfg.Server,
-		Tokens: p.tokens, Environment: cfg.Environment, MaxEvents: cfg.MaxEvents, MaxBytes: cfg.MaxBytes,
+		Tokens: p.tokens, Gate: p.gate, Environment: cfg.Environment, MaxEvents: cfg.MaxEvents, MaxBytes: cfg.MaxBytes,
 		Interval: cfg.Interval, CheckEvery: workflowCheckEvery, UserAgent: "rig-relay/" + version,
 		Once: p.once, FromStart: p.fromStart, WorkflowChecks: p.watchWorkflow, ReviewHeads: p.watchHeads, Log: log,
 	})
@@ -526,6 +551,9 @@ func loginCmd(ctx context.Context, args []string, getenv func(string) string, st
 		return usageErr("give exactly one of --token or --device")
 	case *device && (*issuer == "" || *clientID == ""):
 		return usageErr("--device needs --issuer and --client-id")
+	}
+	if !loginServer(&c, getenv, stderr) {
+		return 2
 	}
 	cfg, code := loadConf(c, relayconf.Overrides{}, getenv, stderr)
 	if code != 0 {
@@ -607,6 +635,9 @@ func logoutCmd(ctx context.Context, args []string, getenv func(string) string, s
 	}
 	if fs.NArg() > 0 {
 		fmt.Fprintln(stderr, "rig-relay: logout: unexpected argument")
+		return 2
+	}
+	if !loginServer(&c, getenv, stderr) {
 		return 2
 	}
 	cfg, code := loadConf(c, relayconf.Overrides{}, getenv, stderr)

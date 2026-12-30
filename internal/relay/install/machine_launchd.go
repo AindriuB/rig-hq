@@ -2,6 +2,7 @@ package install
 
 import (
 	"context"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"os"
@@ -178,4 +179,23 @@ func (launchd) RemoveMachine(_ context.Context, env Env) error {
 		return err
 	}
 	return removeServiceFile(plistPath(h, machineID), env)
+}
+
+func (launchd) InstalledMachine(env Env) (MachineSpec, bool) {
+	h, err := home(env)
+	if err != nil {
+		return MachineSpec{}, false
+	}
+	data, err := os.ReadFile(plistPath(h, machineID))
+	if err != nil {
+		return MachineSpec{}, false
+	}
+	// ProgramArguments is the only array of the plist.
+	var doc struct {
+		Args []string `xml:"dict>array>string"`
+	}
+	if err := xml.Unmarshal(data, &doc); err != nil {
+		return MachineSpec{}, false
+	}
+	return specFromArgs(doc.Args)
 }

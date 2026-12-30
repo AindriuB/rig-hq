@@ -42,6 +42,19 @@ func (s MachineSpec) check() error {
 	return nil
 }
 
+// specFromArgs reads back what MachineArgs wrote.
+func specFromArgs(args []string) (s MachineSpec, ok bool) {
+	for i := 0; i+1 < len(args); i++ {
+		switch args[i] {
+		case "--rig":
+			s.Rig = args[i+1]
+		case "--interval":
+			s.Interval = args[i+1]
+		}
+	}
+	return s, s.Rig != "" && s.Interval != ""
+}
+
 // Services acts on one user service by its launchd label or systemd unit name,
 // whoever wrote its file.
 type Services interface {
@@ -63,6 +76,8 @@ type Machine interface {
 	StopMachine(ctx context.Context, env Env) error
 	DisableMachine(ctx context.Context, env Env) error
 	StatusMachine(ctx context.Context, env Env) (Status, error)
+	// InstalledMachine is what the written service file says, or false.
+	InstalledMachine(env Env) (MachineSpec, bool)
 	// RemoveMachine deletes the service file only; disable the service first.
 	RemoveMachine(ctx context.Context, env Env) error
 }

@@ -3,27 +3,37 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/AindriuB/rig-hq/internal/relay/client"
 	"github.com/AindriuB/rig-hq/internal/relay/install"
+	"github.com/AindriuB/rig-hq/internal/relay/join"
+	"github.com/AindriuB/rig-hq/internal/relay/login"
+	"github.com/AindriuB/rig-hq/internal/relay/machine"
 	"github.com/AindriuB/rig-hq/internal/relay/oidcdev"
 	"github.com/AindriuB/rig-hq/internal/relay/onboard"
 	"github.com/AindriuB/rig-hq/internal/relay/relayconf"
+	"github.com/AindriuB/rig-hq/internal/relay/repos"
 	"github.com/AindriuB/rig-hq/internal/relay/secret"
 	"github.com/AindriuB/rig-hq/internal/relay/source"
 	"github.com/AindriuB/rig-hq/internal/relay/state"
@@ -67,14 +77,7 @@ func updateClone(cfgPath, cloneID string, set func(*relayconf.Clone)) error {
 	})
 }
 
-func contains(list []string, s string) bool {
-	for _, x := range list {
-		if x == s {
-			return true
-		}
-	}
-	return false
-}
+func contains(list []string, s string) bool { return slices.Contains(list, s) }
 
 func apiStatus(err error) (int, string) {
 	var ae *onboard.APIError
@@ -181,44 +184,6 @@ func wantsJSON(args []string) bool {
 	return false
 }
 
-// servicePath is the path the clone's service is keyed by. The record's path
-// names it; install alone (moveFallback) drops a record path that is gone. A
-// record path now in another clone (other) is never used: the top level
-// serves. With no record, it is the main working tree. repo stays the path for
-// git and rig commands.
-func servicePath(ctx context.Context, repo, common string, rec relayconf.Clone, moveFallback bool) (path string, other bool) {
-	if rec.Path != "" {
-		if c, err := (source.Runner{Repo: rec.Path}).CommonDir(ctx); err == nil {
-			if sameFile(c, common) {
-				return rec.Path, false
-			}
-			other = true
-		} else if !moveFallback {
-			return rec.Path, false
-		}
-	}
-	if out, err := exec.CommandContext(ctx, "git", "-C", repo, "worktree", "list", "--porcelain").Output(); err == nil {
-		// The first entry is the main working tree; a bare main has none, so repo's own top level serves.
-		// A submodule or --separate-git-dir clone lists its git dir there, which is no work tree.
-		lines := strings.Split(string(out), "\n")
-		if len(lines) > 1 && strings.HasPrefix(lines[0], "worktree ") && lines[1] != "bare" {
-			first := strings.TrimPrefix(lines[0], "worktree ")
-			top, terr := exec.CommandContext(ctx, "git", "-C", first, "rev-parse", "--show-toplevel").Output()
-			if terr == nil && sameFile(strings.TrimSpace(string(top)), first) {
-				if p, err := install.CanonicalRepo(first); err == nil {
-					return p, other
-				}
-			}
-		}
-	}
-	if out, err := exec.CommandContext(ctx, "git", "-C", repo, "rev-parse", "--show-toplevel").Output(); err == nil {
-		if p, err := install.CanonicalRepo(strings.TrimSpace(string(out))); err == nil {
-			return p, other
-		}
-	}
-	return repo, other
-}
-
 // revokeOwn deletes a service token with itself. A token may always delete
 // itself, so its 404 means the token is gone: a success.
 func revokeOwn(ctx context.Context, server, tok, id string) error {
@@ -227,54 +192,6 @@ func revokeOwn(ctx context.Context, server, tok, id string) error {
 		return nil
 	}
 	return err
-}
-
-// removeOldServices stops and removes the services this clone had before the
-// service path was recorded: keyed by a linked worktree or by repo itself, and
-// named by no saved record. A path now in another clone is left alone, as is
-// everything when saved is nil (the records could not be read).
-func removeOldServices(ctx context.Context, plat install.Platform, repo, common, svc string, saved *relayconf.Saved, env install.Env) error {
-	ctrl, ok := plat.(install.Controller)
-	if !ok || saved == nil {
-		return nil
-	}
-	seen := map[string]bool{svc: true}
-	var paths []string
-	add := func(p string) {
-		if a, err := install.AbsRepo(p); err == nil && !seen[a] {
-			seen[a] = true
-			paths = append(paths, a)
-		}
-	}
-	if out, err := exec.CommandContext(ctx, "git", "-C", repo, "worktree", "list", "--porcelain").Output(); err == nil {
-		for _, l := range strings.Split(string(out), "\n") {
-			if p, ok := strings.CutPrefix(l, "worktree "); ok {
-				add(p)
-			}
-		}
-	}
-	add(repo)
-	var errs []error
-	for _, p := range paths {
-		named := false
-		for _, r := range saved.Clones {
-			named = named || r.Path == p || r.ServiceID == install.ID(p)
-		}
-		if named {
-			continue
-		}
-		if c, err := (source.Runner{Repo: p}).CommonDir(ctx); err == nil && !sameFile(c, common) {
-			continue
-		}
-		s, err := ctrl.Status(ctx, p, env)
-		if err == nil && s.Installed {
-			err = plat.Uninstall(ctx, p, env)
-		}
-		if err != nil {
-			errs = append(errs, fmt.Errorf("remove the old service at %s: %w", p, err))
-		}
-	}
-	return errors.Join(errs...)
 }
 
 func sameFile(a, b string) bool {
@@ -305,17 +222,6 @@ func localEvents(ctx context.Context, r source.Runner, cursor string, fromStart 
 	return n, err
 }
 
-func serviceFacts(ctx context.Context, plat install.Platform, repo string, env install.Env, f *onboard.Facts) error {
-	if ctrl, ok := plat.(install.Controller); ok {
-		s, err := ctrl.Status(ctx, repo, env)
-		if err != nil {
-			return err
-		}
-		f.ServiceInstalled, f.ServiceRunning = s.Installed, s.Running
-	}
-	return nil
-}
-
 // devCredential reads the developer credential and says how it stands before HQ
 // is asked. A store error other than "absent" is returned.
 func devCredential(ctx context.Context, st secret.Store, server string, now time.Time) (credential, onboard.CredState, error) {
@@ -334,16 +240,276 @@ func devCredential(ctx context.Context, st secret.Store, server string, now time
 	return cred, onboard.CredOK, nil
 }
 
+// installLockWait is how long install and uninstall wait for a running service
+// to let go of a repo; tests shorten it.
+var installLockWait = 20 * time.Second
+
+// serverFor fills c.server from machine.json when neither a flag nor the
+// variable names one: the server of the repo's record, else, when the config
+// file names none, the only server machine.json knows.
+func serverFor(c *common, getenv func(string) string, f machine.File, gitDir string) {
+	if c.server != "" || getenv("RIGHQ_RELAY_SERVER") != "" {
+		return
+	}
+	only := func(servers []string) bool {
+		slices.Sort(servers)
+		if servers = slices.Compact(servers); len(servers) != 1 {
+			return false
+		}
+		c.server = servers[0]
+		return true
+	}
+	var recorded []string
+	for _, r := range f.Repos {
+		if gitDir != "" && filepath.Clean(r.CommonDir) == gitDir {
+			recorded = append(recorded, r.Server)
+		}
+	}
+	if only(recorded) {
+		return
+	}
+	if path, err := configPath(*c); err == nil && path != "" {
+		if saved, err := relayconf.ReadSaved(path, ""); err == nil && saved.Server != "" {
+			return
+		}
+	}
+	only(knownServers(f))
+}
+
+// knownServers are the servers machine.json has a login store or an allow rule
+// for, not sorted and with repeats.
+func knownServers(f machine.File) []string {
+	all := slices.Collect(maps.Keys(f.Stores))
+	for _, r := range f.Rules {
+		if r.Action == machine.ActionAllow {
+			all = append(all, r.Server)
+		}
+	}
+	return all
+}
+
+// loginServer fills c.server for run, login and logout when no flag, variable
+// or config file names one: the only server machine.json knows, with the login
+// store recorded for it. With several it says so and returns false; with none,
+// loadConf's message stands.
+func loginServer(c *common, getenv func(string) string, stderr io.Writer) bool {
+	if c.server != "" || getenv("RIGHQ_RELAY_SERVER") != "" {
+		return true
+	}
+	cfgPath, err := configPath(*c)
+	if err != nil || cfgPath == "" {
+		return true
+	}
+	if saved, err := relayconf.ReadSaved(cfgPath, ""); err != nil || saved.Server != "" {
+		return true
+	}
+	mpath, err := machinePath(*c)
+	if err != nil {
+		return true
+	}
+	f, err := machine.Load(mpath)
+	if err != nil {
+		return true
+	}
+	servers := knownServers(f)
+	slices.Sort(servers)
+	switch servers = slices.Compact(servers); len(servers) {
+	case 0:
+	case 1:
+		c.server = servers[0]
+		// The login is in the store recorded with the server, unless one is set.
+		if !namesStore(cfgPath) {
+			recorded := relayconf.Config{Server: c.server}
+			machineStore(&recorded, *c, getenv, f)
+			if recorded.Store != "" {
+				c.store, c.storeFile = recorded.Store, recorded.StoreFile
+			}
+		}
+	default:
+		fmt.Fprintf(stderr, "rig-relay: server: not set, and several are known; give --server with one of: %s\n", strings.Join(servers, ", "))
+		return false
+	}
+	return true
+}
+
+// namesStore reports whether config.json names a login store.
+func namesStore(path string) bool {
+	var f struct{ Store, StoreFile *string }
+	b, err := os.ReadFile(path)
+	return err == nil && json.Unmarshal(b, &f) == nil && (f.Store != nil || f.StoreFile != nil)
+}
+
+// machineStore uses the login store machine.json records for the server, as the
+// service does, unless a flag or variable names one.
+func machineStore(cfg *relayconf.Config, c common, getenv func(string) string, f machine.File) {
+	if c.store != "" || c.storeFile != "" || getenv("RIGHQ_RELAY_STORE") != "" || getenv("RIGHQ_RELAY_STORE_FILE") != "" {
+		return
+	}
+	if m, ok := f.Stores[cfg.Server]; ok {
+		cfg.Store, cfg.StoreFile = m.Kind, m.File
+	}
+}
+
+// recordOf is the last record of the git directory and server, as the decision
+// reads them.
+func recordOf(f machine.File, gitDir, server string) (machine.Repo, bool) {
+	for i := len(f.Repos) - 1; i >= 0; i-- {
+		if r := f.Repos[i]; r.Server == server && filepath.Clean(r.CommonDir) == gitDir {
+			return r, true
+		}
+	}
+	return machine.Repo{}, false
+}
+
+// setRecord changes the record of the git directory and server, making one that
+// is off if there is none.
+func setRecord(f *machine.File, gitDir, server string, change func(*machine.Repo)) {
+	i := len(f.Repos) - 1
+	for i >= 0 && !(f.Repos[i].Server == server && filepath.Clean(f.Repos[i].CommonDir) == gitDir) {
+		i--
+	}
+	if i < 0 {
+		f.Repos = append(f.Repos, machine.Repo{CommonDir: gitDir, Server: server, Move: "moved"})
+		i = len(f.Repos) - 1
+	}
+	change(&f.Repos[i])
+}
+
+// tokenAccount is the record's entry for a repo token, or "".
+func tokenAccount(r machine.Repo) string {
+	if strings.HasPrefix(r.Account, "svc:") {
+		return r.Account
+	}
+	return ""
+}
+
+func machineRemotes(in []source.Remote) []machine.Remote {
+	out := make([]machine.Remote, len(in))
+	for i, r := range in {
+		out[i] = machine.Remote(r)
+	}
+	return out
+}
+
+// unrecorded is f without the records of the git directory and server, for a
+// question about the rules alone.
+func unrecorded(f machine.File, gitDir, server string) machine.File {
+	f.Repos = slices.DeleteFunc(slices.Clone(f.Repos), func(r machine.Repo) bool {
+		return r.Server == server && filepath.Clean(r.CommonDir) == gitDir
+	})
+	return f
+}
+
+// denyRule is the pattern of the first deny rule that covers key.
+func denyRule(f machine.File, key string) string {
+	for _, r := range f.Rules {
+		if r.Action != machine.ActionDeny {
+			continue
+		}
+		one := machine.File{V: f.V, Rules: []machine.Rule{r}}
+		if d, err := one.Decide("", "", []machine.Remote{{Keys: []string{key}}}); err == nil && d.Why == machine.Denied {
+			return r.Match
+		}
+	}
+	return ""
+}
+
+func deniedReason(f machine.File, d machine.Decision, path string) string {
+	return fmt.Sprintf("%s by the rule %q in %s", d.Reason(), denyRule(f, d.Key), path)
+}
+
+// unrulable is the first remote with a key that no rule for one repo can name.
+func unrulable(remotes []machine.Remote) (name, key string, ok bool) {
+	for _, r := range remotes {
+		for _, k := range r.Keys {
+			if machine.Commands(k, "", "") == nil {
+				return r.Name, k, true
+			}
+		}
+	}
+	return "", "", false
+}
+
+// heldReport prints a repo the rules hold as not installed, with why and what
+// would settle it, and returns its exit code.
+func heldReport(f onboard.Facts, reason string, commands []string, asJSON bool, stdout io.Writer) int {
+	r := onboard.NewReport(f)
+	r.State, r.Error, r.NextAction = onboard.StateNotInstalled, reason, commands
+	printReport(stdout, r, asJSON)
+	return onboard.ExitNotInstalled
+}
+
+// lockPair takes the lock of the pair, waiting for a running service that has
+// been told to let go.
+func lockPair(ctx context.Context, dir *state.Dir) (func() error, error) {
+	end := time.Now().Add(installLockWait)
+	for {
+		unlock, err := dir.Lock()
+		if !errors.Is(err, state.ErrLocked) || time.Now().After(end) {
+			return unlock, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+// installer is what one run of install uses.
+type installer struct {
+	c              common
+	cfg            relayconf.Config
+	cfgPath        string
+	machine        string // machine.json
+	getenv         func(string) string
+	stdin          *bufio.Reader
+	stdout, stderr io.Writer
+	text           io.Writer // stderr with --json, else stdout
+	asJSON         bool
+	log            *slog.Logger
+	svc            install.Machine
+	spec           install.MachineSpec
+	noServer       bool // no server is known: cfg.Server is a stand-in
+}
+
+func (in *installer) usageErr(format string, a ...any) int {
+	return in.exit(2, "install: "+format, a...)
+}
+
+func (in *installer) fail(format string, a ...any) int { return in.exit(1, format, a...) }
+
+func (in *installer) exit(code int, format string, a ...any) int {
+	msg := fmt.Sprintf(format, a...)
+	fmt.Fprintf(in.stderr, "rig-relay: %s\n", msg)
+	if in.asJSON {
+		errorReport(in.stdout, code, msg)
+	}
+	return code
+}
+
+func (in *installer) env() install.Env {
+	return install.Env{Getenv: in.getenv, Stdout: in.text, Stderr: in.stderr, LingerDir: lingerDir}
+}
+
+// repoFlags are what install was told about the repo.
+type repoFlags struct {
+	repo, invite, remote, team string
+	environment                string // pinned by a flag or variable
+	fromStart                  bool
+}
+
 func installCmd(ctx context.Context, args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) int {
 	var perr bytes.Buffer
 	fs := newFlags("install", &perr)
 	var c common
 	c.register(fs)
-	repo := fs.String("repo", ".", "the clone to relay")
+	repo := fs.String("repo", ".", "the clone to add")
+	scan := fs.String("scan", "", "find the repos under DIR that use rig")
 	rigBin := fs.String("rig", "", "path to the rig binary")
-	interval := fs.String("interval", "", "time between scans (loop mode)")
+	interval := fs.String("interval", "", "time between scans, for every repo")
 	environment := fs.String("environment", "", "label for this machine (default: short hostname)")
-	timer := fs.String("timer", "", "run once every D with a timer instead of a loop")
+	fs.String("timer", "", "removed: one service sends every repo")
 	inviteFlag := fs.String("invite", "", "an invite; - reads it from stdin")
 	remoteFlag := fs.String("remote", "", "git remote for the repo key")
 	teamFlag := fs.String("team", "", "team to register the repo with")
@@ -352,223 +518,356 @@ func installCmd(ctx context.Context, args []string, getenv func(string) string, 
 	if err := fs.Parse(args); err != nil {
 		return echoBuffered(stdout, stderr, &perr, 2, wantsJSON(args))
 	}
-	usageErr := func(format string, a ...any) int {
-		msg := fmt.Sprintf("install: "+format, a...)
-		fmt.Fprintf(stderr, "rig-relay: %s\n", msg)
-		if *asJSON {
-			errorReport(stdout, 2, msg)
-		}
-		return 2
-	}
-	fail := func(format string, a ...any) int {
-		msg := fmt.Sprintf(format, a...)
-		fmt.Fprintf(stderr, "rig-relay: %s\n", msg)
-		if *asJSON {
-			errorReport(stdout, 1, msg)
-		}
-		return 1
+	set := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	in := &installer{getenv: getenv, stdin: bufio.NewReader(io.LimitReader(stdin, 1<<20)), stdout: stdout, stderr: stderr,
+		text: stdout, asJSON: *asJSON, log: slog.New(slog.NewTextHandler(stderr, nil))}
+	if *asJSON { // stdout carries exactly one JSON document
+		in.text = stderr
 	}
 	switch {
+	case set["timer"]:
+		return in.usageErr("--timer is gone: one service sends every repo; --interval sets the time between scans for all of them")
 	case fs.NArg() > 0:
-		return usageErr("unexpected argument")
+		return in.usageErr("unexpected argument")
 	case *repo == "":
-		return usageErr("--repo must not be empty")
-	case *timer != "" && *interval != "":
-		return usageErr("give --timer or --interval, not both")
+		return in.usageErr("--repo must not be empty")
 	}
-	var timerD time.Duration
-	if *timer != "" {
-		d, err := time.ParseDuration(*timer)
-		if err != nil {
-			return usageErr("--timer: %v", err)
-		}
-		if d < time.Minute {
-			return usageErr("--timer must be at least 1m")
-		}
-		timerD = d
-	}
-	plat, err := install.For(installGOOS)
-	if err != nil {
-		return fail("%v", err)
-	}
-	absRepo, err := install.CanonicalRepo(*repo)
-	if err != nil {
-		return fail("install: --repo: %v", err)
-	}
-
 	invite := *inviteFlag
 	if invite == "" {
 		invite = getenv("RIGHQ_RELAY_INVITE")
 	}
+	// With none of these, install sets up the service and adds no repo.
+	withRepo := set["repo"] || set["remote"] || set["team"] || set["from-start"] || invite != ""
+	plat, err := install.For(installGOOS)
+	if err != nil {
+		return in.fail("%v", err)
+	}
+	var ok bool
+	if in.svc, ok = plat.(install.Machine); !ok {
+		return in.fail("install is not supported on %s", installGOOS)
+	}
+	var absRepo, common string
+	if withRepo {
+		if absRepo, err = install.CanonicalRepo(*repo); err != nil {
+			return in.fail("install: --repo: %v", err)
+		}
+	}
+
 	var inviteCode string
 	if invite != "" {
 		if invite == "-" {
-			line, err := bufio.NewReader(io.LimitReader(stdin, 1<<20)).ReadString('\n')
+			line, err := in.stdin.ReadString('\n')
 			if err != nil && err != io.EOF {
-				return fail("install: read invite: %v", err)
+				return in.fail("install: read invite: %v", err)
 			}
 			if invite = strings.TrimSpace(line); invite == "" {
-				return usageErr("no invite on stdin")
+				return in.usageErr("no invite on stdin")
 			}
 		}
 		server, code, err := onboard.ParseInvite(invite)
 		if err != nil {
-			return usageErr("%v", err)
+			return in.usageErr("%v", err)
 		}
 		c.server, inviteCode = server, code
 	}
 
+	if in.cfgPath, err = configPath(c); err != nil {
+		return in.fail("install: --config: %v", err)
+	}
+	if in.cfgPath == "" {
+		return in.fail("install: no config file location; give --config")
+	}
+	if in.machine, err = machinePath(c); err != nil {
+		return in.fail("install: %v", err)
+	}
+	mf, err := machine.Load(in.machine)
+	if err != nil {
+		return in.fail("install: %v", err)
+	}
+	if withRepo {
+		if common, err = (source.Runner{Repo: absRepo}).CommonDir(ctx); err != nil {
+			return in.fail("install: %v", err)
+		}
+	}
+	serverFor(&c, getenv, mf, common)
+	if !withRepo && c.server == "" {
+		// The service takes each repo's server from the rules; loadConf needs one.
+		if saved, err := relayconf.ReadSaved(in.cfgPath, ""); getenv("RIGHQ_RELAY_SERVER") == "" && (err != nil || saved.Server == "") {
+			c.server, in.noServer = "http://localhost", true
+		}
+	}
 	var lerr bytes.Buffer
-	cfg, code := loadConf(c, relayconf.Overrides{Rig: *rigBin, Interval: *interval, Environment: *environment}, getenv, &lerr)
+	o := relayconf.Overrides{Rig: *rigBin, Interval: *interval, Environment: *environment}
+	in.keepService(&o)
+	cfg, code := loadConf(c, o, getenv, &lerr)
 	if code != 0 {
 		return echoBuffered(stdout, stderr, &lerr, code, *asJSON)
 	}
-	// stdout carries exactly one JSON document, so everything else moves to stderr.
-	text := stdout
-	if *asJSON {
-		text = stderr
-	}
+	machineStore(&cfg, c, getenv, mf)
+	in.c, in.cfg = c, cfg
 	if cfg.EnvironmentSource == "none" {
-		fmt.Fprintln(text, "environment: none")
+		fmt.Fprintln(in.text, "environment: none")
 	} else {
 		from := map[string]string{"flag": "flag", "env": "RIGHQ_RELAY_ENVIRONMENT", "config": "config", "hostname": "hostname"}[cfg.EnvironmentSource]
-		fmt.Fprintf(text, "environment: %s (from %s)\n", cfg.Environment, from)
+		fmt.Fprintf(in.text, "environment: %s (from %s)\n", cfg.Environment, from)
 	}
-	st, err := openStore(cfg)
-	if err != nil {
-		if cfg.Store != "file" {
-			return fail("install: open credential store: %v; use --store file", err)
-		}
-		return fail("install: open credential store: %v", err)
-	}
-	// The unit carries the resolved configuration as explicit flags, so it never
-	// depends on this shell's environment or XDG directories.
+
+	// The service carries the resolved settings, so it never depends on this
+	// shell's environment or XDG directories.
 	var rigPath string
-	if *rigBin != "" {
-		rigPath, err = filepath.Abs(*rigBin)
-		if err != nil {
-			return fail("install: --rig: %v", err)
+	if o.Rig != "" { // the flag, or the installed service's
+		if rigPath, err = filepath.Abs(o.Rig); err != nil {
+			return in.fail("install: --rig: %v", err)
 		}
 	} else if rigPath, err = exec.LookPath(cfg.Rig); err != nil {
-		return fail("rig not found in PATH; pass --rig")
+		return in.fail("rig not found in PATH; pass --rig")
 	} else if rigPath, err = filepath.Abs(rigPath); err != nil {
-		return fail("install: %v", err)
+		return in.fail("install: %v", err)
 	}
 	self, err := os.Executable()
 	if err == nil {
 		self, err = filepath.EvalSymlinks(self)
 	}
 	if err != nil {
-		return fail("install: locate rig-relay: %v", err)
+		return in.fail("install: locate rig-relay: %v", err)
 	}
-	cfgPath, err := configPath(c)
-	if err != nil {
-		return fail("install: --config: %v", err)
+	// It is recorded and sent with every event.
+	if err := install.CheckPath(cfg.Environment); err != nil {
+		return in.fail("install: --environment: %v", err)
 	}
-	if cfgPath == "" {
-		return fail("install: no config file location; give --config")
-	}
+	in.spec = install.MachineSpec{RigRelay: self, Rig: rigPath, Config: in.cfgPath, Interval: cfg.Interval.String(), Path: getenv("PATH")}
 
-	// Step 1: the repo key.
-	runner := source.Runner{Repo: absRepo, Stderr: stderr}
-	common, err := runner.CommonDir(ctx)
+	if *scan != "" {
+		if err := in.scan(ctx, *scan); err != nil {
+			return in.fail("install: --scan: %v", err)
+		}
+	}
+	if !withRepo {
+		return in.serviceOnly(ctx)
+	}
+	return in.addRepo(ctx, common, repoFlags{
+		repo: absRepo, invite: inviteCode, remote: *remoteFlag, team: *teamFlag,
+		environment: pinnedEnvironment(cfg), fromStart: *fromStart,
+	})
+}
+
+// keepService fills o with the rig and interval of the installed service, for
+// each that no flag, variable or config names: they are every repo's.
+func (in *installer) keepService(o *relayconf.Overrides) {
+	old, ok := in.svc.InstalledMachine(in.env())
+	if !ok {
+		return
+	}
+	var file struct{ Rig, Interval *string }
+	if b, err := os.ReadFile(in.cfgPath); err == nil {
+		_ = json.Unmarshal(b, &file) // loadConf reports a bad file
+	}
+	if o.Rig == "" && in.getenv("RIGHQ_RELAY_RIG") == "" && file.Rig == nil {
+		if _, err := exec.LookPath(old.Rig); err == nil {
+			o.Rig = old.Rig
+		}
+	}
+	if o.Interval == "" && in.getenv("RIGHQ_RELAY_INTERVAL") == "" && file.Interval == nil {
+		o.Interval = old.Interval
+	}
+}
+
+// serviceOnly sets up and starts the service and adds no repo.
+func (in *installer) serviceOnly(ctx context.Context) int {
+	if err := in.svc.InstallMachine(ctx, in.spec, in.env()); err != nil {
+		return in.fail("install: %v", err)
+	}
+	const next = "rig relay install --repo DIR"
+	if !in.asJSON {
+		fmt.Fprintf(in.stdout, "no repo was added; add one with: %s\n", next)
+		return 0
+	}
+	s, _ := in.svc.StatusMachine(ctx, in.env()) // just installed
+	printReport(in.stdout, onboard.Report{State: onboard.StateReady, Credential: onboard.Credential{State: "unknown"},
+		Service: onboard.ServiceState{Installed: true, Running: s.Running}, NextAction: []string{next}}, true)
+	return 0
+}
+
+// scan records the repos under root that use rig, and says which the rules let
+// the service send.
+func (in *installer) scan(ctx context.Context, root string) error {
+	home, err := os.UserHomeDir()
 	if err != nil {
-		return fail("install: %v", err)
+		return err
 	}
-	dir, err := state.Open(common, cfg.Server)
+	found, err := repos.Scan(ctx, root, filepath.Join(home, ".rig", "repos"))
+	if err != nil && len(found) == 0 {
+		return err
+	}
 	if err != nil {
-		return fail("install: %v", err)
+		fmt.Fprintf(in.stderr, "rig-relay: install: --scan: %v\n", err)
 	}
-	cloneID, err := dir.CloneID()
+	f, err := machine.Load(in.machine)
 	if err != nil {
-		return fail("install: %v", err)
+		return err
 	}
-	saved, err := relayconf.ReadSaved(cfgPath, "")
+	for _, r := range found {
+		path, err := repos.PathFor(ctx, r.CommonDir, "")
+		if err != nil {
+			fmt.Fprintf(in.text, "held: %s: %v\n", r.CommonDir, err)
+			continue
+		}
+		remotes, err := source.Runner{Repo: path}.Remotes(ctx)
+		if err != nil {
+			fmt.Fprintf(in.text, "held: %s: %v\n", path, err)
+			continue
+		}
+		allowed, err := f.Servers(r.CommonDir, machineRemotes(remotes))
+		if err != nil {
+			return err
+		}
+		switch {
+		case r.Temporary:
+			fmt.Fprintf(in.text, "held: %s: a temporary repo is added only with: rig relay install --repo %s\n", path, shellQuote(path))
+		case len(allowed) == 0:
+			d, err := f.Decide(r.CommonDir, "", machineRemotes(remotes))
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(in.text, "held: %s: %s\n", path, d.Reason())
+			if d.Why == machine.NoRule {
+				server := in.cfg.Server
+				if in.noServer {
+					server = ""
+				}
+				for _, cmd := range machine.Commands(d.Key, server, "") {
+					fmt.Fprintf(in.text, "next: %s\n", cmd)
+				}
+			}
+		default:
+			for _, a := range allowed {
+				fmt.Fprintf(in.text, "found: %s: the service sends it to %s\n", path, a.Server)
+			}
+		}
+	}
+	return nil
+}
+
+// addRepo adds one repo: sign in, rules, join, one sync, then the service.
+func (in *installer) addRepo(ctx context.Context, common string, fl repoFlags) int {
+	cfg, server, absRepo := in.cfg, in.cfg.Server, fl.repo
+	st, err := openStore(cfg)
 	if err != nil {
-		return fail("install: %v", err)
+		if cfg.Store != "file" {
+			return in.fail("install: open credential store: %v; use --store file", err)
+		}
+		return in.fail("install: open credential store: %v", err)
 	}
-	rec := saved.Clones[cloneID]
-	svc, otherClone := servicePath(ctx, absRepo, common, rec, true)
-	explicit := *remoteFlag
-	if explicit == "" {
-		explicit = rec.Remote
+	mf, err := machine.Load(in.machine)
+	if err != nil {
+		return in.fail("install: %v", err)
 	}
+	saved, err := relayconf.ReadSaved(in.cfgPath, "")
+	if err != nil {
+		return in.fail("install: %v", err)
+	}
+	prior, _ := recordOf(mf, common, server)
+	// What an older relay saved for this clone is still read.
+	cloneID, _ := state.NewReader(common, server).CloneID()
+	legacy := saved.Clones[cloneID]
+	runner := source.Runner{Repo: absRepo, Stderr: in.stderr}
+	explicit := cmp.Or(fl.remote, prior.Remote, legacy.Remote)
 	remote, err := source.ResolveRemote(ctx, absRepo, explicit)
 	if err != nil {
-		return usageErr("%v", err)
+		return in.usageErr("%v", err)
 	}
 	runner.Remote = remote
 	repoKey, err := runner.RepoKey(ctx)
 	if err != nil {
-		return usageErr("%v", err)
+		return in.usageErr("%v", err)
 	}
 
-	now := time.Now()
-	f := onboard.Facts{Command: onboard.CmdInstall, Now: now, Server: cfg.Server, Repo: repoKey}
+	f := onboard.Facts{Command: onboard.CmdInstall, Now: time.Now(), Server: server, Repo: repoKey, Dir: absRepo}
 	finish := func(errMsg string, extra ...string) int {
-		if lt, ok, _ := dir.LastAck(); ok {
+		if lt, ok := state.NewReader(common, server).LastAck(); ok {
 			f.LastAck = lt
 		}
-		return report(f, errMsg, extra, *asJSON, stdout)
+		return report(f, errMsg, extra, in.asJSON, in.stdout)
 	}
-	log := slog.New(slog.NewTextHandler(stderr, nil))
-	env := install.Env{Getenv: getenv, Stdout: text, Stderr: stderr, LingerDir: lingerDir}
 
-	// Step 2: sign in.
+	found, err := runner.Remotes(ctx)
+	if err != nil {
+		return in.fail("install: %v", err)
+	}
+	remotes := machineRemotes(found)
+	// A key that is no rule's pattern can never be allowed: held before the
+	// sign-in. A deny rule still names itself, at step 2.
+	if name, key, bad := unrulable(remotes); bad {
+		d, err := unrecorded(mf, common, server).Decide(common, server, remotes)
+		if err != nil {
+			return in.fail("install: %v", err)
+		}
+		if d.Why != machine.Denied {
+			_, f.Cred, _ = devCredential(ctx, st, server, f.Now)
+			return heldReport(f, fmt.Sprintf("remote %q: %q cannot have an allow rule: rules need host/owner/name", name, key), nil, in.asJSON, in.stdout)
+		}
+		return heldReport(f, deniedReason(mf, d, in.machine), nil, in.asJSON, in.stdout)
+	}
+
+	// Step 1: sign in.
 	var tokens client.TokenSource
 	var flush func(context.Context) error
 	var inviteTeam string
-	hq := hqClient(cfg.Server, nil)
-	if inviteCode != "" {
-		rd, err := hq.Redeem(ctx, inviteCode)
+	stored := machine.Store{Kind: cfg.Store}
+	if cfg.Store == "file" {
+		stored.File = cfg.StoreFile
+	}
+	// record notes the store for the service and touches the marker.
+	record := func() error {
+		if err := login.Record(in.machine, server, stored); err != nil {
+			return err
+		}
+		return login.Touch(in.machine)
+	}
+	if fl.invite != "" {
+		rd, err := hqClient(server, nil).Redeem(ctx, fl.invite)
 		if err != nil {
 			if status, _ := apiStatus(err); errors.Is(err, onboard.ErrUnreachable) || status >= 500 {
 				// HQ did not answer: report the stored developer credential as it stands.
-				_, f.Cred, _ = devCredential(ctx, st, cfg.Server, now)
-				return syncFailed(f, onboard.Redact(err.Error(), inviteCode), *asJSON, stdout)
+				_, f.Cred, _ = devCredential(ctx, st, server, f.Now)
+				return syncFailed(f, onboard.Redact(err.Error(), fl.invite), in.asJSON, in.stdout)
 			}
 			f.Cred = onboard.CredRejected
-			if st, code := apiStatus(err); st == http.StatusConflict && code == "MODE_UNSUPPORTED" {
-				return finish(onboard.Redact(err.Error(), inviteCode), "rig-relay login --device --issuer URL --client-id ID")
+			if status, code := apiStatus(err); status == http.StatusConflict && code == "MODE_UNSUPPORTED" {
+				return finish(onboard.Redact(err.Error(), fl.invite), "rig-relay login --device --issuer URL --client-id ID")
 			}
-			return finish(onboard.Redact(err.Error(), inviteCode))
+			return finish(onboard.Redact(err.Error(), fl.invite))
 		}
-		cred := credential{Kind: "bearer", Token: rd.Token, ExpiresAt: rd.ExpiresAt}
-		b, _ := json.Marshal(cred)
-		if err := st.Set(ctx, cfg.Server, string(b)); err != nil {
-			return fail("install: store credential: %s (the invite is used up; ask for a new one)", onboard.Redact(err.Error(), rd.Token, inviteCode))
+		b, _ := json.Marshal(credential{Kind: "bearer", Token: rd.Token, ExpiresAt: rd.ExpiresAt})
+		if err := st.Set(ctx, server, string(b)); err != nil {
+			return in.fail("install: store credential: %s (the invite is used up; ask for a new one)", onboard.Redact(err.Error(), rd.Token, fl.invite))
 		}
-		err = relayconf.UpdateSaved(cfgPath, "", func(s *relayconf.Saved) error {
-			s.Server, s.Team = cfg.Server, rd.Team
-			return nil
-		})
-		if err != nil {
-			return fail("install: %v", err)
-		}
-		inviteTeam = rd.Team
-		tokens = staticToken(rd.Token)
+		inviteTeam, tokens = rd.Team, staticToken(rd.Token)
 		f.Cred, f.CredExpires = onboard.CredOK, rd.ExpiresAt
 	} else {
-		cred, cs, err := devCredential(ctx, st, cfg.Server, now)
+		cred, cs, err := devCredential(ctx, st, server, f.Now)
 		if err != nil {
 			if cfg.Store != "file" {
-				return fail("install: read credential for %s: %v; use --store file", cfg.Server, err)
+				return in.fail("install: read credential for %s: %v; use --store file", server, err)
 			}
-			return fail("install: read credential for %s: %v", cfg.Server, err)
+			return in.fail("install: read credential for %s: %v", server, err)
 		}
 		f.Cred, f.CredExpires = cs, cred.ExpiresAt
 		if cs != onboard.CredOK {
 			return finish("")
 		}
-		if tokens, flush, err = tokenSource(st, cfg.Server, cred, log); err != nil {
+		if tokens, flush, err = tokenSource(st, server, cred, in.log); err != nil {
 			f.Cred = onboard.CredRejected
 			return finish("")
 		}
 		limitLockWait(tokens)
 	}
-	defer flushTokens(flush, log)
-	hq = hqClient(cfg.Server, tokens.Token)
-
+	defer func() { flushTokens(flush, in.log) }()
+	if err := record(); err != nil {
+		return in.fail("install: %v", err)
+	}
+	hq := hqClient(server, tokens.Token)
 	// apiErr maps an HQ failure on the developer credential to a state, or exit 1.
 	apiErr := func(what string, err error) int {
 		if status, _ := apiStatus(err); hqFailure(&f, err) {
@@ -577,337 +876,338 @@ func installCmd(ctx context.Context, args []string, getenv func(string) string, 
 			f.Cred = onboard.CredNoRead
 			return finish("")
 		}
-		return fail("install: %s: %v", what, err)
+		return in.fail("install: %s: %v", what, err)
 	}
-	me, err := hq.Me(ctx, repoKey)
-	if err != nil {
-		code := apiErr("me", err)
-		return code
-	}
-	if !contains(me.Scopes, "rig.read") {
-		f.Cred = onboard.CredNoRead
-		f.Me = &me
-		return finish("")
-	}
-	f.Me = &me
 
-	// Team.
-	team := *teamFlag
-	if team == "" {
-		team = rec.Team
+	// Step 2: the rules.
+	d, err := unrecorded(mf, common, server).Decide(common, server, remotes)
+	if err != nil {
+		return in.fail("install: %v", err)
 	}
+	switch d.Why {
+	case machine.Denied:
+		return heldReport(f, deniedReason(mf, d, in.machine), nil, in.asJSON, in.stdout)
+	case machine.Unusable:
+		return heldReport(f, d.Reason(), nil, in.asJSON, in.stdout)
+	}
+	// The team: the flag, the record, the invite, the rules, the saved default,
+	// else the only one.
+	recorded := cmp.Or(prior.Team, legacy.Team)
+	// After a rename both are the old key's; the older relay's names no key.
+	if prior.Repo != "" && prior.Repo != repoKey {
+		recorded = ""
+	}
+	team := cmp.Or(fl.team, recorded, inviteTeam)
 	if team == "" {
-		team = inviteTeam
+		if d, err := unrecorded(mf, common, server).Decide(common, server, []machine.Remote{{Keys: []string{repoKey}}}); err == nil {
+			team = d.Teams[repoKey]
+		}
 	}
 	if team == "" {
 		team = saved.Team
 	}
 	if team == "" {
+		me, err := hq.Me(ctx, "")
+		if err != nil {
+			return apiErr("me", err)
+		}
+		if !contains(me.Scopes, "rig.read") {
+			f.Cred, f.Me = onboard.CredNoRead, &me
+			return finish("")
+		}
 		switch len(me.Teams) {
 		case 1:
 			team = me.Teams[0]
 		case 0:
-			return usageErr("you are in no team; give --team")
+			return in.usageErr("you are in no team; give --team")
 		default:
-			return usageErr("you are in several teams (%s); choose one with --team", strings.Join(me.Teams, ", "))
+			return in.usageErr("you are in several teams (%s); choose one with --team", strings.Join(me.Teams, ", "))
 		}
 	}
 	f.Team = team
-	err = updateClone(cfgPath, cloneID, func(r *relayconf.Clone) {
-		r.Remote, r.Team = remote, team
+
+	// Each other remote that no rule covers is asked about.
+	allow := []string{repoKey}
+	var others []string
+	for _, r := range remotes {
+		for _, key := range r.Keys {
+			one, err := unrecorded(mf, common, server).Decide(common, server, []machine.Remote{{Name: r.Name, Keys: []string{key}}})
+			if err != nil {
+				return in.fail("install: %v", err)
+			}
+			if key != repoKey && !one.Allowed && !slices.Contains(others, key) {
+				others = append(others, key)
+				fmt.Fprintf(in.stderr, "rig-relay: install: remote %q: no allow rule for %q\n", r.Name, key)
+			}
+		}
+	}
+	yes := true
+	if len(others) > 0 {
+		quoted := make([]string, len(others))
+		for i, k := range others {
+			quoted[i] = strconv.Quote(k)
+		}
+		fmt.Fprintf(in.stderr, "allow %s for %s too, and send this repo? [y/N] ", strings.Join(quoted, ", "), server)
+		line, _ := in.stdin.ReadString('\n')
+		answer := strings.ToLower(strings.TrimSpace(line))
+		yes = answer == "y" || answer == "yes"
+	}
+	dir, err := state.Open(common, server)
+	if err != nil {
+		return in.fail("install: %v", err)
+	}
+	if cloneID, err = dir.CloneID(); err != nil {
+		return in.fail("install: %v", err)
+	}
+	path, err := repos.PathFor(ctx, common, prior.Path)
+	if err == nil && sameFile(path, common) {
+		// A bare repo, or one with no main worktree: the worktree given serves.
+		path, err = repos.PathFor(ctx, common, absRepo)
+	}
+	if err != nil {
+		return in.fail("install: %v", err)
+	}
+	// Step 3 is in the same write as the rules: a running service must not join
+	// the repo by itself meanwhile.
+	var had bool
+	err = machine.Update(in.machine, func(m *machine.File) error {
+		// As it was before the rule, which turns a repo that is off on again.
+		prior, had = recordOf(*m, common, server)
+		was := slices.Clone(m.Repos)
+		if err := m.Allow(repoKey, server, team); err != nil {
+			return err
+		}
+		if yes {
+			for _, k := range others {
+				allow = append(allow, k)
+				if err := m.Allow(k, server, team); err != nil {
+					return err
+				}
+			}
+		}
+		// Allow turns on every folder of the repo: only the one named may be,
+		// and that one at step 5.
+		for i := range was {
+			m.Repos[i].On = was[i].On
+		}
+		if !yes {
+			return nil
+		}
+		setRecord(m, common, server, func(r *machine.Repo) {
+			r.On, r.Repo, r.Team = false, repoKey, team
+			r.Path = cmp.Or(r.Path, path)
+		})
+		return nil
 	})
 	if err != nil {
-		return fail("install: %v", err)
+		return in.fail("install: %v", err)
+	}
+	if !yes {
+		var commands []string
+		for _, k := range others {
+			commands = append(commands, machine.Commands(k, server, team)...)
+		}
+		return heldReport(f, fmt.Sprintf("no allow rule for %s", strings.Join(others, ", ")), commands, in.asJSON, in.stdout)
 	}
 
-	// Step 3: register, or repair a pending request.
-	member := contains(me.Teams, team)
-	joinPending := false
-	for _, j := range me.JoinRequests {
-		joinPending = joinPending || j.Team == team
-	}
-	repoState, pendingTeam := "not_registered", ""
-	if me.Repo != nil && me.Repo.State != "" {
-		repoState, pendingTeam = me.Repo.State, me.Repo.PendingTeam
-	}
-	doRegister := repoState == "not_registered" ||
-		(repoState == "pending" && ((pendingTeam != "" && pendingTeam != team) || member))
-	doJoin := (repoState == "not_registered" || repoState == "pending") && !member && !joinPending
-	if doRegister || doJoin {
-		if doRegister {
-			f.RegistrationAttempted = true
-			if _, err := hq.Register(ctx, team, repoKey); err != nil {
-				code := apiErr("register repo", err)
-				return code
+	// restore puts the pair back as it was. A token stored meanwhile stays
+	// recorded, so that uninstall can revoke it.
+	done, minted := false, ""
+	restore := func() {
+		err := machine.Update(in.machine, func(m *machine.File) error {
+			if had || minted != "" {
+				setRecord(m, common, server, func(r *machine.Repo) {
+					if had {
+						*r = prior
+					}
+					r.Account = cmp.Or(minted, r.Account)
+				})
+				return nil
 			}
-		}
-		if doJoin {
-			if _, err := hq.Join(ctx, team); err != nil {
-				code := apiErr("join team", err)
-				return code
-			}
-		}
-		if me, err = hq.Me(ctx, repoKey); err != nil {
-			code := apiErr("me", err)
-			return code
-		}
-		f.Me = &me
-	}
-
-	// Step 4: stop the old service, and remove one left at a previous path.
-	ctrl, _ := plat.(install.Controller)
-	if ctrl != nil {
-		if err := ctrl.Stop(ctx, svc, env); err != nil {
-			return fail("install: stop service: %v", err)
-		}
-	}
-	if !otherClone && rec.ServiceID != "" && rec.Path != "" && rec.ServiceID != install.ID(svc) {
-		if err := plat.Uninstall(ctx, rec.Path, env); err != nil {
-			return fail("install: remove the service at %s: %v", rec.Path, err)
-		}
-	}
-	if err := removeOldServices(ctx, plat, absRepo, common, svc, &saved, env); err != nil {
-		return fail("install: %v", err)
-	}
-
-	// Step 5: service token (builtin mode).
-	oidc := me.Mode == "oidc"
-	account := svcAccount(cfg.Server, cloneID)
-	syncTokens := tokens
-	if !oidc {
-		old, _ := readCredential(ctx, st, account) // K before the mint: its token revokes the one it replaces
-		tok, err := hq.MintServiceToken(ctx, repoKey, cloneID)
-		if status, code := apiStatus(err); err != nil && status == http.StatusForbidden && code == "REPO_NOT_REGISTERED" {
-			f.MintRefused = true
-			return finish("")
-		} else if err != nil {
-			code := apiErr("service token", err)
-			return code
-		}
-		b, _ := json.Marshal(credential{Kind: "bearer", Token: tok.Token, ID: tok.ID, ExpiresAt: tok.ExpiresAt})
-		if err := st.Set(ctx, account, string(b)); err != nil {
-			msg := onboard.Redact(err.Error(), tok.Token)
-			if rerr := revokeOwn(ctx, cfg.Server, tok.Token, tok.ID); rerr != nil {
-				return fail("install: store service token: %s; the new token %s could not be revoked (%s); run rig-hq admin token revoke %s", msg, tok.ID, onboard.Redact(rerr.Error(), tok.Token), tok.ID)
-			}
-			return fail("install: store service token: %s; the new token was revoked, rerun install", msg)
-		}
-		err = updateClone(cfgPath, cloneID, func(r *relayconf.Clone) {
-			// The path and service id go with the token id, so uninstall can find it by path.
-			r.ServiceTokenID, r.Path, r.ServiceID = tok.ID, svc, install.ID(svc)
+			m.Repos = unrecorded(*m, common, server).Repos
+			return nil
 		})
 		if err != nil {
-			return fail("install: record service token %s: %v", tok.ID, err)
+			fmt.Fprintf(in.stderr, "rig-relay: install: put the repo back as it was: %v\n", err)
 		}
-		if old.ID != "" && old.ID != tok.ID {
-			// 204, 404 and 401 (the server already revoked it at the mint) need no word.
-			err := revokeOwn(ctx, cfg.Server, old.Token, old.ID)
-			if status, _ := apiStatus(err); err != nil && status != http.StatusUnauthorized {
-				fmt.Fprintf(stderr, "rig-relay: install: the previous service token %s was not revoked: %s\nrevoke it with: rig-hq admin token revoke %s\n", old.ID, onboard.Redact(err.Error(), old.Token, tok.Token), old.ID)
-			}
-		}
-		syncTokens = staticToken(tok.Token)
-		f.ServiceTokenPresent, f.ServiceTokenExpires = true, tok.ExpiresAt
 	}
-
-	// Step 6: foreground sync, the code path and lock of run --once.
-	rc := runRelay(ctx, relayRun{
-		cfg: cfg, cfgPath: cfgPath, repo: absRepo, remote: remote, tokens: syncTokens,
-		once: true, fromStart: *fromStart, failFast: true, log: log, stderr: stderr,
-	})
-	if rc != 0 {
-		f.SyncFailed, f.SyncError = true, "the foreground sync did not finish; see the log above"
-	} else {
-		f.CheckpointAtHead = true
-	}
-
-	// Step 7: install and start the service.
-	spec := install.Spec{
-		Repo: svc, RigRelay: self, Rig: rigPath, Path: getenv("PATH"),
-		Timer: timerD, Server: cfg.Server, Config: cfgPath, Store: cfg.Store,
-	}
-	spec.Environment = pinnedEnvironment(cfg)
-	if timerD == 0 {
-		spec.Interval = cfg.Interval.String()
-	}
-	if cfg.Store == "file" {
-		spec.StoreFile = cfg.StoreFile
-	}
-	if !oidc {
-		spec.CredentialAccount = account
-	}
-	if err := plat.Install(ctx, spec, env); err != nil {
-		return fail("install: %v", err)
-	}
-	err = updateClone(cfgPath, cloneID, func(r *relayconf.Clone) {
-		r.Path, r.ServiceID = svc, install.ID(svc)
-	})
+	unlock, err := lockPair(ctx, dir)
 	if err != nil {
-		return fail("install: %v", err)
+		restore()
+		if errors.Is(err, state.ErrLocked) {
+			return in.fail("install: another relay is running for this clone")
+		}
+		return in.fail("install: lock: %v", err)
 	}
-	f.ServiceInstalled = true
-	_ = serviceFacts(ctx, plat, svc, env, &f) // just installed: Running stays false if systemctl is unreachable
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			if err := unlock(); err != nil {
+				in.log.Error("release lock", "err", err)
+			}
+		})
+	}
+	defer release()
+	defer func() {
+		if !done {
+			restore()
+		}
+	}()
 
-	// Step 8: check.
-	if me, err = hq.Me(ctx, repoKey); err != nil {
+	// Step 4: join with a new token, and sync once.
+	var held string // why the gate last refused
+	var heldCommands []string
+	gate := func(ctx context.Context) (string, error) {
+		now, err := runner.Remotes(ctx)
+		if err != nil {
+			return "", err
+		}
+		m, err := machine.Load(in.machine)
+		if err != nil {
+			return "", err
+		}
+		// The record is off while install works, which must not hold it.
+		d, err := unrecorded(m, common, server).Decide(common, server, machineRemotes(now))
+		if err != nil {
+			return "", err
+		}
+		if !d.Allowed {
+			held, heldCommands = d.Reason(), nil
+			switch d.Why {
+			case machine.Denied:
+				held = fmt.Sprintf("%s by the rule %q in %s", held, denyRule(m, d.Key), in.machine)
+			case machine.NoRule:
+				heldCommands = machine.Commands(d.Key, server, team)
+			}
+			return "", errors.New(d.Reason())
+		}
+		return runner.RepoKey(ctx)
+	}
+	res, err := join.Join(ctx, join.Request{
+		Client: &onboard.Client{Server: server, HTTP: &http.Client{Timeout: 30 * time.Second}, Token: tokens.Token, Gate: gate},
+		Repo:   repoKey, CloneID: cloneID, Store: st, Account: tokenAccount(prior), NewToken: true,
+		Team: func(string, onboard.Me) (string, error) { return team, nil },
+	})
+	if res.Minted {
+		if minted = res.Account; minted == "" {
+			minted = cmp.Or(tokenAccount(prior), svcAccount(server, cloneID))
+		}
+	}
+	if err != nil {
 		if hqFailure(&f, err) {
 			return finish("")
 		}
-		return fail("install: me: %v", err)
+		return in.fail("install: %v", err)
+	}
+	f.Me, f.RegistrationAttempted = res.Me, res.RegistrationAttempted
+	switch res.Status {
+	case join.SignIn:
+		f.Cred = res.Cred
+		return finish("")
+	case join.Unreachable:
+		f.Unreachable = res.Unreachable
+		return finish("")
+	case join.NoAccess:
+		switch {
+		case res.Cred == onboard.CredNoRead:
+			f.Cred = res.Cred
+		case res.MintRefused:
+			f.MintRefused = true
+		case res.Refused != nil:
+			return in.fail("install: %v", res.Refused)
+		default:
+			return in.fail("install: the server gives no access to the repo (mode %q)", res.Me.Mode)
+		}
+		return finish("")
+	}
+	ready := res.Status == join.Ready
+	account := ""
+	if ready {
+		account = res.Account
+	}
+	err = machine.Update(in.machine, func(m *machine.File) error {
+		setRecord(m, common, server, func(r *machine.Repo) {
+			r.Repo, r.Path, r.Team, r.Remote, r.Environment, r.Move = repoKey, path, team, explicit, fl.environment, "moved"
+			r.Account = cmp.Or(account, r.Account)
+		})
+		return nil
+	})
+	if err != nil {
+		return in.fail("install: %v", err)
+	}
+	if res.UnrevokedID != "" {
+		fmt.Fprintf(in.stderr, "rig-relay: install: the previous service token %s was not revoked: %s\nrevoke it with: rig-hq admin token revoke %s\n", res.UnrevokedID, res.UnrevokedError, res.UnrevokedID)
+	}
+	if strings.HasPrefix(account, "svc:") {
+		f.ServiceTokenPresent, f.ServiceTokenExpires = res.TokenPresent, res.TokenExpires
+	}
+	if ready {
+		sync := tokens
+		if strings.HasPrefix(account, "svc:") {
+			cred, err := readCredential(ctx, st, account)
+			if err != nil {
+				return in.fail("install: read service token: %v", err)
+			}
+			sync = staticToken(cred.Token)
+		}
+		rc := runRelay(ctx, relayRun{
+			cfg: cfg, cfgPath: in.cfgPath, repo: absRepo, remote: remote, tokens: sync, gate: gate, locked: true,
+			once: true, fromStart: fl.fromStart, failFast: true, log: in.log, stderr: in.stderr,
+		})
+		if rc != 0 {
+			f.SyncFailed, f.SyncError = true, "the foreground sync did not finish; see the log above"
+		} else {
+			f.CheckpointAtHead = true
+		}
+	} else if fl.fromStart {
+		if err := dir.Reset(); err != nil {
+			return in.fail("install: %v", err)
+		}
+	}
+
+	// Step 5: turn the pair on, let go of it and have the service run.
+	err = machine.Update(in.machine, func(m *machine.File) error {
+		setRecord(m, common, server, func(r *machine.Repo) { r.On = true })
+		return nil
+	})
+	if err != nil {
+		return in.fail("install: %v", err)
+	}
+	done = true
+	release()
+	// Before the service reads the login; the deferred one saves a later renewal.
+	flushTokens(flush, in.log)
+	if err := in.svc.InstallMachine(ctx, in.spec, in.env()); err != nil {
+		return in.fail("install: %v", err)
+	}
+	f.ServiceInstalled = true
+	// Just installed: Running stays false if the service manager is unreachable.
+	if s, err := in.svc.StatusMachine(ctx, in.env()); err == nil {
+		f.ServiceRunning = s.Running
+	}
+
+	hq.Gate = gate // this request names the repo too
+	me, err := hq.Me(ctx, repoKey)
+	if err != nil {
+		if errors.Is(err, onboard.ErrHeld) {
+			return heldReport(f, cmp.Or(held, err.Error()), heldCommands, in.asJSON, in.stdout)
+		}
+		if hqFailure(&f, err) {
+			return finish("")
+		}
+		return in.fail("install: me: %v", err)
 	}
 	f.Me = &me
 	if me.Repo != nil && me.Repo.State == "registered_empty" {
-		n, err := localEvents(ctx, source.Runner{Bin: cfg.Rig, Repo: absRepo, Remote: remote}, state.NewReader(common, cfg.Server).CursorPath(), true)
+		n, err := localEvents(ctx, source.Runner{Bin: cfg.Rig, Repo: absRepo, Remote: remote}, state.NewReader(common, server).CursorPath(), true)
 		switch {
 		case err == nil:
 			f.LocalEvents = n
 		case !f.SyncFailed: // a failed sync outranks a failed scan
-			return fail("install: count local events: %v", err)
+			return in.fail("install: count local events: %v", err)
 		}
 	}
 	return finish("")
-}
-
-func statusCmd(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) int {
-	var perr bytes.Buffer
-	fs := newFlags("status", &perr)
-	var c common
-	c.register(fs)
-	repo := fs.String("repo", ".", "the clone")
-	rigBin := fs.String("rig", "", "path to the rig binary")
-	asJSON := fs.Bool("json", false, "print one JSON document")
-	if err := fs.Parse(args); err != nil {
-		return echoBuffered(stdout, stderr, &perr, 2, wantsJSON(args))
-	}
-	exit := func(code int, format string, a ...any) int {
-		msg := fmt.Sprintf("status: "+format, a...)
-		fmt.Fprintf(stderr, "rig-relay: %s\n", msg)
-		if *asJSON {
-			errorReport(stdout, code, msg)
-		}
-		return code
-	}
-	fail := func(format string, a ...any) int { return exit(1, format, a...) }
-	if fs.NArg() > 0 {
-		return exit(2, "unexpected argument")
-	}
-	if *repo == "" {
-		return exit(2, "--repo must not be empty")
-	}
-	plat, err := install.For(installGOOS)
-	if err != nil {
-		return fail("%v", err)
-	}
-	absRepo, err := install.AbsRepo(*repo)
-	if err != nil {
-		return fail("--repo: %v", err)
-	}
-	var lerr bytes.Buffer
-	cfg, code := loadConf(c, relayconf.Overrides{Rig: *rigBin}, getenv, &lerr)
-	if code != 0 {
-		return echoBuffered(stdout, stderr, &lerr, code, *asJSON)
-	}
-	st, err := openStore(cfg)
-	if err != nil {
-		return fail("open credential store: %v", err)
-	}
-	cfgPath, err := configPath(c)
-	if err != nil {
-		return fail("--config: %v", err)
-	}
-	runner := source.Runner{Bin: cfg.Rig, Repo: absRepo, Stderr: io.Discard}
-	common, err := runner.CommonDir(ctx)
-	if err != nil {
-		return fail("%v", err)
-	}
-	ps := state.NewReader(common, cfg.Server)
-	cloneID, _ := ps.CloneID()
-	var rec relayconf.Clone
-	if cfgPath != "" && cloneID != "" {
-		saved, err := relayconf.ReadSaved(cfgPath, "")
-		if err != nil {
-			return fail("%v", err)
-		}
-		rec = saved.Clones[cloneID]
-	}
-	svc, _ := servicePath(ctx, absRepo, common, rec, false)
-	remote, err := source.ResolveRemote(ctx, absRepo, rec.Remote)
-	if err != nil {
-		return exit(2, "%v", err)
-	}
-	runner.Remote = remote
-	repoKey, err := runner.RepoKey(ctx)
-	if err != nil {
-		return exit(2, "%v", err)
-	}
-
-	now := time.Now()
-	f := onboard.Facts{Command: onboard.CmdStatus, Now: now, Server: cfg.Server, Repo: repoKey, Team: rec.Team}
-	env := install.Env{Getenv: getenv, Stdout: io.Discard, Stderr: io.Discard, LingerDir: lingerDir}
-	if err := serviceFacts(ctx, plat, svc, env, &f); err != nil {
-		return fail("service status: %v", err)
-	}
-	if cloneID != "" {
-		if svc, err := readCredential(ctx, st, svcAccount(cfg.Server, cloneID)); err == nil {
-			f.ServiceTokenPresent, f.ServiceTokenExpires = true, svc.ExpiresAt
-		}
-	}
-	ack, hasAck := ps.LastAck()
-	fail_, hasFail := ps.LastFail()
-	f.LastAck = ack
-	f.SyncFailed = hasFail && (!hasAck || fail_.After(ack))
-	if f.SyncFailed {
-		f.SyncError = "the last sync failed with nothing acknowledged since"
-	}
-	out := func(errMsg string) int { return report(f, errMsg, nil, *asJSON, stdout) }
-
-	log := slog.New(slog.NewTextHandler(stderr, nil))
-	cred, cs, err := devCredential(ctx, st, cfg.Server, now)
-	if err != nil {
-		return fail("read credential for %s: %v", cfg.Server, err)
-	}
-	f.Cred, f.CredExpires = cs, cred.ExpiresAt
-	if cs != onboard.CredOK {
-		return out("")
-	}
-	tokens, flush, err := tokenSource(st, cfg.Server, cred, log)
-	if err != nil {
-		f.Cred = onboard.CredRejected
-		return out("")
-	}
-	limitLockWait(tokens)
-	hq := hqClient(cfg.Server, tokens.Token)
-	me, err := hq.Me(ctx, repoKey)
-	flushTokens(flush, log)
-	if err != nil {
-		if status, _ := apiStatus(err); !hqFailure(&f, err) {
-			if status != http.StatusForbidden {
-				return fail("me: %v", err)
-			}
-			f.Cred = onboard.CredNoRead
-		}
-		return out("")
-	}
-	f.Me = &me
-	if !contains(me.Scopes, "rig.read") {
-		f.Cred = onboard.CredNoRead
-		return out("")
-	}
-	if f.Team == "" && len(me.Teams) == 1 {
-		f.Team = me.Teams[0]
-	}
-	cursor := ps.CursorPath()
-	n, err := localEvents(ctx, runner, cursor, false)
-	if err == nil {
-		f.CheckpointAtHead = n == 0
-		if me.Repo != nil && me.Repo.State == "registered_empty" {
-			f.LocalEvents, err = localEvents(ctx, runner, cursor, true)
-		}
-	}
-	if err != nil && scanMatters(f) {
-		return fail("count local events: %v", err)
-	}
-	return out("")
 }
 
 // scanMatters reports whether the local-events scan can change the derived
@@ -932,8 +1232,10 @@ func uninstallCmd(ctx context.Context, args []string, getenv func(string) string
 		fmt.Fprintln(stderr, "rig-relay: uninstall: unexpected argument")
 		return 2
 	}
-	if *repo == "" {
-		fmt.Fprintln(stderr, "rig-relay: uninstall: --repo is required")
+	set := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	if set["repo"] && *repo == "" {
+		fmt.Fprintln(stderr, "rig-relay: uninstall: --repo must not be empty")
 		return 2
 	}
 	plat, err := install.For(installGOOS)
@@ -941,15 +1243,93 @@ func uninstallCmd(ctx context.Context, args []string, getenv func(string) string
 		fmt.Fprintf(stderr, "rig-relay: %v\n", err)
 		return 1
 	}
-	absRepo, err := install.AbsRepo(*repo)
+	env := install.Env{Getenv: getenv, Stdout: stdout, Stderr: stderr, LingerDir: lingerDir}
+	if !set["repo"] {
+		svc, ok := plat.(install.Machine)
+		if !ok {
+			fmt.Fprintf(stderr, "rig-relay: uninstall is not supported on %s\n", installGOOS)
+			return 1
+		}
+		return removeService(ctx, svc, c, env, stdout, stderr)
+	}
+	return uninstallRepo(ctx, c, *repo, getenv, stdout, stderr)
+}
+
+// removeService stops and removes the one service and says what stays.
+func removeService(ctx context.Context, svc install.Machine, c common, env install.Env, stdout, stderr io.Writer) int {
+	fail := func(err error) int {
+		fmt.Fprintf(stderr, "rig-relay: uninstall: %v\n", err)
+		return 1
+	}
+	s, err := svc.StatusMachine(ctx, env)
+	if err != nil {
+		return fail(err)
+	}
+	if s.Installed {
+		if err := svc.DisableMachine(ctx, env); err != nil {
+			return fail(err)
+		}
+	}
+	if err := svc.RemoveMachine(ctx, env); err != nil {
+		return fail(err)
+	}
+	mpath, err := machinePath(c)
+	if err != nil {
+		return fail(err)
+	}
+	f, err := machine.Load(mpath)
+	if err != nil {
+		return fail(err)
+	}
+	fmt.Fprintf(stdout, "kept: settings: %s\n", mpath)
+	for _, server := range slices.Sorted(maps.Keys(f.Stores)) {
+		where := "the keychain"
+		if st := f.Stores[server]; st.Kind == "file" {
+			where = st.File
+		}
+		fmt.Fprintf(stdout, "kept: tokens of %s: %s\n", server, where)
+	}
+	var cursors []string
+	for _, r := range f.Repos {
+		cursors = append(cursors, filepath.Join(r.CommonDir, "rig-relay"))
+	}
+	slices.Sort(cursors)
+	for _, dir := range slices.Compact(cursors) {
+		fmt.Fprintf(stdout, "kept: cursors: %s\n", dir)
+	}
+	fmt.Fprintf(stdout, "kept: backups: %s\n", filepath.Join(filepath.Dir(mpath), "backup"))
+	return 0
+}
+
+// repoRecords are the records of a clone: by git directory, or for a clone that
+// git no longer finds, by the path they name.
+func repoRecords(f machine.File, gitDir, given, absRepo string) []machine.Repo {
+	var out []machine.Repo
+	for _, r := range f.Repos {
+		dir := filepath.Clean(r.CommonDir)
+		var is bool
+		if gitDir != "" {
+			is = dir == gitDir
+		} else {
+			is = r.Path == given || r.Path == absRepo || dir == given || dir == filepath.Join(given, ".git")
+		}
+		if is {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// uninstallRepo turns the repo off for its servers and revokes its tokens.
+func uninstallRepo(ctx context.Context, c common, repo string, getenv func(string) string, stdout, stderr io.Writer) int {
+	absRepo, err := install.AbsRepo(repo)
 	if err != nil {
 		fmt.Fprintf(stderr, "rig-relay: uninstall: --repo: %v\n", err)
 		return 1
 	}
-	env := install.Env{Getenv: getenv, Stdout: stdout, Stderr: stderr, LingerDir: lingerDir}
 	given := absRepo
 	id := identify(ctx, absRepo)
-	common := id.common
+	gitDir := id.common
 	cfgPath, perr := configPath(c)
 	var saved relayconf.Saved
 	var serr error
@@ -967,69 +1347,155 @@ func uninstallCmd(ctx context.Context, args []string, getenv func(string) string
 		recordsErr = serr
 	}
 	exit := 0
-	skipUnit := false
-	if common != "" {
-		// Act on the service at the recorded path; an unreadable record counts as none.
-		var rec relayconf.Clone
-		if recordsErr == nil && id.cloneID != "" {
-			rec = saved.Clones[id.cloneID]
+
+	// Step 1: off for good, before any token is revoked.
+	var mf machine.File
+	mpath, merr := machinePath(c)
+	if merr == nil {
+		mf, merr = machine.Load(mpath)
+	}
+	records := repoRecords(mf, gitDir, given, absRepo)
+	named := c.server // what a flag or variable names
+	if named == "" {
+		named = getenv("RIGHQ_RELAY_SERVER")
+	}
+	normal := func(s string) string {
+		if n, err := relayconf.NormaliseServer(s); err == nil {
+			return n
 		}
-		var other bool
-		absRepo, other = servicePath(ctx, absRepo, common, rec, false)
-		if other {
-			fmt.Fprintf(stderr, "rig-relay: uninstall: the service at %s belongs to another clone; left in place\n", rec.Path)
-			skipUnit = true
+		return s
+	}
+	// Entries and records are named by the normal form, however it was typed.
+	named, saved.Server = normal(named), normal(saved.Server)
+	// The servers of the repo, the one first that a saved token id belongs to.
+	var servers []string
+	add := func(s string) {
+		if s != "" && !slices.Contains(servers, s) {
+			servers = append(servers, s)
 		}
 	}
-	// Step 1: stop and remove the service, and any left under an old path.
-	if skipUnit {
-	} else if err := plat.Uninstall(ctx, absRepo, env); err != nil {
-		fmt.Fprintf(stderr, "rig-relay: uninstall: %v\n", err)
-		return 1
+	add(named)
+	add(saved.Server)
+	for _, r := range records {
+		add(r.Server)
 	}
-	if common != "" {
-		var recs *relayconf.Saved
-		if recordsErr == nil {
-			recs = &saved
+	for _, r := range mf.Rules {
+		if r.Action == machine.ActionAllow {
+			add(r.Server)
 		}
-		if err := removeOldServices(ctx, plat, given, common, absRepo, recs, env); err != nil {
-			fmt.Fprintf(stderr, "rig-relay: uninstall: %v\n", err)
+	}
+	for _, s := range slices.Sorted(maps.Keys(mf.Stores)) {
+		add(s)
+	}
+	if merr != nil {
+		fmt.Fprintf(stderr, "rig-relay: uninstall: the repo could not be turned off: %v\n", merr)
+		exit = 1
+	} else if gitDir != "" || len(records) > 0 {
+		if n, err := turnOff(ctx, mpath, gitDir, absRepo, records, named, saved.Server); err != nil {
+			fmt.Fprintf(stderr, "rig-relay: uninstall: the repo could not be turned off: %v\n", err)
 			exit = 1
+		} else if n == 0 {
+			// A rule added later would send it.
+			fmt.Fprintln(stderr, "rig-relay: uninstall: no server is known, so nothing was recorded and the repo is not turned off; give --server")
+			exit = 1
+		} else {
+			fmt.Fprintf(stdout, "turned off: %s\n", absRepo)
+		}
+	}
+	// A running service lets go of each pair; a join of its own then cannot make
+	// a token after the revoke.
+	if gitDir != "" {
+		if _, err := os.Stat(filepath.Join(gitDir, "rig-relay")); err == nil {
+			for _, server := range servers {
+				dir, err := state.Open(gitDir, server)
+				var unlock func() error
+				if err == nil {
+					unlock, err = lockPair(ctx, dir)
+				}
+				if err != nil {
+					fmt.Fprintf(stderr, "rig-relay: uninstall: a relay may still run for this repo at %s: %v\n", server, err)
+					continue
+				}
+				defer func() { _ = unlock() }()
+			}
 		}
 	}
 
 	// The Rule: exit stays 0 only when every token is revoked or positively
 	// shown absent. Each path below that cannot tell sets exit to 1.
-	type target struct{ id, rec string } // clone-id, R
+	type target struct{ server, id, account, rec string } // clone-id, entry, R
+	primary := ""
+	if len(servers) > 0 {
+		primary = servers[0]
+	}
+	// elsewhere says whether the record of another repo that is still there
+	// names the entry, as for a copied clone.
+	elsewhere := func(account string) bool {
+		return slices.ContainsFunc(mf.Repos, func(r machine.Repo) bool {
+			if r.Account != account || slices.Contains(records, r) {
+				return false
+			}
+			_, err := os.Stat(r.CommonDir)
+			return err == nil
+		})
+	}
+	// byPath is every token a record of this path may name.
 	byPath := func() []target {
 		var ts []target
-		for cid, r := range saved.Clones {
-			if r.Path == given || (common != "" && r.Path == absRepo) {
-				ts = append(ts, target{id: cid, rec: r.ServiceTokenID})
+		for _, r := range records {
+			if a := tokenAccount(r); a != "" {
+				cid, _, _ := strings.Cut(strings.TrimPrefix(a, "svc:"), "@")
+				ts = append(ts, target{server: r.Server, id: cid, account: a, rec: saved.Clones[cid].ServiceTokenID})
 			}
+		}
+		for cid, r := range saved.Clones {
+			if r.Path != given && !(gitDir != "" && r.Path == absRepo) {
+				continue
+			}
+			if i := slices.IndexFunc(ts, func(t target) bool { return t.id == cid }); i >= 0 {
+				continue
+			}
+			ts = append(ts, target{server: primary, id: cid, account: svcAccount(primary, cid), rec: r.ServiceTokenID})
 		}
 		sort.Slice(ts, func(i, j int) bool { return ts[i].id < ts[j].id })
 		return ts
 	}
-	// The settings: without them nothing can be learnt about K.
-	var cause error
-	var cfg relayconf.Config
-	var st secret.Store
-	resolve := func() { // runs at most once
+	// The settings of a server: without them nothing can be learnt about K.
+	type settings struct {
+		cause error
+		cfg   relayconf.Config
+		st    secret.Store
+	}
+	resolved := map[string]*settings{}
+	resolve := func(server string) *settings {
+		if s := resolved[server]; s != nil {
+			return s
+		}
+		s := &settings{}
+		resolved[server] = s
 		switch {
 		case perr != nil:
-			cause = fmt.Errorf("--config: %v", perr)
+			s.cause = fmt.Errorf("--config: %v", perr)
 		case cfgPath == "":
-			cause = errors.New("no config file location; give --config")
+			s.cause = errors.New("no config file location; give --config")
 		default:
 			var lerr bytes.Buffer
 			var lcode int
-			if cfg, lcode = loadConf(c, relayconf.Overrides{}, getenv, &lerr); lcode != 0 {
-				cause = errors.New(strings.TrimSpace(strings.TrimPrefix(lerr.String(), "rig-relay: ")))
-			} else if st, err = openStore(cfg); err != nil {
-				cause = fmt.Errorf("open credential store: %v", err)
+			one := c
+			if server != "" {
+				one.server = server
+			}
+			if s.cfg, lcode = loadConf(one, relayconf.Overrides{}, getenv, &lerr); lcode != 0 {
+				s.cause = errors.New(strings.TrimSpace(strings.TrimPrefix(lerr.String(), "rig-relay: ")))
+				break
+			}
+			machineStore(&s.cfg, c, getenv, mf)
+			var err error
+			if s.st, err = openStore(s.cfg); err != nil {
+				s.cause = fmt.Errorf("open credential store: %v", err)
 			}
 		}
+		return s
 	}
 
 	var targets []target
@@ -1047,72 +1513,123 @@ func uninstallCmd(ctx context.Context, args []string, getenv func(string) string
 		}
 		return 1
 	case id.cloneID != "":
-		t := target{id: id.cloneID}
+		rec := ""
 		if recordsErr != nil {
 			if serr != nil {
 				fmt.Fprintf(stderr, "rig-relay: uninstall: %v\n", serr)
 			}
 			exit = 1 // R counts as empty
 		} else {
-			t.rec = saved.Clones[id.cloneID].ServiceTokenID
+			rec = saved.Clones[id.cloneID].ServiceTokenID
 		}
-		targets = append(targets, t)
+		// Each server's entry is the one its record names, else this clone id's.
+		candidates := servers
+		if len(candidates) == 0 {
+			candidates = []string{""}
+		}
+		for i, server := range candidates {
+			account := svcAccount(server, id.cloneID)
+			for _, r := range records {
+				if r.Server == server && tokenAccount(r) != "" {
+					account = r.Account
+				}
+			}
+			if elsewhere(account) {
+				continue
+			}
+			t := target{server: server, id: id.cloneID, account: account}
+			if i == 0 {
+				t.rec = rec
+			}
+			targets = append(targets, t)
+		}
 	default: // a deleted clone, or one with no clone-id: records are found by path
-		if recordsErr != nil {
+		targets = byPath()
+		if recordsErr != nil && len(targets) == 0 {
 			fmt.Fprintf(stderr, "rig-relay: uninstall: could not tell whether this clone has a service token: %v; a token may still be live\n", recordsErr)
 			return 1
 		}
-		if targets = byPath(); len(targets) == 0 {
-			resolve()
-			listUnfound(ctx, stderr, given, saved, cause, cfg, st)
+		if len(targets) == 0 {
+			if len(records) > 0 {
+				return exit
+			}
+			s := resolve(primary)
+			listUnfound(ctx, stderr, given, saved, s.cause, s.cfg, s.st)
 			return exit
 		}
 	}
-	resolve()
 
 	var secrets []string
 	keep := func(id, why string) {
 		fmt.Fprintf(stderr, "rig-relay: uninstall: the service token %s was not revoked: %s\n", id, onboard.Redact(why, secrets...))
-		fmt.Fprintf(stderr, "revoke it with: rig-hq admin token revoke %s\nor rerun rig-relay uninstall when HQ is reachable\n", id)
+		fmt.Fprintf(stderr, "revoke it with: rig-hq admin token revoke %s\nor rerun rig-relay uninstall --repo %s when HQ is reachable\n", id, shellQuote(given))
 	}
-	// dev revokes id with the developer token; only a 204 counts.
-	dev := func(id string) error {
-		d, err := readCredential(ctx, st, cfg.Server)
-		if err != nil {
-			return err
-		}
-		secrets = append(secrets, d.Token)
-		return hqClient(cfg.Server, staticFn(d.Token)).RevokeServiceToken(ctx, id)
-	}
-	// own revokes id with its own token: a 404 is a success, a 401 falls back to dev.
-	own := func(tok, id string) error {
-		secrets = append(secrets, tok)
-		err := revokeOwn(ctx, cfg.Server, tok, id)
-		if s, _ := apiStatus(err); s == http.StatusUnauthorized {
-			return dev(id)
-		}
-		return err
-	}
+	// clear drops the revoked token from the records that name it.
 	clearRec := func(tg target) bool {
-		if tg.rec == "" || serr != nil {
-			return true
+		if tg.rec != "" && serr == nil {
+			if err := updateClone(cfgPath, tg.id, func(r *relayconf.Clone) { r.ServiceTokenID = "" }); err != nil {
+				fmt.Fprintf(stderr, "rig-relay: uninstall: %v\n", err)
+				return false
+			}
 		}
-		err := updateClone(cfgPath, tg.id, func(r *relayconf.Clone) { r.ServiceTokenID = "" })
+		return true
+	}
+	forget := func(tg target) {
+		if merr != nil || !slices.ContainsFunc(records, func(r machine.Repo) bool { return r.Account == tg.account }) {
+			return
+		}
+		err := machine.Update(mpath, func(f *machine.File) error {
+			for i := range f.Repos {
+				if f.Repos[i].Account == tg.account {
+					f.Repos[i].Account = ""
+				}
+			}
+			return nil
+		})
 		if err != nil {
 			fmt.Fprintf(stderr, "rig-relay: uninstall: %v\n", err)
 		}
-		return err == nil
 	}
+	revoked := map[string]bool{}
 	for _, tg := range targets {
-		if cause != nil {
+		s := resolve(tg.server)
+		cfg, st := s.cfg, s.st
+		if s.cause != nil {
 			if tg.rec != "" {
-				keep(tg.rec, cause.Error())
+				keep(tg.rec, s.cause.Error())
 			}
-			fmt.Fprintf(stderr, "rig-relay: uninstall: the service token could not be checked: %v; a token may still be live\n", cause)
+			fmt.Fprintf(stderr, "rig-relay: uninstall: the service token could not be checked: %v; a token may still be live\n", s.cause)
 			exit = 1
 			continue
 		}
-		account := svcAccount(cfg.Server, tg.id)
+		// dev revokes id with the developer token; only a 204 counts.
+		dev := func(id string) error {
+			d, err := readCredential(ctx, st, cfg.Server)
+			if err != nil {
+				return err
+			}
+			secrets = append(secrets, d.Token)
+			return hqClient(cfg.Server, staticFn(d.Token)).RevokeServiceToken(ctx, id)
+		}
+		// own revokes id with its own token: a 404 is a success, a 401 falls back to dev.
+		own := func(tok, id string) error {
+			secrets = append(secrets, tok)
+			err := revokeOwn(ctx, cfg.Server, tok, id)
+			if s, _ := apiStatus(err); s == http.StatusUnauthorized {
+				return dev(id)
+			}
+			return err
+		}
+		done := func() {
+			if !clearRec(tg) {
+				exit = 1
+				return
+			}
+			forget(tg)
+			revoked[tg.account] = true
+			fmt.Fprintln(stdout, "service token revoked")
+		}
+		account := tg.account
 		k, kerr := readCredential(ctx, st, account)
 		if kerr == nil && k.ID == "" {
 			kerr = errors.New("the entry has no token id")
@@ -1125,18 +1642,16 @@ func uninstallCmd(ctx context.Context, args []string, getenv func(string) string
 			if err := dev(tg.rec); err != nil {
 				keep(tg.rec, err.Error())
 				exit = 1
-			} else if !clearRec(tg) {
-				exit = 1
 			} else {
-				fmt.Fprintln(stdout, "service token revoked")
+				done()
 			}
 		case kerr != nil: // K unreadable: it may be live; R can still be revoked
 			exit = 1
 			if tg.rec != "" {
 				if err := dev(tg.rec); err != nil {
 					keep(tg.rec, err.Error())
-				} else if clearRec(tg) {
-					fmt.Fprintln(stdout, "service token revoked")
+				} else {
+					done()
 				}
 			}
 			fmt.Fprintf(stderr, "rig-relay: uninstall: the service token in the keychain (%s) could not be read: %s; it may still be live\n", account, onboard.Redact(kerr.Error(), secrets...))
@@ -1147,14 +1662,68 @@ func uninstallCmd(ctx context.Context, args []string, getenv func(string) string
 			} else if err := st.Delete(ctx, account); err != nil {
 				keep(k.ID, "delete the keychain entry: "+err.Error())
 				exit = 1
-			} else if !clearRec(tg) {
-				exit = 1
 			} else {
-				fmt.Fprintln(stdout, "service token revoked")
+				done()
 			}
 		}
 	}
+	if len(revoked) > 0 {
+		if err := login.Touch(mpath); err != nil {
+			fmt.Fprintf(stderr, "rig-relay: uninstall: the relay service was not told of the change: %v\n", err)
+		}
+	}
 	return exit
+}
+
+// turnOff records the clone as off for the server of each of its records, of
+// each allow rule and of each of named, and says how many records are off.
+func turnOff(ctx context.Context, mpath, gitDir, absRepo string, records []machine.Repo, named ...string) (int, error) {
+	// The key lets the repo's own allow rule turn it on again.
+	key, path := "", absRepo
+	if gitDir != "" {
+		if remote, err := source.ResolveRemote(ctx, absRepo, ""); err == nil {
+			key, _ = source.Runner{Repo: absRepo, Remote: remote}.RepoKey(ctx)
+		}
+		if p, err := repos.PathFor(ctx, gitDir, ""); err == nil {
+			path = p
+		}
+	}
+	n := 0
+	err := machine.Update(mpath, func(f *machine.File) error {
+		if gitDir == "" {
+			for i := range f.Repos {
+				if slices.Contains(records, f.Repos[i]) {
+					f.Repos[i].On = false
+					n++
+				}
+			}
+			return nil
+		}
+		var servers []string
+		for _, r := range records {
+			servers = append(servers, r.Server)
+		}
+		for _, r := range f.Rules {
+			if r.Action == machine.ActionAllow {
+				servers = append(servers, r.Server)
+			}
+		}
+		for _, s := range named {
+			if s != "" {
+				servers = append(servers, s)
+			}
+		}
+		slices.Sort(servers)
+		for _, server := range slices.Compact(servers) {
+			n++
+			setRecord(f, gitDir, server, func(r *machine.Repo) {
+				r.On = false
+				r.Repo, r.Path = cmp.Or(r.Repo, key), cmp.Or(r.Path, path)
+			})
+		}
+		return nil
+	})
+	return n, err
 }
 
 // listUnfound is the "no install found" warning: it names every saved record

@@ -48,7 +48,7 @@ func TestInstallSyncFailedScan(t *testing.T) { // AC1
 			if code != c.code || r.State != c.state {
 				t.Fatalf("exit %d state %q, want %d %s: %s", code, r.State, c.code, c.state, errOut)
 			}
-			if _, err := os.Stat(e.unit(".service")); (err == nil) != c.wantUnit {
+			if _, err := os.Stat(e.machineUnit()); (err == nil) != c.wantUnit {
 				t.Errorf("unit written: %v", err)
 			}
 		})
@@ -149,6 +149,7 @@ func TestOIDCSignIn(t *testing.T) { // AC2
 			e := newIenv(t)
 			e.hq.mode = "oidc"
 			e.storeOIDC(c.issuer(t), c.refTok)
+			e.allowRepo()
 			code, r, out, errOut := e.statusJSON()
 			if code != c.statusCode || r.State != c.statusState || (c.cred != "" && r.Credential.State != c.cred) {
 				t.Fatalf("exit %d state %q cred %q, want %d %s %s: %s", code, r.State, r.Credential.State, c.statusCode, c.statusState, c.cred, errOut)
@@ -221,7 +222,7 @@ func TestOIDCSignInAtStep8(t *testing.T) { // AC2
 			if code != c.code || r.State != c.state || r.Credential.State != c.cred {
 				t.Fatalf("exit %d state %q cred %q, want %d %s %s: %s", code, r.State, r.Credential.State, c.code, c.state, c.cred, errOut)
 			}
-			if _, err := os.Stat(e.unit(".service")); err != nil {
+			if _, err := os.Stat(e.machineUnit()); err != nil {
 				t.Errorf("unit not written: %v", err)
 			}
 			if c.state == "sync_failed" && !strings.Contains(r.Error, "issuer unreachable") {
@@ -327,6 +328,7 @@ func TestOIDCSignInErrorNamesIssuer(t *testing.T) { // AC2
 	if code != 5 || !strings.Contains(r.Error, "issuer unreachable") {
 		t.Fatalf("install: exit %d error %q: %s", code, r.Error, out)
 	}
+	e.allowRepo()
 	code, r, out, _ = e.statusJSON()
 	if code != 7 || !strings.Contains(r.Error, "issuer unreachable") {
 		t.Fatalf("status, no unit: exit %d error %q: %s", code, r.Error, out)
@@ -346,7 +348,7 @@ func TestOIDCSignInAtStep8InvalidClient(t *testing.T) { // AC2
 	if code != 1 || r.State != "error" {
 		t.Fatalf("exit %d state %q, want 1 error: %s", code, r.State, errOut)
 	}
-	if _, err := os.Stat(e.unit(".service")); err != nil {
+	if _, err := os.Stat(e.machineUnit()); err != nil {
 		t.Errorf("unit not written: %v", err)
 	}
 }

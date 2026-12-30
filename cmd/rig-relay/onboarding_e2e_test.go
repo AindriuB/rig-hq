@@ -135,6 +135,25 @@ func newOnb(t *testing.T) *onbEnv {
 	return e
 }
 
+// serve runs the service, which the fake service manager does not.
+func (e *onbEnv) serve() {
+	e.t.Helper()
+	cmd := exec.Command(os.Args[0], "serve", "--config", e.cfgPath)
+	cmd.Env = append(append([]string{}, e.base...), onbChildEnv+"=1", "RIGRELAY_E2E_LINGER="+e.linger)
+	log := &lockedBuf{}
+	cmd.Stdout, cmd.Stderr = log, log
+	if err := cmd.Start(); err != nil {
+		e.t.Fatal(err)
+	}
+	e.t.Cleanup(func() {
+		_ = cmd.Process.Signal(os.Interrupt)
+		_ = cmd.Wait()
+		if e.t.Failed() {
+			e.t.Log(log.String())
+		}
+	})
+}
+
 func writeExec(t *testing.T, path, body string) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte(body), 0o755); err != nil {
@@ -573,6 +592,23 @@ func TestOnboardingE2EApprovalBoundary(t *testing.T) {
 	invite := e.invite("team-a", "dev")
 	clone := e.newClone(onbRepoURL, 3)
 
+	// The relay sends nothing for a repo that waits, so another sender stores
+	// its events, from a copy that leaves the clone's cursor alone.
+	seed := filepath.Join(t.TempDir(), "seed")
+	if err := os.CopyFS(seed, os.DirFS(clone)); err != nil {
+		t.Fatal(err)
+	}
+	seedFlags := []string{"--server", e.server, "--store", "file", "--store-file", filepath.Join(e.home, "seed", "creds.json"),
+		"--config", filepath.Join(e.home, "seed", "config.json")}
+	if r := e.relayRaw(e.userToken("xavier", "rig.events:write")+"\n", append([]string{"login", "--token"}, seedFlags...)...); r.code != 0 {
+		t.Fatalf("seed login: %s %s", r.stdout, r.stderr)
+	}
+	if r := e.relayRaw("", append([]string{"run", "--once", "--repo", seed, "--environment", "x"}, seedFlags...)...); r.code != 0 {
+		t.Fatalf("seed run: %s %s", r.stdout, r.stderr)
+	}
+	e.waitTasks(obs, onbRepoKey, "", 3) // projected, so "none" below means hidden
+	seeded := e.count(`select count(*) from events`)
+
 	r := e.relay(clone, invite+"\n", "install", "--invite", "-", "--team", "team-b", "--json")
 	rep := r.want(t, "approval_required", 3)
 	var joinCmd, repoCmd bool
@@ -583,11 +619,10 @@ func TestOnboardingE2EApprovalBoundary(t *testing.T) {
 	if !joinCmd || !repoCmd {
 		t.Fatalf("next_action lacks the join and repo approve commands: %v", rep.NextAction)
 	}
-	all, _ := rigFeed(t, e.base, clone)
-	if got := e.count(`select count(*) from events`); got != len(all) || got == 0 {
-		t.Fatalf("server stores %d events, rig has %d", got, len(all))
+	// A repo that waits gets no token, so install sends nothing.
+	if got := e.count(`select count(*) from events`); seeded == 0 || got != seeded {
+		t.Fatalf("server stores %d events of a repo that waits, %d were seeded", got, seeded)
 	}
-	e.waitTasks(obs, onbRepoKey, "", 3) // projected, so "none" below means hidden
 	dev := e.devToken()
 	for name, tok := range map[string]string{"A member amy": amy, "C member carl": carl, "dev (team-a)": dev} {
 		if ids := e.tasks(tok, onbRepoKey, ""); len(ids) != 0 {
@@ -597,6 +632,7 @@ func TestOnboardingE2EApprovalBoundary(t *testing.T) {
 
 	e.admin("join", "approve", "team-b", "dev")
 	e.admin("repo", "approve", "team-b", onbRepoKey)
+	e.serve() // the service joins by itself once approved
 	deadline := time.Now().Add(60 * time.Second)
 	for {
 		s := e.relay(clone, "", "status", "--json")
@@ -660,11 +696,9 @@ func TestOnboardingE2ENoReach(t *testing.T) {
 	clone := e.newClone(onbRepoURL, 1)
 	r := e.relay(clone, e.invite("team-a", "dev")+"\n", "install", "--invite", "-", "--json")
 	r.want(t, "approval_required", 3)
-	if u := e.units(); len(u) != 0 {
-		t.Fatalf("install wrote units %v", u)
-	}
-	if c := e.serviceCalls(); strings.Contains(c, "enable") || strings.Contains(c, "restart") {
-		t.Fatalf("install started a service: %s", c)
+	// The one service is set up, to join once the repo is approved; no token yet.
+	if rep := r.report(t); rep.ServiceToken.Present || !rep.Service.Installed {
+		t.Fatalf("report %+v", rep)
 	}
 	if _, ok := e.storedCred("svc:" + e.cloneID(clone) + "@" + e.server); ok {
 		t.Fatal("install stored a service token")

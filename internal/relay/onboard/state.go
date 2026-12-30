@@ -48,6 +48,7 @@ type Facts struct {
 	Now     time.Time
 
 	Server, Repo, Team string
+	Dir                string // the clone, named in next steps; "" names none
 
 	Cred        CredState
 	CredExpires time.Time
@@ -113,12 +114,21 @@ func joinQuote(s string) string {
 	return shQuote(s)
 }
 
+// install is the next step that installs f's clone, with any further flags.
+func (f Facts) install(flags ...string) string {
+	cmd := "rig relay install"
+	if f.Dir != "" {
+		cmd += " --repo " + shQuote(f.Dir)
+	}
+	return strings.Join(append([]string{cmd}, flags...), " ")
+}
+
 // Derive applies the spec's state table in order.
 func Derive(f Facts) Result {
 	res := derive(f)
 	// An expiring service token asks for a rerun without changing the state.
 	if f.ServiceTokenPresent && res.Exit == ExitOK && f.serviceTokenExpiring() {
-		res.NextAction = append(res.NextAction, "rig relay install")
+		res.NextAction = append(res.NextAction, f.install())
 	}
 	return res
 }
@@ -129,7 +139,7 @@ func (f Facts) serviceTokenExpiring() bool {
 
 func derive(f Facts) Result {
 	if f.Cred != CredOK {
-		return Result{StateSignInRequired, ExitSignIn, []string{"rig relay install --invite -"}}
+		return Result{StateSignInRequired, ExitSignIn, []string{f.install("--invite", "-")}}
 	}
 	joinP, repoP := f.pendingJoin(), f.pendingRepo()
 	if joinP || repoP {
@@ -147,16 +157,16 @@ func derive(f Facts) Result {
 		return Result{StateApprovalRequired, ExitApproval, next}
 	}
 	if f.Command == CmdStatus && !f.ServiceTokenPresent && !f.ServiceInstalled {
-		return Result{StateNotInstalled, ExitNotInstalled, []string{"rig relay install"}}
+		return Result{StateNotInstalled, ExitNotInstalled, []string{f.install()}}
 	}
 	if f.Unreachable != nil {
-		return Result{StateSyncFailed, ExitSyncFailed, []string{"rig relay install"}}
+		return Result{StateSyncFailed, ExitSyncFailed, []string{f.install()}}
 	}
 	if f.ServiceTokenPresent && (f.SyncFailed || (f.Command == CmdStatus && !f.ServiceRunning)) {
-		return Result{StateSyncFailed, ExitSyncFailed, []string{"rig relay install"}}
+		return Result{StateSyncFailed, ExitSyncFailed, []string{f.install()}}
 	}
 	if f.Command == CmdInstall && f.SyncFailed {
-		return Result{StateSyncFailed, ExitSyncFailed, []string{"rig relay install"}}
+		return Result{StateSyncFailed, ExitSyncFailed, []string{f.install()}}
 	}
 	var repo string
 	if f.Me != nil && f.Me.Repo != nil {
@@ -171,9 +181,9 @@ func derive(f Facts) Result {
 	case repo == "registered_empty" && f.LocalEvents == 0:
 		return Result{State: StateReadyEmpty, Exit: ExitOK}
 	case repo == "registered_empty":
-		return Result{StateNotVisible, ExitNotVisible, []string{"rig relay install --from-start"}}
+		return Result{StateNotVisible, ExitNotVisible, []string{f.install("--from-start")}}
 	case repo == "visible":
-		return Result{StateNotVisible, ExitNotVisible, []string{"rig relay install"}}
+		return Result{StateNotVisible, ExitNotVisible, []string{f.install()}}
 	}
 	return Result{StateNotVisible, ExitNotVisible, []string{"ask an admin to map " + f.Repo + " to team " + f.Team}}
 }
