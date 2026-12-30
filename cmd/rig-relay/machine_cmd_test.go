@@ -241,6 +241,16 @@ func TestMachineCmdAFailedInstallPutsTheRepoBack(t *testing.T) { // steps 3 and 
 	if got := e.record(); got != before {
 		t.Errorf("record %+v, was %+v", got, before)
 	}
+	// Also one that is off: its own allow rule must not leave it on.
+	e.hq.mintErr = 0
+	if code, _, errOut := e.cli("uninstall", "--repo", e.repo); code != 0 {
+		t.Fatalf("uninstall: %d %s", code, errOut)
+	}
+	e.hq.mintErr = 500
+	if code, _, errOut := e.add(e.repo); code != 1 {
+		t.Fatalf("exit %d %s", code, errOut)
+	}
+	e.checkOff()
 }
 
 func TestMachineCmdARepoAnotherRelayHoldsIsLeftAsItWas(t *testing.T) { // step 3

@@ -851,6 +851,8 @@ func (in *installer) addRepo(ctx context.Context, common string, fl repoFlags) i
 	// the repo by itself meanwhile.
 	var had bool
 	err = machine.Update(in.machine, func(m *machine.File) error {
+		// As it was before the rule, which turns a repo that is off on again.
+		prior, had = recordOf(*m, common, server)
 		if err := m.Allow(repoKey, server, team); err != nil {
 			return err
 		}
@@ -863,7 +865,6 @@ func (in *installer) addRepo(ctx context.Context, common string, fl repoFlags) i
 				return err
 			}
 		}
-		prior, had = recordOf(*m, common, server)
 		setRecord(m, common, server, func(r *machine.Repo) {
 			r.On, r.Repo, r.Team = false, repoKey, team
 			r.Path = cmp.Or(r.Path, path)
