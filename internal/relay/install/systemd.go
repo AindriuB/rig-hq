@@ -72,6 +72,12 @@ func systemctl(ctx context.Context, args ...string) error {
 // systemctlOutput returns the combined output even when the command exits
 // non-zero, so callers can read is-active answers.
 func systemctlOutput(ctx context.Context, args ...string) (string, error) {
+	// A program that is not found fails below, as it always has.
+	if p, err := exec.LookPath("systemctl"); err == nil {
+		if err := testSafe(p); err != nil {
+			return "", err
+		}
+	}
 	full := append([]string{"--user"}, args...)
 	cmd := exec.CommandContext(ctx, "systemctl", full...)
 	var out bytes.Buffer

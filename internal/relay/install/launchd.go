@@ -129,6 +129,9 @@ func labelDisabled(out, label string) bool {
 }
 
 func launchctlOutput(ctx context.Context, args ...string) (string, error) {
+	if err := testSafe(launchctlPath); err != nil {
+		return "", err
+	}
 	cmd := exec.CommandContext(ctx, launchctlPath, args...)
 	var out bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &out
