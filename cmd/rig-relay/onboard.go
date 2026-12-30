@@ -862,7 +862,12 @@ func (in *installer) addRepo(ctx context.Context, common string, fl repoFlags) i
 	}
 	// The team: the flag, the record, the invite, the rules, the saved default,
 	// else the only one.
-	team := cmp.Or(fl.team, prior.Team, legacy.Team, inviteTeam)
+	recorded := cmp.Or(prior.Team, legacy.Team)
+	// After a rename both are the old key's; the older relay's names no key.
+	if prior.Repo != "" && prior.Repo != repoKey {
+		recorded = ""
+	}
+	team := cmp.Or(fl.team, recorded, inviteTeam)
 	if team == "" {
 		if d, err := unrecorded(mf, common, server).Decide(common, server, []machine.Remote{{Keys: []string{repoKey}}}); err == nil {
 			team = d.Teams[repoKey]

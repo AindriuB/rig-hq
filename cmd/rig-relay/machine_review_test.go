@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/AindriuB/rig-hq/internal/relay/install"
+	"github.com/AindriuB/rig-hq/internal/relay/machine"
 	"github.com/AindriuB/rig-hq/internal/relay/relayconf"
 	"github.com/AindriuB/rig-hq/internal/relay/repos"
 	"github.com/AindriuB/rig-hq/internal/relay/state"
@@ -456,5 +457,31 @@ func TestMachineCmdRunWithANamedRemoteIgnoresADamagedFile(t *testing.T) { // f-t
 				t.Fatalf("exit %d sent %v: %s", code, e.sent(), errOut)
 			}
 		})
+	}
+}
+
+// Neither record's team, of rig or of an older relay, goes to the renamed repo.
+func TestMachineCmdInstallAfterARenameTakesTheRulesTeam(t *testing.T) { // 73-1
+	e := newIenv(t)
+	e.hq.teams = []string{"alpha", "beta"}
+	e.login()
+	if code, _, errOut := e.add(e.repo, "--team", "alpha"); code != 0 {
+		t.Fatalf("install: %d %s", code, errOut)
+	}
+	e.setRecord(func(r *relayconf.Clone) { r.Team = "alpha" })
+	if code, _, errOut := e.run("", "allow", "github.com/Org2/*", "--server", e.server, "--team", "beta",
+		"--config", filepath.Join(e.cfgDir, "config.json")); code != 0 {
+		t.Fatalf("allow: %d %s", code, errOut)
+	}
+	e.gitRemote("remote", "set-url", "origin", "git@github.com:Org2/B.git")
+	if code, _, errOut := e.add(e.repo); code != 0 {
+		t.Fatalf("install after the rename: %d %s", code, errOut)
+	}
+	f := e.machineFile()
+	if len(f.Repos) != 1 || f.Repos[0].Repo != "github.com/Org2/B" || f.Repos[0].Team != "beta" {
+		t.Errorf("records %+v", f.Repos)
+	}
+	if !slices.ContainsFunc(f.Rules, func(r machine.Rule) bool { return r.Match == "github.com/Org2/B" && r.Team == "beta" }) {
+		t.Errorf("rules %+v", f.Rules)
 	}
 }
