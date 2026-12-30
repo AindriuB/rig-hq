@@ -525,7 +525,9 @@ func installCmd(ctx context.Context, args []string, getenv func(string) string, 
 		}
 	}
 	var lerr bytes.Buffer
-	cfg, code := loadConf(c, relayconf.Overrides{Rig: *rigBin, Interval: *interval, Environment: *environment}, getenv, &lerr)
+	o := relayconf.Overrides{Rig: *rigBin, Interval: *interval, Environment: *environment}
+	in.keepService(&o)
+	cfg, code := loadConf(c, o, getenv, &lerr)
 	if code != 0 {
 		return echoBuffered(stdout, stderr, &lerr, code, *asJSON)
 	}
@@ -541,8 +543,8 @@ func installCmd(ctx context.Context, args []string, getenv func(string) string, 
 	// The service carries the resolved settings, so it never depends on this
 	// shell's environment or XDG directories.
 	var rigPath string
-	if *rigBin != "" {
-		if rigPath, err = filepath.Abs(*rigBin); err != nil {
+	if o.Rig != "" { // the flag, or the installed service's
+		if rigPath, err = filepath.Abs(o.Rig); err != nil {
 			return in.fail("install: --rig: %v", err)
 		}
 	} else if rigPath, err = exec.LookPath(cfg.Rig); err != nil {
@@ -575,6 +577,27 @@ func installCmd(ctx context.Context, args []string, getenv func(string) string, 
 		repo: absRepo, invite: inviteCode, remote: *remoteFlag, team: *teamFlag,
 		environment: pinnedEnvironment(cfg), fromStart: *fromStart,
 	})
+}
+
+// keepService fills o with the rig and interval of the installed service, for
+// each that no flag, variable or config names: they are every repo's.
+func (in *installer) keepService(o *relayconf.Overrides) {
+	old, ok := in.svc.InstalledMachine(in.env())
+	if !ok {
+		return
+	}
+	var file struct{ Rig, Interval *string }
+	if b, err := os.ReadFile(in.cfgPath); err == nil {
+		_ = json.Unmarshal(b, &file) // loadConf reports a bad file
+	}
+	if o.Rig == "" && in.getenv("RIGHQ_RELAY_RIG") == "" && file.Rig == nil {
+		if _, err := exec.LookPath(old.Rig); err == nil {
+			o.Rig = old.Rig
+		}
+	}
+	if o.Interval == "" && in.getenv("RIGHQ_RELAY_INTERVAL") == "" && file.Interval == nil {
+		o.Interval = old.Interval
+	}
 }
 
 // serviceOnly sets up and starts the service and adds no repo.

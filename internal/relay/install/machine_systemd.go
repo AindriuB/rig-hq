@@ -139,3 +139,43 @@ func removeServiceFile(path string, env Env) error {
 	fmt.Fprintf(env.Stdout, "removed %s\n", path)
 	return nil
 }
+
+func (systemd) InstalledMachine(env Env) (MachineSpec, bool) {
+	path, err := machineUnitPath(env)
+	if err != nil {
+		return MachineSpec{}, false
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return MachineSpec{}, false
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if words, ok := strings.CutPrefix(line, "ExecStart="); ok {
+			return specFromArgs(execWords(words))
+		}
+	}
+	return MachineSpec{}, false
+}
+
+// execWords splits an ExecStart line of quoted words and undoes quoteExec.
+func execWords(line string) (words []string) {
+	undouble := strings.NewReplacer("%%", "%", "$$", "$")
+	var word strings.Builder
+	quoted := false
+	for i := 0; i < len(line); i++ {
+		switch c := line[i]; {
+		case c == '"':
+			if quoted {
+				words = append(words, undouble.Replace(word.String()))
+				word.Reset()
+			}
+			quoted = !quoted
+		case quoted && c == '\\' && i+1 < len(line):
+			i++
+			word.WriteByte(line[i])
+		case quoted:
+			word.WriteByte(c)
+		}
+	}
+	return words
+}
