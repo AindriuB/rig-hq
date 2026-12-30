@@ -53,6 +53,10 @@ type pair struct {
 	running bool // the loop runs, so the lock is held
 	copied  bool // held as a copy, and new-id would not refuse
 	retried bool // woken for that since the last clean cycle
+
+	// lockFree tries the lock of the last attempt that found it taken. Only
+	// the pair's goroutine uses it.
+	lockFree func() bool
 }
 
 // sawRead notes a read of the repo or machine.json that failed, not one that
@@ -183,7 +187,10 @@ func (p *pair) run(ctx context.Context) {
 			delay, again = minRetry, minRetry
 			continue
 		case how == lockedOut:
-			after = p.w.s.cfg.After(lockEvery)
+			if p.awaitLock(ctx) {
+				delay, again = minRetry, minRetry
+			}
+			continue
 		case how == changed:
 			after = p.w.s.cfg.After(again)
 			again = min(2*again, maxRetry)
@@ -197,6 +204,24 @@ func (p *pair) run(ctx context.Context) {
 		case <-after:
 		case <-p.kick:
 			delay, again = minRetry, minRetry
+		}
+	}
+}
+
+// awaitLock waits for a wake, or for a try of the lock that does not find it
+// taken. A try starts no process, writes no file and makes no folder. It says
+// whether a wake ended the wait.
+func (p *pair) awaitLock(ctx context.Context) (woken bool) {
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-p.kick:
+			return true
+		case <-p.w.s.cfg.After(lockEvery):
+			if p.lockFree() {
+				return false
+			}
 		}
 	}
 }
@@ -284,6 +309,16 @@ func (p *pair) attempt(ctx context.Context) (how ending) {
 	unlock, err := dir.Lock()
 	if errors.Is(err, state.ErrLocked) {
 		p.set(WaitingForLock, "another relay is sending this repo")
+		p.lockFree = func() bool {
+			unlock, err := dir.Lock()
+			if errors.Is(err, state.ErrLocked) {
+				return false
+			}
+			if err == nil {
+				_ = unlock() // the next attempt takes it, having read the repo again
+			}
+			return true
+		}
 		return lockedOut
 	}
 	if err != nil {
@@ -373,7 +408,7 @@ func (p *pair) attempt(ctx context.Context) (how ending) {
 	if environment == "" {
 		environment = s.cfg.Environment
 	}
-	runner := runnerFor(s.cfg, start.path, s.slots)
+	runner := runnerFor(s.cfg, start.path, p.w.share())
 	loop, err := NewLoop(ctx, LoopSpec{
 		Runner: runner, CommonDir: common, State: dir, CloneID: cloneID, RepoKey: start.key, Server: p.server,
 		Tokens: &askedTokens{TokenSource: s.token(ctx, p.server, account, start.store), gate: ask}, Gate: ask, Environment: environment,

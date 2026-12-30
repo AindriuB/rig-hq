@@ -221,7 +221,7 @@ func TestServeGateReadsEverythingEachTime(t *testing.T) {
 	write(t, h.machine, string(good), 0o600)
 	open("machine.json is back")
 
-	h.breakGit("fail", r, " remote get-url")
+	h.breakGit("fail", r, " remote -v")
 	shut("git fails")
 	h.breakGit("fail", r, "")
 	open("git works")
@@ -234,7 +234,7 @@ func TestServeGateReadsEverythingEachTime(t *testing.T) {
 	must(t, err)
 	write(t, h.machine+".denied", string(denied), 0o600)
 	write(t, h.machine, string(good), 0o600)
-	h.onGit(r, " remote get-url", "cp '"+h.machine+".denied' '"+h.machine+"'")
+	h.onGit(r, " remote -v", "cp '"+h.machine+".denied' '"+h.machine+"'")
 	shut("denied while git ran")
 	write(t, h.machine, string(good), 0o600)
 	open("the deny is gone")
@@ -259,7 +259,7 @@ func TestServeSendsNothingWhileSettingsOrGitCannotBeRead(t *testing.T) {
 			must(h.t, err)
 			write(h.t, h.machine, string(b), 0o600)
 		}},
-		{"git", func(h *harness, r *testRepo) { h.breakGit("fail", r, " remote get-url") },
+		{"git", func(h *harness, r *testRepo) { h.breakGit("fail", r, " remote -v") },
 			func(h *harness, r *testRepo) { h.breakGit("fail", r, "") }},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -2037,7 +2037,7 @@ func TestServeReportsNoHeadsTurnedOffWhileItStarts(t *testing.T) {
 	must(t, err)
 	write(t, h.machine+".off", string(off), 0o600)
 	sent(true)
-	h.onGit(r, " remote get-url", "cp '"+h.machine+".off' '"+h.machine+"'")
+	h.onGit(r, " remote -v", "cp '"+h.machine+".off' '"+h.machine+"'")
 	r.event()
 	h.attemptCycle(s, r)
 	if got := s.carrying("reviewHeads"); len(got) != 0 {
@@ -2050,7 +2050,7 @@ func TestServeSendsNothingUnderARemoteThatStoppedCounting(t *testing.T) {
 	h.shimGit()
 	r := h.repo("app", "")
 	r.git("remote", "add", "fork", origin("app"))
-	h.onGit(r, " remote get-url", "git -C '"+r.path+"' remote add origin "+origin("new-name"))
+	h.onGit(r, " remote -v", "git -C '"+r.path+"' remote add origin "+origin("new-name"))
 	r.event()
 	h.attemptCycle(s, r)
 	if got := s.carrying("acme/app"); len(got) != 0 {
@@ -2722,7 +2722,7 @@ func TestServeStartsAWaitingPairOnceItsCauseIsGone(t *testing.T) {
 						good, _ = os.ReadFile(h.machine)
 						_ = os.WriteFile(h.machine, []byte("{"), 0o600)
 					case "git":
-						_ = os.WriteFile(filepath.Join(shimDir, "fail"), []byte(r.path+" remote get-url\n"), 0o600)
+						_ = os.WriteFile(filepath.Join(shimDir, "fail"), []byte(r.path+" remote -v\n"), 0o600)
 					case "login":
 						refused.Store(true)
 					}
@@ -2812,7 +2812,7 @@ func TestServeRetriesAtOnceAReadThatOnlyThePairSawFail(t *testing.T) {
 	var once sync.Once
 	s.hook = func(_ http.ResponseWriter, req *http.Request, _ []byte) bool {
 		if req.URL.Path == "/v1/me" {
-			once.Do(func() { _ = os.WriteFile(filepath.Join(shimDir, "once"), []byte(r.path+" remote get-url\n"), 0o600) })
+			once.Do(func() { _ = os.WriteFile(filepath.Join(shimDir, "once"), []byte(r.path+" remote -v\n"), 0o600) })
 		}
 		return false
 	}

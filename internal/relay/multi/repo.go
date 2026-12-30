@@ -15,7 +15,6 @@ import (
 
 	"github.com/AindriuB/rig-hq/internal/relay"
 	"github.com/AindriuB/rig-hq/internal/relay/machine"
-	"github.com/AindriuB/rig-hq/internal/relay/repos"
 	"github.com/AindriuB/rig-hq/internal/relay/source"
 )
 
@@ -36,8 +35,16 @@ type worker struct {
 	pairs     map[string]*pair
 	evaluated bool
 
-	wg     sync.WaitGroup
-	failed bool // the last read of the repo failed
+	wg        sync.WaitGroup
+	slotsOnce sync.Once
+	slots     *source.Slots // the repo's share of the slots
+	failed    bool          // the last read of the repo failed
+}
+
+// share is what the rig runs of every pair of the repo take.
+func (w *worker) share() *source.Slots {
+	w.slotsOnce.Do(func() { w.slots = w.s.slots.One() })
+	return w.slots
 }
 
 // snapshot is the worker's status entries and whether the repo has been read.
@@ -232,11 +239,8 @@ func (w *worker) read(ctx context.Context) (view, error) {
 			break
 		}
 	}
-	if v.path, err = repos.PathFor(ctx, common, old); err != nil {
-		return v, err
-	}
-	remotes, err := source.Runner{Repo: v.path}.Remotes(ctx)
-	if err != nil {
+	var remotes []source.Remote
+	if v.path, remotes, err = readRepo(ctx, common, old); err != nil {
 		return v, err
 	}
 	v.remotes = machineRemotes(remotes)
