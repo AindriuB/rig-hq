@@ -4,9 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -112,5 +116,43 @@ func TestMachineCmdARuleAddedDuringTheSyncStopsTheLastRequest(t *testing.T) { //
 	paths := e.hq.paths()
 	if _, after, ok := strings.Cut(paths, "POST /v1/relay-tokens"); !ok || strings.Contains(after, "GET /v1/me") || strings.Contains(after, "/v1/events") {
 		t.Errorf("requests after the token: %s", paths)
+	}
+}
+
+// The login comes due as the service starts and its first save fails.
+func TestMachineCmdInstallSavesALoginRenewedForItsLastRequest(t *testing.T) { // f-j35y
+	e := newIenv(t)
+	e.hq.mode = "oidc"
+	e.hq.devTokens["a2"] = true
+	held := t.TempDir()
+	if err := os.Chmod(held, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	e.store = filepath.Join(held, "creds.json")
+	t.Cleanup(func() { _ = os.Chmod(held, 0o700) })
+	installed := func() bool {
+		return slices.ContainsFunc(e.systemctlCalls(), func(c string) bool { return strings.Contains(c, "restart") })
+	}
+	e.intercept(func(_, path, _ string) int {
+		if path == "/v1/me" && installed() {
+			_ = os.Chmod(held, 0o700) // the folder was closed only for the first save
+		}
+		return 0
+	})
+	var issued atomic.Int32
+	var closed atomic.Bool
+	is := oidcIssuer(t, func(w http.ResponseWriter, _ *http.Request) {
+		if installed() && closed.CompareAndSwap(false, true) {
+			_ = os.Chmod(held, 0o500)
+		}
+		fmt.Fprintf(w, `{"access_token":"a2","refresh_token":"r%d","expires_in":1}`, issued.Add(1))
+	})
+	e.storeOIDC(is.URL, "r0")
+	if code, out, errOut := e.add(e.repo); code != 0 {
+		t.Fatalf("exit %d %s %s", code, out, errOut)
+	}
+	cred, err := e.cred(e.server)
+	if want := fmt.Sprintf("r%d", issued.Load()); err != nil || !closed.Load() || cred.Refresh != want {
+		t.Fatalf("stored %q, the issuer's last is %q (closed %t) %v", cred.Refresh, want, closed.Load(), err)
 	}
 }

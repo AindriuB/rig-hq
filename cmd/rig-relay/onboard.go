@@ -1047,8 +1047,8 @@ func (in *installer) addRepo(ctx context.Context, common string, fl repoFlags) i
 	}
 	done = true
 	release()
-	flushTokens(flush, in.log) // before the service reads the login
-	flush = nil
+	// Before the service reads the login; the deferred one saves a later renewal.
+	flushTokens(flush, in.log)
 	if err := in.svc.InstallMachine(ctx, in.spec, in.env()); err != nil {
 		return in.fail("install: %v", err)
 	}
