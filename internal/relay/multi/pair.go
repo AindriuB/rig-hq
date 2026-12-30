@@ -479,7 +479,10 @@ func (p *pair) attempt(ctx context.Context) (how ending) {
 	s.mu.Lock()
 	lost := s.lost[pairID{common, p.server}]
 	s.mu.Unlock()
-	if account == "" || renamed || lost || unnamed && strings.HasPrefix(account, "svc:") {
+	// A record with a key and no team is one uninstall renamed: the repo is not
+	// registered under the key, and a stored token may be for the old one.
+	retargeted := !unnamed && start.rec.Team == ""
+	if account == "" || renamed || lost || retargeted || unnamed && strings.HasPrefix(account, "svc:") {
 		done, other, err := s.claimCloneID(common, cloneID, start.key)
 		if err != nil {
 			p.sawRead(ctx, err)
@@ -492,7 +495,7 @@ func (p *pair) attempt(ctx context.Context) (how ending) {
 		}
 		defer done()
 		written, err := p.join(ctx, joining{common: common, cloneID: cloneID, start: start, store: store, dir: dir,
-			gate: gate(read(start.path), start, locked), renamed: renamed, lost: lost, unnamed: unnamed, login: signIn})
+			gate: gate(read(start.path), start, locked), renamed: renamed, lost: lost, unnamed: unnamed || retargeted, login: signIn})
 		if errors.Is(err, errChanged) {
 			return changed
 		}

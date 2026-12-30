@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -172,6 +173,7 @@ func (f File) Decide(commonDir, server string, remotes []Remote) (Decision, erro
 	if err := f.validate(); err != nil {
 		return Decision{}, err
 	}
+	f.Adopt(commonDir)
 	if len(remotes) == 0 {
 		return Decision{Why: NoRemote}, nil
 	}
@@ -259,6 +261,103 @@ func (f File) RuleTeam(server, key string) string {
 	return d.Teams[key]
 }
 
+// Adopt gives commonDir the off records that name its folder under another git
+// directory, as uninstall of a clone that is away records one. A record whose
+// own directory is still a repo stays off there, without the folder. It changes
+// no slice that f shares, and reports whether it changed anything.
+func (f *File) Adopt(commonDir string) bool {
+	want, err := os.Stat(commonDir)
+	if err != nil {
+		return false
+	}
+	repos, changed := slices.Clone(f.Repos), false
+	for i := 0; i < len(repos); i++ {
+		r := repos[i]
+		if r.On || r.Path == "" || filepath.Clean(r.CommonDir) == filepath.Clean(commonDir) {
+			continue
+		}
+		// Only a record with no key can name a folder inside the repo.
+		if !isDir(gitDir(r.Path, r.Repo == "" && filepath.Clean(r.CommonDir) == filepath.Join(r.Path, ".git")), want) {
+			continue
+		}
+		changed = true
+		at := slices.IndexFunc(repos, func(o Repo) bool {
+			return o.Server == r.Server && filepath.Clean(o.CommonDir) == filepath.Clean(commonDir)
+		})
+		if at >= 0 {
+			repos[at].On = false
+		}
+		switch {
+		case isGitDir(r.CommonDir) && !isDir(r.CommonDir, want):
+			repos[i].Path = ""
+			if at < 0 {
+				repos = append(repos, Repo{CommonDir: commonDir, Server: r.Server, Path: r.Path, Move: r.Move})
+			}
+		case at < 0:
+			repos[i].CommonDir = commonDir
+		default:
+			repos[at].Account = cmp.Or(repos[at].Account, r.Account)
+			repos = slices.Delete(repos, i, i+1)
+			i--
+		}
+	}
+	if changed {
+		f.Repos = repos
+	}
+	return changed
+}
+
+// gitDir is the common git directory git would find from folder, or "". up
+// looks above the folder too. It runs nothing.
+func gitDir(folder string, up bool) string {
+	if info, err := os.Stat(folder); err != nil || !info.IsDir() {
+		return ""
+	}
+	// inside gives name as seen from dir.
+	inside := func(dir, name string) string {
+		if filepath.IsAbs(name) {
+			return name
+		}
+		return filepath.Join(dir, name)
+	}
+	for dir := folder; ; dir = filepath.Dir(dir) {
+		found := filepath.Join(dir, ".git")
+		info, err := os.Stat(found)
+		switch {
+		case err == nil && !info.IsDir():
+			b, err := os.ReadFile(found)
+			name, ok := strings.CutPrefix(strings.TrimSpace(string(b)), "gitdir: ")
+			if err != nil || !ok {
+				return ""
+			}
+			found = inside(dir, name)
+		case err != nil && isGitDir(dir): // bare
+			found = dir
+		case err != nil && up && filepath.Dir(dir) != dir:
+			continue
+		}
+		if b, err := os.ReadFile(filepath.Join(found, "commondir")); err == nil {
+			found = inside(found, strings.TrimSpace(string(b)))
+		}
+		real, err := filepath.EvalSymlinks(found)
+		if err != nil {
+			return ""
+		}
+		return real
+	}
+}
+
+func isGitDir(dir string) bool {
+	_, err := os.Stat(filepath.Join(dir, "HEAD"))
+	return err == nil
+}
+
+// isDir says whether path is the directory that want describes.
+func isDir(path string, want os.FileInfo) bool {
+	got, err := os.Stat(path)
+	return err == nil && os.SameFile(got, want)
+}
+
 // Servers lists every server that allows the repo, in the order of the rules.
 func (f File) Servers(commonDir string, remotes []Remote) ([]Allowance, error) {
 	if err := f.validate(); err != nil {
@@ -299,6 +398,13 @@ func (f *File) Allow(match, server, team string) error {
 	}
 	if p.owner {
 		return nil
+	}
+	// A record left at another directory of its folder moves first, so that
+	// none is turned on where no repo is.
+	for _, r := range slices.Clone(f.Repos) {
+		if !r.On && r.Server == server && p.allows(r.Repo) {
+			f.Adopt(gitDir(r.Path, false))
+		}
 	}
 	for i := range f.Repos {
 		if f.Repos[i].Server == server && p.allows(f.Repos[i].Repo) {

@@ -104,6 +104,7 @@ func statusCmd(ctx context.Context, args []string, getenv func(string) string, s
 	if err != nil {
 		return fail("%v", err)
 	}
+	mf.Adopt(gitDir)
 	serverFor(&c, getenv, mf, gitDir)
 	var lerr bytes.Buffer
 	cfg, code := loadConf(c, relayconf.Overrides{Rig: *rigBin}, getenv, &lerr)

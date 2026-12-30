@@ -537,7 +537,8 @@ func ruledGate(path, server, common string, runner source.Runner) func(context.C
 		if r, ok := recordOf(f, common, server); ok && !r.On {
 			return "", errors.New(machine.Decision{Why: machine.TurnedOff}.Reason())
 		}
-		// A remote with an unusable URL must not hide a denied one.
+		// Decide stops at an unusable remote before it reads the off records, so
+		// one is left out: the off record of another server still holds.
 		var remotes []machine.Remote
 		for _, r := range machineRemotes(found) {
 			if len(r.Keys) > 0 {

@@ -225,6 +225,7 @@ func (w *worker) read(ctx context.Context) (view, error) {
 		return v, err
 	}
 	v.common, v.resolved = common, true
+	w.adopt(&v.file, common)
 	old := ""
 	for _, rec := range v.file.Repos {
 		if filepath.Clean(rec.CommonDir) == common && rec.Path != "" {
@@ -240,6 +241,37 @@ func (w *worker) read(ctx context.Context) (view, error) {
 	return v, nil
 }
 
+// adopt writes down the off records that are common's by its folder, so that
+// every command finds them. f has them even if the write fails.
+func (w *worker) adopt(f *machine.File, common string) bool {
+	if !f.Adopt(common) {
+		return false
+	}
+	err := machine.Update(w.s.cfg.MachinePath, func(now *machine.File) error {
+		now.Adopt(common)
+		return nil
+	})
+	if err != nil {
+		w.s.cfg.Log.Warn("move the record of a repo", "repo", common, "err", err)
+	}
+	return true
+}
+
+// standsIn says whether w.dir is only a name that an off record gave a folder
+// whose git directory is elsewhere, and hands the record to that one.
+func (w *worker) standsIn(ctx context.Context, f machine.File) bool {
+	for _, rec := range f.Repos {
+		if rec.On || rec.Path == "" || filepath.Clean(rec.CommonDir) != filepath.Clean(w.dir) {
+			continue
+		}
+		common, err := source.Runner{Repo: rec.Path}.CommonDir(ctx)
+		if err == nil && w.adopt(&f, common) {
+			return true
+		}
+	}
+	return false
+}
+
 // evaluate reads the repo and starts, stops or wakes its pairs.
 func (w *worker) evaluate(ctx context.Context) {
 	w.mu.Lock()
@@ -250,6 +282,11 @@ func (w *worker) evaluate(ctx context.Context) {
 		return
 	}
 	w.failed = err != nil
+	// Its worker goes with the record.
+	if err != nil && w.standsIn(ctx, v.file) {
+		w.apply(ctx, v, nil, nil)
+		return
+	}
 	var records []string // the servers that have a record
 	for _, rec := range v.file.Repos {
 		if filepath.Clean(rec.CommonDir) == v.common && !slices.Contains(records, rec.Server) {
@@ -314,7 +351,8 @@ func (w *worker) evaluate(ctx context.Context) {
 			entry.State, entry.Reason = Off, d.Reason()
 			// Without a key or a team, install finds both.
 			team := cmp.Or(rec.Team, v.file.RuleTeam(server, rec.Repo))
-			if c := machine.Commands(rec.Repo, server, team); c != nil && team != "" {
+			// allow turns on a record of the key of now only.
+			if c := machine.Commands(rec.Repo, server, team); c != nil && team != "" && rec.Repo == keyNow(rec, v.remotes) {
 				entry.Commands = c[:1]
 			} else {
 				entry.Commands = []string{install()}
@@ -357,6 +395,19 @@ func (w *worker) evaluate(ctx context.Context) {
 		}
 	}
 	w.apply(ctx, v, static, run)
+}
+
+// keyNow is the key the repo is sent under, by the remote basisOf takes.
+func keyNow(rec machine.Repo, remotes []machine.Remote) string {
+	name := cmp.Or(redacted(rec.Remote), "origin")
+	i := slices.IndexFunc(remotes, func(r machine.Remote) bool { return r.Name == name })
+	if i < 0 && rec.Remote == "" && len(remotes) == 1 {
+		i = 0
+	}
+	if i < 0 || len(remotes[i].Keys) == 0 {
+		return ""
+	}
+	return remotes[i].Keys[0]
 }
 
 // held fills the entry of a held repo, with the commands that would settle it.

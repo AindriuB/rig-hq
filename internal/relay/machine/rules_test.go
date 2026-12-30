@@ -3,6 +3,7 @@ package machine
 import (
 	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -363,4 +364,93 @@ func TestOnePartKeyPattern(t *testing.T) {
 			t.Errorf("%q is taken", bad)
 		}
 	}
+}
+
+func TestRulesAnExactRuleForEachKeyOfARepoTurnedOff(t *testing.T) { // f-gr7h (1)
+	f := File{V: Version, Rules: []Rule{allow("h/o/a", "b", "t"), allow("h/p/*", "b", "t")},
+		Repos: []Repo{{CommonDir: "/x", Server: "a"}}}
+	d, err := f.Decide("/x", "b", []Remote{rem("origin", "h/o/a"), rem("up", "h/p/c")})
+	if err != nil || d.Why != OffElsewhere || d.Key != "h/p/c" {
+		t.Fatalf("%+v %v", d, err)
+	}
+}
+
+func TestRulesARepoTurnedOffNeedsOneExactRule(t *testing.T) { // f-gr7h (2)
+	f := File{V: Version, Rules: []Rule{allow("h/o/*", "b", "t")}, Repos: []Repo{{CommonDir: "/x", Server: "a"}}}
+	d, err := f.Decide("/x", "b", []Remote{rem("origin", "h/o/a*b")})
+	if err != nil || d.Why != OffElsewhere {
+		t.Fatalf("%+v %v", d, err)
+	}
+}
+
+// put writes a file, and the folders to it.
+func put(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRulesAnOffRecordHoldsItsFolder(t *testing.T) { // f-bh05
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := func(name string) string { return filepath.Join(root, filepath.FromSlash(name)) }
+	for _, dir := range []string{"plain/.git", "sep.git", "super/.git", "super/.git/modules/sub", "bare.git", "old.git"} {
+		put(t, in(dir+"/HEAD"), "ref: refs/heads/main\n")
+	}
+	put(t, in("sep/.git"), "gitdir: "+in("sep.git")+"\n")
+	put(t, in("super/sub/.git"), "gitdir: ../.git/modules/sub\n")
+	put(t, in("plain/.git/worktrees/wt/commondir"), "../..\n")
+	put(t, in("wt/.git"), "gitdir: "+in("plain/.git/worktrees/wt")+"\n")
+	put(t, in("plain/deep/file"), "")
+	guess := func(folder string) Repo {
+		return Repo{CommonDir: filepath.Join(in(folder), ".git"), Path: in(folder), Server: "a"}
+	}
+	keyed := guess("plain/deep")
+	keyed.Repo = "h/o/a"
+	moved := Repo{CommonDir: in("gone.git"), Path: in("sep"), Repo: "h/o/a", Server: "a"}
+	for name, c := range map[string]struct {
+		rec    Repo
+		common string
+		off    bool
+	}{
+		"a separate git directory":  {guess("sep"), "sep.git", true},
+		"a submodule":               {guess("super/sub"), "super/.git/modules/sub", true},
+		"not the superproject":      {guess("super/sub"), "super/.git", false},
+		"a linked worktree":         {guess("wt"), "plain/.git", true},
+		"a bare repo":               {guess("bare.git"), "bare.git", true},
+		"a folder inside":           {guess("plain/deep"), "plain/.git", true},
+		"a folder inside, with key": {keyed, "plain/.git", false},
+		"a moved git directory":     {moved, "sep.git", true},
+		"another folder":            {guess("sep"), "plain/.git", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := File{V: Version, Rules: []Rule{allow("h/o/*", "a", "t")}, Repos: []Repo{c.rec}}
+			d, err := f.Decide(in(c.common), "a", []Remote{rem("origin", "h/o/a")})
+			if err != nil || d.Allowed == c.off {
+				t.Fatalf("%+v %v", d, err)
+			}
+			if f.Repos[0] != c.rec {
+				t.Errorf("Decide changed the file: %+v", f.Repos)
+			}
+		})
+	}
+	t.Run("merged with the record of the directory", func(t *testing.T) {
+		f := File{V: Version, Repos: []Repo{{CommonDir: in("sep.git"), Server: "a", On: true}, guess("sep")}}
+		if !f.Adopt(in("sep.git")) || len(f.Repos) != 1 || f.Repos[0].On || f.Adopt(in("sep.git")) {
+			t.Fatalf("%+v", f.Repos)
+		}
+	})
+	t.Run("a directory that is still a repo keeps its record", func(t *testing.T) {
+		f := File{V: Version, Repos: []Repo{{CommonDir: in("old.git"), Path: in("sep"), Server: "a"}}}
+		want := []Repo{{CommonDir: in("old.git"), Server: "a"}, {CommonDir: in("sep.git"), Path: in("sep"), Server: "a"}}
+		if !f.Adopt(in("sep.git")) || !slices.Equal(f.Repos, want) {
+			t.Fatalf("%+v", f.Repos)
+		}
+	})
 }

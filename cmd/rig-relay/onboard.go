@@ -593,6 +593,7 @@ func installCmd(ctx context.Context, args []string, getenv func(string) string, 
 			return in.fail("install: %v", err)
 		}
 	}
+	mf.Adopt(common)
 	serverFor(&c, getenv, mf, common)
 	if !withRepo && c.server == "" {
 		// The service takes each repo's server from the rules; loadConf needs one.
@@ -792,6 +793,7 @@ func (in *installer) addRepo(ctx context.Context, common string, fl repoFlags) i
 	if err != nil {
 		return in.fail("install: %v", err)
 	}
+	mf.Adopt(common)
 	prior, _ := recordOf(mf, common, server)
 	// What an older relay saved for this clone is still read.
 	cloneID, _ := state.NewReader(common, server).CloneID()
@@ -953,6 +955,7 @@ func (in *installer) addRepo(ctx context.Context, common string, fl repoFlags) i
 	// Each other remote that no rule covers is asked about.
 	allow := []string{repoKey}
 	var others []string
+	why := map[string]string{} // of each of others
 	for _, r := range remotes {
 		for _, key := range r.Keys {
 			one, err := unrecorded(mf, common, server).Decide(common, server, []machine.Remote{{Name: r.Name, Keys: []string{key}}})
@@ -963,7 +966,11 @@ func (in *installer) addRepo(ctx context.Context, common string, fl repoFlags) i
 			covered := one.Allowed || machine.Commands(key, "", "") == nil && mf.RuleTeam(server, key) != ""
 			if key != repoKey && !covered && !slices.Contains(others, key) {
 				others = append(others, key)
-				fmt.Fprintf(in.stderr, "rig-relay: install: remote %q: no allow rule for %q\n", r.Name, key)
+				why[key] = fmt.Sprintf("no allow rule for %q", key)
+				if one.Why == machine.OffElsewhere {
+					why[key] = fmt.Sprintf("the repo was turned off, so a rule for an owner does not send %q", key)
+				}
+				fmt.Fprintf(in.stderr, "rig-relay: install: remote %q: %s\n", r.Name, why[key])
 			}
 		}
 	}
@@ -997,6 +1004,7 @@ func (in *installer) addRepo(ctx context.Context, common string, fl repoFlags) i
 	// the repo by itself meanwhile.
 	var had bool
 	err = machine.Update(in.machine, func(m *machine.File) error {
+		m.Adopt(common)
 		// As it was before the rule, which turns a repo that is off on again.
 		prior, had = recordOf(*m, common, server)
 		was := slices.Clone(m.Repos)
@@ -1031,11 +1039,12 @@ func (in *installer) addRepo(ctx context.Context, common string, fl repoFlags) i
 		return in.fail("install: %v", err)
 	}
 	if !yes {
-		var commands []string
+		var commands, reasons []string
 		for _, k := range others {
 			commands = append(commands, machine.Commands(k, server, team)...)
+			reasons = append(reasons, why[k])
 		}
-		return heldReport(f, fmt.Sprintf("no allow rule for %s", strings.Join(others, ", ")), commands, in.asJSON, in.stdout)
+		return heldReport(f, strings.Join(reasons, "; "), commands, in.asJSON, in.stdout)
 	}
 
 	// restore puts the pair back as it was. A token stored meanwhile stays
@@ -1094,8 +1103,11 @@ func (in *installer) addRepo(ctx context.Context, common string, fl repoFlags) i
 		if err != nil {
 			return "", err
 		}
-		// The record is off while install works, which must not hold it.
-		d, err := unrecorded(m, common, server).Decide(common, server, machineRemotes(now))
+		// The record is off while install works, which must not hold it, nor may
+		// another server's where no rule can name the repo.
+		m = unrecorded(m, common, server)
+		m.Repos = append(m.Repos, machine.Repo{CommonDir: common, Server: server, On: true})
+		d, err := m.Decide(common, server, machineRemotes(now))
 		if err != nil {
 			return "", err
 		}
@@ -1397,6 +1409,7 @@ func uninstallRepo(ctx context.Context, c common, repo string, getenv func(strin
 	if merr == nil {
 		mf, merr = machine.Load(mpath)
 	}
+	mf.Adopt(gitDir)
 	records := repoRecords(mf, gitDir, given, absRepo)
 	named := c.server // what a flag or variable names
 	if named == "" {
@@ -1747,6 +1760,7 @@ func turnOff(ctx context.Context, mpath, gitDir, absRepo, chosen string, records
 			}
 			return nil
 		}
+		f.Adopt(gitDir)
 		var servers []string
 		for _, r := range records {
 			servers = append(servers, r.Server)
