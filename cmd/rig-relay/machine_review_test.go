@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/AindriuB/rig-hq/internal/relay/repos"
 	"github.com/AindriuB/rig-hq/internal/relay/state"
 )
 
@@ -154,5 +156,36 @@ func TestMachineCmdInstallSavesALoginRenewedForItsLastRequest(t *testing.T) { //
 	cred, err := e.cred(e.server)
 	if want := fmt.Sprintf("r%d", issued.Load()); err != nil || !closed.Load() || cred.Refresh != want {
 		t.Fatalf("stored %q, the issuer's last is %q (closed %t) %v", cred.Refresh, want, closed.Load(), err)
+	}
+}
+
+func TestMachineCmdScanWithNoKnownServerNamesNone(t *testing.T) { // f-rgz3
+	old := repos.TempRoots
+	repos.TempRoots = nil
+	t.Cleanup(func() { repos.TempRoots = old })
+	for name, servers := range map[string][]string{"a clean machine": nil, "two servers": {"https://a.example", "https://b.example"}} {
+		t.Run(name, func(t *testing.T) {
+			e := newIenv(t)
+			cfg := filepath.Join(e.cfgDir, "config.json")
+			for i, s := range servers {
+				if code, _, errOut := e.run("", "allow", fmt.Sprintf("github.com/Elsewhere/r%d", i), "--server", s, "--team", "t1", "--config", cfg); code != 0 {
+					t.Fatalf("allow: %d %s", code, errOut)
+				}
+			}
+			root := t.TempDir()
+			dir := e.newRepo(filepath.Join(root, "in"), "In")
+			for _, args := range [][]string{
+				{"-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "x"},
+				{"update-ref", "refs/rig/tasks/t-1", "HEAD"},
+			} {
+				if o, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+					t.Fatalf("git %v: %v %s", args, err, o)
+				}
+			}
+			code, out, errOut := e.run("", "install", "--scan", root, "--rig", filepath.Join(e.bin, "rig"), "--config", cfg)
+			if code != 0 || !strings.Contains(out, "rig-relay allow 'github.com/Org/In' --server 'URL'") || strings.Contains(out, "localhost") {
+				t.Fatalf("exit %d %s %s", code, out, errOut)
+			}
+		})
 	}
 }

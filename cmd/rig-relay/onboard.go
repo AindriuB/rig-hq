@@ -397,6 +397,7 @@ type installer struct {
 	log            *slog.Logger
 	svc            install.Machine
 	spec           install.MachineSpec
+	noServer       bool // no server is known: cfg.Server is a stand-in
 }
 
 func (in *installer) usageErr(format string, a ...any) int {
@@ -520,7 +521,7 @@ func installCmd(ctx context.Context, args []string, getenv func(string) string, 
 	if !withRepo && c.server == "" {
 		// The service takes each repo's server from the rules; loadConf needs one.
 		if saved, err := relayconf.ReadSaved(in.cfgPath, ""); getenv("RIGHQ_RELAY_SERVER") == "" && (err != nil || saved.Server == "") {
-			c.server = "http://localhost"
+			c.server, in.noServer = "http://localhost", true
 		}
 	}
 	var lerr bytes.Buffer
@@ -635,7 +636,11 @@ func (in *installer) scan(ctx context.Context, root string) error {
 			}
 			fmt.Fprintf(in.text, "held: %s: %s\n", path, d.Reason())
 			if d.Why == machine.NoRule {
-				for _, cmd := range machine.Commands(d.Key, in.cfg.Server, "") {
+				server := in.cfg.Server
+				if in.noServer {
+					server = ""
+				}
+				for _, cmd := range machine.Commands(d.Key, server, "") {
 					fmt.Fprintf(in.text, "next: %s\n", cmd)
 				}
 			}
