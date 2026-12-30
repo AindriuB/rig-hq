@@ -12,11 +12,13 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/AindriuB/rig-hq/internal/relay/install"
+	"github.com/AindriuB/rig-hq/internal/relay/machine"
 	"github.com/AindriuB/rig-hq/internal/relay/relayconf"
 	"github.com/AindriuB/rig-hq/internal/relay/secret"
 )
@@ -298,10 +300,9 @@ func TestRevokeProofOwnToken(t *testing.T) { // AC4
 }
 
 // scenDeletedClone: installed at P, P removed, uninstall --repo P.
-func scenDeletedClone(t *testing.T, kMissing bool) (*proof, string) {
+func scenDeletedClone(t *testing.T, kMissing bool) *proof {
 	e := newIenv(t)
 	e.installed()
-	unit := e.unit(".service")
 	if kMissing {
 		e.deleteK(e.svcAccount())
 	}
@@ -310,7 +311,7 @@ func scenDeletedClone(t *testing.T, kMissing bool) (*proof, string) {
 	}
 	p := &proof{e: e}
 	p.run(t, "uninstall deleted", 0, func() (int, string, string) { return e.at(e.repo, "uninstall") })
-	return p, unit
+	return p
 }
 
 func TestRevokeProofDeletedClone(t *testing.T) { // AC5
@@ -320,12 +321,10 @@ func TestRevokeProofDeletedClone(t *testing.T) { // AC5
 			name, tok = "K missing", "tok"
 		}
 		t.Run(name, func(t *testing.T) {
-			p, unit := scenDeletedClone(t, kMissing)
+			p := scenDeletedClone(t, kMissing)
 			p.check(t)
 			e := p.e
-			if _, err := os.Stat(unit); err == nil {
-				t.Error("unit remains")
-			}
+			e.checkOff()
 			if d := e.deletes(); len(d) != 1 || d[0].Path != "/v1/relay-tokens/tok-id-1" || d[0].Token != tok {
 				t.Errorf("DELETEs %+v, want one of tok-id-1 with %s", d, tok)
 			}
@@ -346,7 +345,7 @@ func TestRevokeProofNotARepository(t *testing.T) { // AC5, f-xf89: P exists, its
 		t.Run(name, func(t *testing.T) {
 			e := newIenv(t)
 			e.installed()
-			id, unit := e.cloneID(), e.unit(".service")
+			id := e.cloneID()
 			if err := os.RemoveAll(filepath.Join(e.repo, ".git")); err != nil {
 				t.Fatal(err)
 			}
@@ -358,9 +357,7 @@ func TestRevokeProofNotARepository(t *testing.T) { // AC5, f-xf89: P exists, its
 			p := &proof{e: e}
 			p.run(t, "uninstall", 0, func() (int, string, string) { return e.at(e.repo, "uninstall") })
 			p.check(t)
-			if _, err := os.Stat(unit); err == nil {
-				t.Error("unit remains")
-			}
+			e.checkOff()
 			if !e.hq.revoked["tok-id-1"] || e.hasK(svcAccount(e.server, id)) || e.recordID(id) != "" {
 				t.Error("the token was not revoked and cleared")
 			}
@@ -371,7 +368,7 @@ func TestRevokeProofNotARepository(t *testing.T) { // AC5, f-xf89: P exists, its
 func TestRevokeProofGitfileDangling(t *testing.T) { // f-mekm: git 2.56 wording, any git version
 	e := newIenv(t)
 	e.installed()
-	id, unit := e.cloneID(), e.unit(".service")
+	id := e.cloneID()
 	if err := os.RemoveAll(filepath.Join(e.repo, ".git")); err != nil {
 		t.Fatal(err)
 	}
@@ -381,9 +378,7 @@ func TestRevokeProofGitfileDangling(t *testing.T) { // f-mekm: git 2.56 wording,
 	pr := &proof{e: e}
 	pr.run(t, "uninstall", 0, func() (int, string, string) { return e.at(e.repo, "uninstall") })
 	pr.check(t)
-	if _, err := os.Stat(unit); err == nil {
-		t.Error("unit remains")
-	}
+	e.checkOff()
 	if !e.hq.revoked["tok-id-1"] || e.hasK(svcAccount(e.server, id)) || e.recordID(id) != "" {
 		t.Error("the token was not revoked and cleared")
 	}
@@ -406,7 +401,7 @@ func scenDeletedCloneDown(t *testing.T) *proof {
 func TestRevokeProofDeletedCloneRetry(t *testing.T) { // AC6
 	e := newIenv(t)
 	e.installed()
-	unit, id := e.unit(".service"), e.cloneID()
+	id := e.cloneID()
 	if err := os.RemoveAll(e.repo); err != nil {
 		t.Fatal(err)
 	}
@@ -415,9 +410,7 @@ func TestRevokeProofDeletedCloneRetry(t *testing.T) { // AC6
 	r := p.run(t, "uninstall, HQ down", 1, func() (int, string, string) { return e.at(e.repo, "uninstall") })
 	errText := r.errText
 	contain(t, errText, "tok-id-1", adminRevoke)
-	if _, err := os.Stat(unit); err == nil {
-		t.Error("unit remains")
-	}
+	e.checkOff()
 	if !e.hasK(svcAccount(e.server, id)) || e.recordID(id) != "tok-id-1" {
 		t.Fatal("K or R was dropped")
 	}
@@ -509,6 +502,14 @@ func TestRevokeProofDeletedCloneRecords(t *testing.T) { // AC7
 	})
 }
 
+// noMachineFile leaves no place that names the server but the flags.
+func (e *ienv) noMachineFile() {
+	e.t.Helper()
+	if err := os.Remove(filepath.Join(e.cfgDir, "machine.json")); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
 func (e *ienv) bareFlags(skip ...string) []string {
 	f := e.flags()
 	var out []string
@@ -581,15 +582,17 @@ func TestRevokeProofUnknownToken(t *testing.T) { // AC14
 			if c.flags != nil {
 				flags = c.flags(e)
 			}
-			unit := e.unit(".service")
+			if strings.HasPrefix(c.name, "no server") {
+				e.noMachineFile()
+			}
 			p := &proof{e: e}
 			p.run(t, c.name, 1, func() (int, string, string) {
 				return e.run("", append([]string{"uninstall", "--repo", e.repo}, flags...)...)
 			})
 			p.check(t)
 			r := p.last()
-			if _, err := os.Stat(unit); err == nil {
-				t.Error("the unit was not removed")
+			if c.flags == nil { // else there is no machine.json to record it in
+				e.checkOff()
 			}
 			if strings.Contains(r.out, "service token revoked") && c.deletes == 0 {
 				t.Errorf("claims a revocation: %q", r.out)
@@ -625,6 +628,7 @@ func TestRevokeProofUnknownToken(t *testing.T) { // AC14
 		e.installed()
 		e.setRecord(func(r *relayconf.Clone) { r.ServiceTokenID = "" })
 		acct := e.svcAccount()
+		e.noMachineFile()
 		if code, _, _ := e.run("", append([]string{"uninstall", "--repo", e.repo}, e.bareFlags("--server")...)...); code != 1 {
 			t.Fatalf("first run exit %d", code)
 		}
@@ -643,6 +647,7 @@ func TestRevokeProofUnknownToken(t *testing.T) { // AC14
 		e := newIenv(t)
 		e.installed()
 		id := e.cloneID()
+		e.noMachineFile()
 		if err := os.RemoveAll(e.repo); err != nil {
 			t.Fatal(err)
 		}
@@ -742,10 +747,9 @@ func TestRevokeProofNoSecrets(t *testing.T) { // AC13
 	ps := []*proof{
 		scenInstallStoreFails(t), scenInstallSyncFails(t), scenUninstallAfterRerun(t), scenUninstallDownFresh(t),
 		scenRecordOnly(t, 404), scenFallback(t, true, 0, 404), scenDeletedRecordsRun(t), scenDeletedCloneDown(t),
-		scenOldServiceUninstall(t), scenOldServiceInstall(t),
 	}
 	for _, kMissing := range []bool{false, true} {
-		p, _ := scenDeletedClone(t, kMissing)
+		p := scenDeletedClone(t, kMissing)
 		ps = append(ps, p)
 	}
 	for _, p := range ps {
@@ -776,203 +780,6 @@ func (e *ienv) plant(path string) string {
 	return f
 }
 
-type oldEnv struct {
-	e           *ienv
-	wt, wt2, s  string
-	synced, old string // file the rig stand-in writes when the old unit exists at sync time; the old unit
-}
-
-func newOldEnv(t *testing.T) *oldEnv {
-	e := newIenv(t)
-	wt := e.worktree()
-	wt2 := filepath.Join(t.TempDir(), "wt2")
-	e.gitRemote("worktree", "add", "-q", "-b", "wt2", wt2)
-	s := filepath.Join(e.repo, "pkg", "deep")
-	if err := os.MkdirAll(s, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	e.installed()
-	return &oldEnv{e: e, wt: wt, wt2: wt2, s: s, synced: filepath.Join(e.bin, "synced")}
-}
-
-// watch makes the rig stand-in note whether the old unit still exists when a sync runs.
-func (o *oldEnv) watch(old string) {
-	o.old = old
-	o.e.write(filepath.Join(o.e.bin, "rig"), "#!/bin/sh\nif [ \"$1\" = events ] && [ -f '"+old+"' ]; then echo present >> '"+o.synced+"'; fi\n"+strings.TrimPrefix(ienvRig, "#!/bin/sh\n"))
-}
-
-func scenOldServiceInstall(t *testing.T) *proof {
-	o := newOldEnv(t)
-	o.watch(o.e.plant(o.wt))
-	p := &proof{e: o.e}
-	p.run(t, "install from the main tree", 0, func() (int, string, string) { return o.e.at(o.e.repo, "install") })
-	return p
-}
-
-func scenOldServiceUninstall(t *testing.T) *proof {
-	o := newOldEnv(t)
-	o.e.plant(o.wt)
-	p := &proof{e: o.e}
-	p.run(t, "uninstall from a worktree", 0, func() (int, string, string) { return o.e.at(o.wt, "uninstall") })
-	return p
-}
-
-func TestUpgradeOldService(t *testing.T) { // AC10
-	froms := func(o *oldEnv) map[string]string {
-		return map[string]string{"M": o.e.repo, "L": o.wt, "other worktree": o.wt2}
-	}
-	for _, cmd := range []string{"install", "uninstall"} {
-		for _, name := range []string{"M", "L", "other worktree", "subdirectory"} {
-			t.Run(cmd+" from "+name, func(t *testing.T) {
-				o := newOldEnv(t)
-				e := o.e
-				from, oldPath := froms(o)[name], o.wt
-				if name == "subdirectory" {
-					from, oldPath = o.s, o.s
-				}
-				old := e.plant(oldPath)
-				o.watch(old)
-				before := e.hq.minted
-				p := &proof{e: e}
-				p.run(t, cmd+" from "+name, 0, func() (int, string, string) { return e.at(from, cmd) })
-				p.check(t)
-				if _, err := os.Stat(old); err == nil {
-					t.Error("the old unit remains")
-				}
-				if cmd == "install" {
-					if u := e.units(); len(u) != 1 || u[0] != e.unit(".service") {
-						t.Errorf("units %v, want only %s", u, e.unit(".service"))
-					}
-					if b, _ := os.ReadFile(o.synced); len(b) != 0 {
-						t.Error("the old unit was still there when the foreground sync ran")
-					}
-					if e.hq.minted != before+1 {
-						t.Errorf("minted %d times", e.hq.minted-before)
-					}
-				} else if u := e.units(); len(u) != 0 {
-					t.Errorf("units after uninstall: %v", u)
-				}
-			})
-		}
-	}
-
-	// The real pre-117 state: a unit keyed by L or S, no clone record, no
-	// clone-id, no unit at M.
-	for _, cmd := range []string{"install", "uninstall"} {
-		for _, name := range []string{"M", "L", "other worktree", "subdirectory"} {
-			t.Run("pre-117 "+cmd+" from "+name, func(t *testing.T) {
-				e := newIenv(t)
-				wt := e.worktree()
-				wt2 := filepath.Join(t.TempDir(), "wt2")
-				e.gitRemote("worktree", "add", "-q", "-b", "wt2", wt2)
-				s := filepath.Join(e.repo, "pkg", "deep")
-				if err := os.MkdirAll(s, 0o755); err != nil {
-					t.Fatal(err)
-				}
-				e.login()
-				from, oldPath := map[string]string{"M": e.repo, "L": wt, "other worktree": wt2}[name], wt
-				if name == "subdirectory" {
-					from, oldPath = s, s
-				}
-				old := e.plant(oldPath)
-				p := &proof{e: e}
-				p.run(t, cmd, 0, func() (int, string, string) { return e.at(from, cmd) })
-				p.check(t)
-				if _, err := os.Stat(old); err == nil {
-					t.Error("the old unit remains")
-				}
-				if cmd == "uninstall" && len(e.units()) != 0 {
-					t.Errorf("units after uninstall: %v", e.units())
-				}
-			})
-		}
-	}
-
-	// Units that stay: the old path is named by another clone's record, is now
-	// another clone, or the records cannot be read.
-	stays := map[string]func(o *oldEnv){
-		"named by another clone's record": func(o *oldEnv) {
-			canon, _ := install.AbsRepo(o.wt)
-			err := relayconf.UpdateSaved(filepath.Join(o.e.cfgDir, "config.json"), "", func(s *relayconf.Saved) error {
-				s.Clones["other"] = relayconf.Clone{Path: canon}
-				return nil
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-		},
-		"named by another clone's service id": func(o *oldEnv) {
-			canon, _ := install.AbsRepo(o.wt)
-			err := relayconf.UpdateSaved(filepath.Join(o.e.cfgDir, "config.json"), "", func(s *relayconf.Saved) error {
-				s.Clones["other"] = relayconf.Clone{Path: "/elsewhere", ServiceID: install.ID(canon)}
-				return nil
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-		},
-		"now in another clone": func(o *oldEnv) {
-			if err := os.RemoveAll(o.wt); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.MkdirAll(o.wt, 0o755); err != nil {
-				t.Fatal(err)
-			}
-			o.e.gitRemote("init", "-q", o.wt)
-		},
-		"records unreadable": func(o *oldEnv) {
-			if err := os.WriteFile(filepath.Join(o.e.cfgDir, "config.json"), []byte("{bad"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-		},
-	}
-	for name, setup := range stays {
-		for _, cmd := range []string{"install", "uninstall"} {
-			t.Run(cmd+" leaves a unit "+name, func(t *testing.T) {
-				o := newOldEnv(t)
-				e := o.e
-				old := e.plant(o.wt)
-				setup(o)
-				base := len(e.systemctlCalls())
-				e.at(e.repo, cmd)
-				if _, err := os.Stat(old); err != nil {
-					t.Errorf("the unit was removed: %v", err)
-				}
-				a, _ := install.AbsRepo(o.wt)
-				for _, c := range e.systemctlCalls()[base:] {
-					if strings.Contains(c, "rig-relay-"+install.ID(a)+".") {
-						t.Errorf("the service was touched: %s", c)
-					}
-				}
-			})
-		}
-	}
-
-	// A removal that fails exits 1; install stops before the mint.
-	for _, cmd := range []string{"install", "uninstall"} {
-		t.Run(cmd+" exits 1 when the old service stays", func(t *testing.T) {
-			o := newOldEnv(t)
-			e := o.e
-			canon, _ := install.AbsRepo(o.wt)
-			e.plant(o.wt)
-			e.write(filepath.Join(e.bin, "systemctl"), "#!/bin/sh\necho \"systemctl $*\" >> '"+e.calls+"'\n[ \"$2\" = is-active ] && echo active\ncase \"$*\" in *disable*rig-relay-"+install.ID(canon)+"*) echo boom >&2; exit 1;; esac\nexit 0\n")
-			before := e.hq.minted
-			code, _, errText := e.at(e.repo, cmd)
-			if code != 1 || !strings.Contains(errText, "old service") {
-				t.Fatalf("exit %d: %s", code, errText)
-			}
-			if cmd == "install" && e.hq.minted != before {
-				t.Error("install went on to mint a token")
-			}
-			if cmd == "uninstall" {
-				if _, err := os.Stat(e.unit(".service")); err == nil {
-					t.Error("the clone's own unit was left")
-				}
-			}
-		})
-	}
-}
-
 // hqDown flips the fake HQ's outage under its lock; the handler reads it concurrently.
 func (e *ienv) hqDown(down bool) {
 	e.hq.mu.Lock()
@@ -1001,27 +808,6 @@ func (e *ienv) brokenGit() (restore func()) {
 	}
 }
 
-// --- AC8 (f-jwyk) gone worktree ---------------------------------------------
-
-func TestUpgradeOldServiceGoneWorktree(t *testing.T) { // AC10: a worktree whose directory is gone
-	for _, cmd := range []string{"install", "uninstall"} {
-		t.Run(cmd, func(t *testing.T) {
-			o := newOldEnv(t)
-			e := o.e
-			old := e.plant(o.wt)
-			if err := os.RemoveAll(o.wt); err != nil {
-				t.Fatal(err)
-			}
-			p := &proof{e: e}
-			p.run(t, cmd, 0, func() (int, string, string) { return e.at(e.repo, cmd) })
-			p.check(t)
-			if _, err := os.Stat(old); err == nil {
-				t.Error("the unit of the gone worktree remains")
-			}
-		})
-	}
-}
-
 // --- AC15 -----------------------------------------------------------------
 
 // couldNotCheck asserts the Rule's refusal: exit 1, unit removed, no DELETE, K kept, the words.
@@ -1029,9 +815,7 @@ func couldNotCheck(t *testing.T, e *ienv, id0 string, p *proof, unit string, wan
 	t.Helper()
 	p.check(t)
 	r := p.last()
-	if _, err := os.Stat(unit); err == nil {
-		t.Error("the unit was not removed")
-	}
+	e.checkOff()
 	if d := e.deletes(); len(d) != 0 {
 		t.Errorf("DELETEs %+v, want none", d)
 	}
@@ -1065,7 +849,7 @@ func TestRevokeProofCouldNotCheck(t *testing.T) { // AC15
 	t.Run("a deleted P is deleted even when git cannot run", func(t *testing.T) {
 		e := newIenv(t)
 		e.installed()
-		id0, unit := e.cloneID(), e.unit(".service")
+		id0 := e.cloneID()
 		if err := os.RemoveAll(e.repo); err != nil {
 			t.Fatal(err)
 		}
@@ -1073,9 +857,7 @@ func TestRevokeProofCouldNotCheck(t *testing.T) { // AC15
 		p := &proof{e: e}
 		p.run(t, "uninstall", 0, func() (int, string, string) { return e.at(e.repo, "uninstall") })
 		p.check(t)
-		if _, err := os.Stat(unit); err == nil {
-			t.Error("unit remains")
-		}
+		e.checkOff()
 		if !e.hq.revoked["tok-id-1"] || e.hasK(svcAccount(e.server, id0)) || e.recordID(id0) != "" {
 			t.Error("the token was not revoked and cleared")
 		}
@@ -1142,7 +924,6 @@ func TestRevokeProofCouldNotCheck(t *testing.T) { // AC15
 				e := newIenv(t)
 				e.installed()
 				id0 := e.cloneID()
-				unit := e.unit(".service")
 				if kind == "deleted" {
 					if err := os.RemoveAll(e.repo); err != nil {
 						t.Fatal(err)
@@ -1186,10 +967,8 @@ func TestRevokeProofCouldNotCheck(t *testing.T) { // AC15
 				if len(e.deletes()) != 0 || !e.hasK(svcAccount(e.server, id0)) {
 					t.Error("a DELETE was sent or K was dropped")
 				}
-				if cause != "no config path" || runtime.GOOS == "linux" {
-					if _, err := os.Stat(unit); err == nil {
-						t.Error("the unit was not removed")
-					}
+				if cause == "unparseable" { // else machine.json has no path
+					e.checkOff()
 				}
 			})
 		}
@@ -1215,7 +994,7 @@ func TestRevokeProofClonedAgain(t *testing.T) { // AC16
 		t.Run(from, func(t *testing.T) {
 			e := newIenv(t)
 			e.installed()
-			id, unit := e.cloneID(), e.unit(".service")
+			id := e.cloneID()
 			e.reclone()
 			repo := e.repo
 			if from == "subdirectory" {
@@ -1224,9 +1003,7 @@ func TestRevokeProofClonedAgain(t *testing.T) { // AC16
 			p := &proof{e: e}
 			p.run(t, "uninstall", 0, func() (int, string, string) { return e.at(repo, "uninstall") })
 			p.check(t)
-			if _, err := os.Stat(unit); err == nil {
-				t.Error("unit remains")
-			}
+			e.checkOff()
 			if d := e.deletes(); len(d) != 1 || d[0].Path != "/v1/relay-tokens/tok-id-1" || d[0].Token != "svc-secret-1" {
 				t.Errorf("DELETEs %+v", d)
 			}
@@ -1252,9 +1029,10 @@ func TestRevokeProofClonedAgain(t *testing.T) { // AC16
 		}
 		id := e.cloneIDAt(pkg)
 		canon, _ := install.CanonicalRepo(pkg)
-		if got := e.saved().Clones[id].Path; got != canon {
-			t.Fatalf("record path %q, want %q", got, canon)
+		if !slices.ContainsFunc(e.machineFile().Repos, func(r machine.Repo) bool { return r.Path == canon }) {
+			t.Fatalf("no record with path %q: %+v", canon, e.machineFile().Repos)
 		}
+		e.legacyRecordAt(pkg)
 		if err := os.RemoveAll(filepath.Join(pkg, ".git")); err != nil { // pkg is now a directory of the clone at P
 			t.Fatal(err)
 		}
@@ -1361,9 +1139,8 @@ func TestRevokeProofSavedPath(t *testing.T) { // AC17
 			t.Fatalf("install exit %d, want 1: %s", code, errText)
 		}
 		canon, _ := install.CanonicalRepo(e.repo)
-		r := e.saved().Clones[e.cloneID()]
-		if r.Path != canon || r.ServiceID != install.ID(canon) || r.ServiceTokenID != "tok-id-1" {
-			t.Fatalf("record %+v, want path %s, service id, token id", r, canon)
+		if r := e.record(); r.Path != canon || r.Account != e.svcAccount() {
+			t.Fatalf("record %+v, want path %s and the token's entry", r, canon)
 		}
 		return e
 	}
@@ -1388,8 +1165,8 @@ func TestRevokeProofSavedPath(t *testing.T) { // AC17
 		p := &proof{e: e}
 		p.run(t, "rerun", 0, e.install0)
 		p.check(t)
-		if u := e.units(); len(u) != 1 || u[0] != e.unit(".service") {
-			t.Errorf("units %v, want only %s", u, e.unit(".service"))
+		if u := e.units(); len(u) != 1 || u[0] != e.machineUnit() {
+			t.Errorf("units %v, want only %s", u, e.machineUnit())
 		}
 	})
 }
@@ -1419,9 +1196,10 @@ func noInstallEnv(t *testing.T, kind string) (*ienv, noInstall) {
 	if code, _, errText := e.at(at, "install"); code != 0 {
 		t.Fatalf("install: %d %s", code, errText)
 	}
+	e.legacyRecord()
 	gone, _ := install.AbsRepo(at)
 	path, _ := install.CanonicalRepo(e.repo)
-	n = noInstall{gone: gone, path: path, id: e.cloneID(), unit: e.unit(".service")}
+	n = noInstall{gone: gone, path: path, id: e.cloneID(), unit: e.machineUnit()}
 	remove := at
 	if kind != "a" { // (b) and (c): the clone at P goes
 		remove = e.repo
@@ -1461,8 +1239,8 @@ func TestRevokeProofNoInstall(t *testing.T) { // AC18
 			if !e.hq.revoked["tok-id-1"] || e.hasK(svcAccount(e.server, n.id)) || e.recordID(n.id) != "" {
 				t.Error("the listed command did not revoke and clear")
 			}
-			if _, err := os.Stat(n.unit); err == nil {
-				t.Error("the listed command left the unit")
+			if _, err := os.Stat(n.unit); err != nil {
+				t.Errorf("the service was removed: %v", err)
 			}
 		})
 	}
@@ -1487,6 +1265,7 @@ func TestRevokeProofNoInstall(t *testing.T) { // AC18
 	t.Run("R empty, K live, no server", func(t *testing.T) {
 		t.Setenv("RIGHQ_RELAY_SERVER", "")
 		e, n := noInstallEnv(t, "a")
+		e.noMachineFile()
 		if err := relayconf.UpdateSaved(filepath.Join(e.cfgDir, "config.json"), "", func(s *relayconf.Saved) error {
 			r := s.Clones[n.id]
 			r.ServiceTokenID = ""

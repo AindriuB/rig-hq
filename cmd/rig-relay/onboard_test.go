@@ -16,6 +16,7 @@ import (
 	"github.com/AindriuB/rig-hq/internal/relay/onboard"
 	"github.com/AindriuB/rig-hq/internal/relay/relayconf"
 	"github.com/AindriuB/rig-hq/internal/relay/secret"
+	"github.com/AindriuB/rig-hq/internal/relay/state"
 )
 
 const testInviteCode = "rhqi_ABCDEFGHIJKLMNOPQRSTUVWXYZ"
@@ -58,14 +59,33 @@ func (e *ienv) saved() relayconf.Saved {
 	return s
 }
 
-// cloneID is the one clone record install saved.
+// cloneID is the id of the clone at repo, also after it is gone.
 func (e *ienv) cloneID() string {
 	e.t.Helper()
-	for id := range e.saved().Clones {
-		return id
+	if id, err := state.NewReader(filepath.Join(e.repo, ".git"), "").CloneID(); err == nil && id != "" {
+		e.seen = id
 	}
-	e.t.Fatal("no clone record")
-	return ""
+	if e.seen == "" {
+		e.t.Fatal("no clone id")
+	}
+	return e.seen
+}
+
+// legacyRecord saves in config.json what an older relay saved for this clone,
+// which uninstall still reads and clears.
+func (e *ienv) legacyRecord() {
+	e.t.Helper()
+	k, err := e.cred(e.svcAccount())
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	canon, err := install.CanonicalRepo(e.repo)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	e.setRecord(func(r *relayconf.Clone) {
+		r.Path, r.ServiceID, r.ServiceTokenID = canon, install.ID(canon), k.ID
+	})
 }
 
 func (e *ienv) cred(account string) (credential, error) {
@@ -84,17 +104,16 @@ func TestOnboardInviteInstall(t *testing.T) { // AC1
 	if err != nil || dev.Token != "dev-from-invite" || dev.ExpiresAt.IsZero() {
 		t.Errorf("developer credential %+v %v", dev, err)
 	}
-	s := e.saved()
-	if s.Server != e.server || s.Team != "t1" {
-		t.Errorf("saved server/team %q %q", s.Server, s.Team)
+	if _, err := os.Stat(filepath.Join(e.cfgDir, "config.json")); err == nil {
+		t.Errorf("install wrote config.json: %+v", e.saved())
+	}
+	if rec := e.record(); rec.Server != e.server || rec.Team != "t1" || rec.Account != e.svcAccount() || !rec.On {
+		t.Errorf("record %+v", rec)
 	}
 	id := e.cloneID()
 	svc, err := e.cred("svc:" + id + "@" + e.server)
 	if err != nil || svc.Token != "svc-secret-1" || svc.ID != "tok-id-1" || svc.ExpiresAt.IsZero() {
 		t.Errorf("service credential %+v %v", svc, err)
-	}
-	if s.Clones[id].ServiceTokenID != "tok-id-1" {
-		t.Errorf("record %+v", s.Clones[id])
 	}
 	if p := e.hq.paths(); !strings.Contains(p, "POST /v1/invites/redeem") || !strings.Contains(p, "POST /v1/repo-registrations") || !strings.Contains(p, "POST /v1/relay-tokens") {
 		t.Errorf("requests %s", p)
@@ -102,8 +121,8 @@ func TestOnboardInviteInstall(t *testing.T) { // AC1
 	if len(e.hq.ingest) == 0 || e.hq.ingest[0] != "svc-secret-1" {
 		t.Errorf("sync did not use the service token: %v", e.hq.ingest)
 	}
-	b, err := os.ReadFile(e.unit(".service"))
-	if err != nil || !strings.Contains(string(b), `"--credential" "svc:`+id+`@`+e.server+`"`) {
+	b, err := os.ReadFile(e.machineUnit())
+	if err != nil || !strings.Contains(string(b), `"serve"`) {
 		t.Errorf("unit %v:\n%s", err, b)
 	}
 }
@@ -132,21 +151,21 @@ func TestOnboardTeamPrecedence(t *testing.T) { // AC2
 	if code, _, errOut := e.installPlain(e.invite("t2"), "--invite", "-"); code != 0 {
 		t.Fatalf("invite: exit %d: %s", code, errOut)
 	}
-	if got := e.saved().Clones[e.cloneID()].Team; got != "t2" {
+	if got := e.record().Team; got != "t2" {
 		t.Fatalf("invite team: record has %q", got)
 	}
 	// The clone record (t2) beats a later invite that names t1.
 	if code, _, errOut := e.installPlain(e.invite("t1"), "--invite", "-"); code != 0 {
 		t.Fatalf("record: exit %d: %s", code, errOut)
 	}
-	if got := e.saved().Clones[e.cloneID()].Team; got != "t2" {
+	if got := e.record().Team; got != "t2" {
 		t.Fatalf("record team: %q", got)
 	}
 	// --team beats the record.
 	if code, _, errOut := e.install("--team", "t1"); code != 0 {
 		t.Fatalf("flag: exit %d: %s", code, errOut)
 	}
-	if got := e.saved().Clones[e.cloneID()].Team; got != "t1" {
+	if got := e.record().Team; got != "t1" {
 		t.Fatalf("flag team: %q", got)
 	}
 }
@@ -162,7 +181,7 @@ func TestOnboardOnlyTeam(t *testing.T) { // AC2
 	if code, _, errOut := e.install(); code != 0 {
 		t.Fatalf("exit %d: %s", code, errOut)
 	}
-	if got := e.saved().Clones[e.cloneID()].Team; got != "t1" {
+	if got := e.record().Team; got != "t1" {
 		t.Fatalf("team %q", got)
 	}
 }
@@ -180,10 +199,11 @@ func TestOnboardRemote(t *testing.T) { // AC3
 	if code != 2 || !strings.Contains(errOut, "--remote") {
 		t.Fatalf("exit %d: %s", code, errOut)
 	}
-	if code, _, errOut := e.install("--remote", "up"); code != 0 {
+	// The other remote has no rule, so install asks.
+	if code, _, errOut := e.installPlain("y", "--remote", "up"); code != 0 {
 		t.Fatalf("exit %d: %s", code, errOut)
 	}
-	if got := e.saved().Clones[e.cloneID()].Remote; got != "up" {
+	if got := e.record().Remote; got != "up" {
 		t.Fatalf("saved remote %q", got)
 	}
 	if code, _, errOut := e.install(); code != 0 {
@@ -253,7 +273,7 @@ func TestOnboardSyncFailure(t *testing.T) { // AC5
 	if code != 5 || r.State != "sync_failed" {
 		t.Fatalf("exit %d state %q", code, r.State)
 	}
-	if _, err := os.Stat(e.unit(".service")); err != nil {
+	if _, err := os.Stat(e.machineUnit()); err != nil {
 		t.Errorf("unit not written: %v", err)
 	}
 }
@@ -273,10 +293,10 @@ func TestOnboardRerunRenews(t *testing.T) { // AC6
 	}
 	b, _ := os.ReadFile(e.calls)
 	log := string(b)
-	stop := strings.Index(log, "systemctl --user stop rig-relay-"+e.id()+".service")
+	restart := strings.Index(log, "systemctl --user restart rig-relay-machine.service")
 	mint := strings.Index(log, "MINT")
-	if stop < 0 || mint < 0 || stop > mint {
-		t.Errorf("stop must precede the mint:\n%s", log)
+	if restart < 0 || mint < 0 || restart < mint {
+		t.Errorf("the service starts after the mint:\n%s", log)
 	}
 	svc, err := e.cred(e.svcAccount())
 	if err != nil || svc.ID != "tok-id-2" {
@@ -316,11 +336,11 @@ func TestOnboardMovedClone(t *testing.T) { // AC6
 	if code, _, errOut := e.install(); code != 0 {
 		t.Fatalf("%d %s", code, errOut)
 	}
-	if _, err := os.Stat(oldUnit); err == nil {
-		t.Error("old unit not uninstalled")
+	if _, err := os.Stat(oldUnit); err != nil {
+		t.Errorf("an old per-repo unit is for the move to take away, not install: %v", err)
 	}
-	if got := e.saved().Clones[id]; got.Path == canon {
-		t.Errorf("record still names the old path: %+v", got)
+	if got := e.record(); got.Path == canon {
+		t.Errorf("record names the old path: %+v", got)
 	}
 }
 
@@ -355,6 +375,7 @@ func TestOnboardSignInRequired(t *testing.T) { // AC7
 func TestOnboardStatusNotInstalled(t *testing.T) { // AC8
 	e := newIenv(t)
 	e.login()
+	e.allowRepo() // a repo no rule allows is held, and nothing is asked about it
 	code, r, _, _ := e.statusJSON()
 	if code != 7 || r.State != "not_installed" {
 		t.Fatalf("exit %d state %q", code, r.State)
@@ -412,9 +433,7 @@ func TestOnboardUninstallRevokes(t *testing.T) { // AC9
 	if dev, err := e.cred(e.server); err != nil || dev.Token != "tok" {
 		t.Errorf("developer credential: %+v %v", dev, err)
 	}
-	if _, err := os.Stat(e.unit(".service")); err == nil {
-		t.Error("unit remains")
-	}
+	e.checkOff()
 }
 
 func (e *ienv) uninstall() (int, string, string) {
@@ -439,10 +458,7 @@ func TestOnboardUninstallFallsBack(t *testing.T) { // AC9
 
 func TestOnboardUninstallUnreachable(t *testing.T) { // AC9
 	e := newIenv(t)
-	e.login()
-	if code, _, errOut := e.install(); code != 0 {
-		t.Fatalf("%d %s", code, errOut)
-	}
+	e.installed()
 	id, acct := e.cloneID(), e.svcAccount()
 	e.hq.down = true
 	code, _, errOut := e.uninstall()
@@ -455,9 +471,7 @@ func TestOnboardUninstallUnreachable(t *testing.T) { // AC9
 	if e.saved().Clones[id].ServiceTokenID != "tok-id-1" {
 		t.Error("token id dropped")
 	}
-	if _, err := os.Stat(e.unit(".service")); err == nil {
-		t.Error("unit remains")
-	}
+	e.checkOff()
 }
 
 func TestOnboardNoSecretsInOutput(t *testing.T) { // AC10
@@ -545,7 +559,7 @@ func TestOnboardOIDCSkipsServiceToken(t *testing.T) { // spec "OIDC mode"
 	if len(e.hq.calls("POST", "/v1/relay-tokens")) != 0 {
 		t.Error("minted a service token in OIDC mode")
 	}
-	b, _ := os.ReadFile(e.unit(".service"))
+	b, _ := os.ReadFile(e.machineUnit())
 	if strings.Contains(string(b), "--credential") {
 		t.Errorf("unit names a credential:\n%s", b)
 	}
@@ -682,12 +696,14 @@ func (e *ienv) setRecord(fn func(r *relayconf.Clone)) {
 	}
 }
 
+// installed is an installed repo that an older relay had also recorded.
 func (e *ienv) installed() {
 	e.t.Helper()
 	e.login()
 	if code, _, errOut := e.install(); code != 0 {
 		e.t.Fatalf("install %d %s", code, errOut)
 	}
+	e.legacyRecord()
 }
 
 func TestOnboardUninstallStaleRecord(t *testing.T) { // AC9
@@ -826,7 +842,7 @@ func TestOnboardTeamSavedDefault(t *testing.T) { // AC2
 	if code, _, errOut := e.install(); code != 0 {
 		t.Fatalf("exit %d: %s", code, errOut)
 	}
-	if got := e.saved().Clones[e.cloneID()].Team; got != "t1" {
+	if got := e.record().Team; got != "t1" {
 		t.Errorf("team %q", got)
 	}
 }
@@ -883,15 +899,16 @@ func (e *ienv) servicePathChecks(other string) {
 	if code, _, errOut := e.at(other, "install"); code != 0 {
 		e.t.Fatalf("rerun at %s: %d %s", other, code, errOut)
 	}
-	if u := e.units(); len(u) != 1 || u[0] != e.unit(".service") {
+	if u := e.units(); len(u) != 1 || u[0] != e.machineUnit() {
 		e.t.Errorf("units after the rerun: %v", u)
 	}
 	if code, _, errOut := e.at(other, "uninstall"); code != 0 {
 		e.t.Fatalf("uninstall at %s: %d %s", other, code, errOut)
 	}
-	if u := e.units(); len(u) != 0 {
-		e.t.Errorf("units after uninstall: %v", u)
+	if u := e.units(); len(u) != 1 {
+		e.t.Errorf("the one service went with a repo: %v", u)
 	}
+	e.checkOff()
 	if !e.hq.revoked["tok-id-2"] {
 		e.t.Errorf("token not revoked: %s", e.hq.paths())
 	}
@@ -916,8 +933,8 @@ func TestOnboardServicePathSubdirectory(t *testing.T) { // AC15
 	if code, _, errOut := f.at(sub, "install"); code != 0 {
 		t.Fatalf("%d %s", code, errOut)
 	}
-	if u := f.units(); len(u) != 1 || u[0] != f.unit(".service") {
-		t.Errorf("units: %v, want only %s", u, f.unit(".service"))
+	if u := f.units(); len(u) != 1 || u[0] != f.machineUnit() {
+		t.Errorf("units: %v, want only %s", u, f.machineUnit())
 	}
 }
 
@@ -970,11 +987,11 @@ func TestOnboardServicePathWorktreeNoRecord(t *testing.T) { // AC15
 	if code, _, errOut := e.at(wt, "install"); code != 0 {
 		t.Fatalf("%d %s", code, errOut)
 	}
-	if u := e.units(); len(u) != 1 || u[0] != e.unit(".service") {
-		t.Errorf("units %v, want only the main working tree's %s", u, e.unit(".service"))
+	if u := e.units(); len(u) != 1 || u[0] != e.machineUnit() {
+		t.Errorf("units %v, want only the main working tree's %s", u, e.machineUnit())
 	}
 	canon, _ := install.CanonicalRepo(e.repo)
-	if got := e.saved().Clones[e.cloneID()].Path; got != canon {
+	if got := e.record().Path; got != canon {
 		t.Errorf("record path %q, want %q", got, canon)
 	}
 }
@@ -982,21 +999,20 @@ func TestOnboardServicePathWorktreeNoRecord(t *testing.T) { // AC15
 func TestOnboardMovedCloneStatusUninstall(t *testing.T) { // AC15
 	e := newIenv(t)
 	e.installed()
-	oldUnit := e.unit(".service")
 	moved := filepath.Join(t.TempDir(), "moved")
 	if err := os.Rename(e.repo, moved); err != nil {
 		t.Fatal(err)
 	}
 	code, out, errOut := e.at(moved, "status", "--json")
 	var r onboard.Report
-	if err := json.Unmarshal([]byte(out), &r); err != nil || !r.Service.Installed {
+	if err := json.Unmarshal([]byte(out), &r); err != nil || r.Repo == "" {
 		t.Fatalf("status at the moved clone: exit %d %q %s", code, out, errOut)
 	}
 	if code, _, errOut := e.at(moved, "uninstall"); code != 0 {
 		t.Fatalf("uninstall: %d %s", code, errOut)
 	}
-	if _, err := os.Stat(oldUnit); err == nil {
-		t.Error("uninstall left the unit at the recorded path")
+	if !e.hq.revoked["tok-id-1"] {
+		t.Errorf("token not revoked: %s", e.hq.paths())
 	}
 }
 
@@ -1013,9 +1029,7 @@ func TestOnboardUninstallUnreadableRecordFromSubdir(t *testing.T) { // AC9, AC15
 	if code, _, _ := e.at(sub, "uninstall"); code != 1 {
 		t.Errorf("exit %d, want 1 for the unreadable record", code)
 	}
-	if u := e.units(); len(u) != 0 {
-		t.Errorf("service left behind: %v", u)
-	}
+	e.checkOff()
 }
 
 func TestOnboardGitAndRigRunAtRepo(t *testing.T) { // AC15
@@ -1060,7 +1074,7 @@ func TestOnboardRunUsesRecordRemote(t *testing.T) { // AC3
 	e := newIenv(t)
 	e.login()
 	e.gitRemote("remote", "add", "other", "git@github.com:Org/Other.git")
-	if code, _, errOut := e.install("--remote", "other"); code != 0 {
+	if code, _, errOut := e.installPlain("y", "--remote", "other"); code != 0 {
 		t.Fatalf("%d %s", code, errOut)
 	}
 	runOnce := func(extra ...string) {
@@ -1097,7 +1111,7 @@ func TestOnboardTeamOrderSavedDefault(t *testing.T) { // AC2
 		if code, _, errOut := e.installPlain(e.invite("t2"), "--invite", "-"); code != 0 {
 			t.Fatalf("exit %d: %s", code, errOut)
 		}
-		if got := e.saved().Clones[e.cloneID()].Team; got != "t2" {
+		if got := e.record().Team; got != "t2" {
 			t.Errorf("team %q, want the invite's t2", got)
 		}
 	})
@@ -1127,8 +1141,8 @@ func TestOnboardOIDCRerunStops(t *testing.T) { // spec "OIDC mode"
 		t.Fatalf("%d %s", code, errOut)
 	}
 	b, _ := os.ReadFile(e.calls)
-	if !strings.Contains(string(b), "systemctl --user stop rig-relay-"+e.id()+".service") {
-		t.Errorf("OIDC rerun did not stop the service:\n%s", b)
+	if !strings.Contains(string(b), "systemctl --user restart rig-relay-machine.service") {
+		t.Errorf("OIDC rerun did not restart the service:\n%s", b)
 	}
 }
 
@@ -1144,8 +1158,8 @@ func TestOnboardRecordPathHoldsAnotherClone(t *testing.T) { // AC6
 	if code, _, errOut := e.install(); code != 0 {
 		t.Fatalf("%d %s", code, errOut)
 	}
-	if u := e.units(); len(u) != 1 || u[0] != e.unit(".service") {
-		t.Errorf("units %v, want only this clone's %s", u, e.unit(".service"))
+	if u := e.units(); len(u) != 1 || u[0] != e.machineUnit() {
+		t.Errorf("units %v, want only this clone's %s", u, e.machineUnit())
 	}
 }
 
@@ -1159,26 +1173,12 @@ func TestOnboardStatusHQDown(t *testing.T) { // AC8
 	}
 }
 
-// otherCloneAtOld installs at e.repo (R), moves it to R2 and puts another
-// clone's service at R. It returns R2 and R's unit file.
-func (e *ienv) otherCloneAtOld() (moved, oldUnit string) {
+func (e *ienv) legacyRecordAt(repo string) {
 	e.t.Helper()
-	e.installed()
-	e.baseline = len(e.systemctlCalls())
-	oldUnit = e.unit(".service")
-	canon, _ := install.CanonicalRepo(e.repo)
-	moved = filepath.Join(e.t.TempDir(), "moved")
-	if err := os.Rename(e.repo, moved); err != nil {
-		e.t.Fatal(err)
-	}
-	if err := os.MkdirAll(e.repo, 0o755); err != nil {
-		e.t.Fatal(err)
-	}
-	e.gitRemote("init", "-q")
-	if got := e.saved().Clones[e.cloneIDAt(moved)].Path; got != canon {
-		e.t.Fatalf("record path %q, want %q", got, canon)
-	}
-	return moved, oldUnit
+	was, seen := e.repo, e.seen
+	e.repo, e.seen = repo, ""
+	e.legacyRecord()
+	e.repo, e.seen = was, seen
 }
 
 func (e *ienv) cloneIDAt(repo string) string {
@@ -1189,55 +1189,6 @@ func (e *ienv) cloneIDAt(repo string) string {
 	return strings.TrimSpace(string(b))
 }
 
-func TestOnboardOldPathHoldsAnotherClone(t *testing.T) { // AC15
-	untouched := func(t *testing.T, e *ienv, oldUnit string) {
-		t.Helper()
-		if _, err := os.Stat(oldUnit); err != nil {
-			t.Errorf("the other clone's unit is gone: %v", err)
-		}
-		canon, _ := install.CanonicalRepo(e.repo)
-		for _, c := range e.systemctlCalls()[e.baseline:] {
-			if strings.Contains(c, "rig-relay-"+install.ID(canon)+".") {
-				t.Errorf("the other clone's service was touched: %s", c)
-			}
-		}
-	}
-	t.Run("install", func(t *testing.T) {
-		e := newIenv(t)
-		moved, oldUnit := e.otherCloneAtOld()
-		if code, _, errOut := e.at(moved, "install"); code != 0 {
-			t.Fatalf("%d %s", code, errOut)
-		}
-		untouched(t, e, oldUnit)
-		canon, _ := install.CanonicalRepo(moved)
-		if got := e.saved().Clones[e.cloneIDAt(moved)].Path; got != canon {
-			t.Errorf("record path %q, want %q", got, canon)
-		}
-	})
-	t.Run("status", func(t *testing.T) {
-		e := newIenv(t)
-		moved, oldUnit := e.otherCloneAtOld()
-		code, out, errOut := e.at(moved, "status", "--json")
-		var r onboard.Report
-		if err := json.Unmarshal([]byte(out), &r); err != nil || r.Service.Installed {
-			t.Fatalf("exit %d %q %s: want the service not installed", code, out, errOut)
-		}
-		untouched(t, e, oldUnit)
-	})
-	t.Run("uninstall", func(t *testing.T) {
-		e := newIenv(t)
-		moved, oldUnit := e.otherCloneAtOld()
-		code, _, errOut := e.at(moved, "uninstall")
-		if code != 0 || !strings.Contains(errOut, "belongs to another clone") {
-			t.Fatalf("exit %d %s", code, errOut)
-		}
-		untouched(t, e, oldUnit)
-		if !e.hq.revoked["tok-id-1"] {
-			t.Errorf("token not revoked: %s", e.hq.paths())
-		}
-	})
-}
-
 func TestOnboardServicePathSeparateGitDir(t *testing.T) { // AC15
 	e := newIenv(t)
 	sep := filepath.Join(t.TempDir(), "sep.git")
@@ -1246,8 +1197,8 @@ func TestOnboardServicePathSeparateGitDir(t *testing.T) { // AC15
 	if code, _, errOut := e.at(e.repo, "install"); code != 0 {
 		t.Fatalf("%d %s", code, errOut)
 	}
-	if u := e.units(); len(u) != 1 || u[0] != e.unit(".service") {
-		t.Errorf("units %v, want only the working tree's %s", u, e.unit(".service"))
+	if u := e.units(); len(u) != 1 || u[0] != e.machineUnit() {
+		t.Errorf("units %v, want only the working tree's %s", u, e.machineUnit())
 	}
 }
 
@@ -1271,9 +1222,8 @@ func TestOnboardServicePathBareMain(t *testing.T) { // AC15
 		t.Fatalf("%d %s", code, errOut)
 	}
 	canon, _ := install.CanonicalRepo(wt)
-	want := filepath.Join(e.home, ".config", "systemd", "user", "rig-relay-"+install.ID(canon)+".service")
-	if u := e.units(); len(u) != 1 || u[0] != want {
-		t.Errorf("units %v, want only the worktree's %s", u, want)
+	if got := e.machineFile().Repos; len(got) != 1 || got[0].Path != canon {
+		t.Errorf("records %+v, want one with the worktree's path %s", got, canon)
 	}
 }
 
