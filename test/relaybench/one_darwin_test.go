@@ -140,8 +140,46 @@ func allowRepos(t *testing.T, b *bench) {
 	}
 }
 
+// proc is one child in one ps sample.
+type proc struct {
+	pid, pri int
+	name     string
+}
+
+// priorityWatch collects samples of the children of a process. ps shows a child
+// under taskpolicy -b above the low priority in single samples (about 2%), while
+// it starts or ends, so one sample proves nothing. Children at normal priority
+// that are too short to be seen twice are above it in most samples (about 90%).
+// Names do not tell them apart: ps gives both in parentheses.
+type priorityWatch struct {
+	seen, above, highest int
+	last                 map[int]bool // above it in the sample before
+	held                 bool         // a child was above it two samples in a row
+	high                 []string     // each child seen above it, once
+}
+
+func (w *priorityWatch) add(children []proc) {
+	now := map[int]bool{}
+	for _, c := range children {
+		w.seen++
+		w.highest = max(w.highest, c.pri)
+		if c.pri <= backgroundPriority {
+			continue
+		}
+		w.above++
+		now[c.pid] = true
+		w.held = w.held || w.last[c.pid]
+		if !w.last[c.pid] {
+			w.high = append(w.high, fmt.Sprintf("child %d %s at %d", c.pid, c.name, c.pri))
+		}
+	}
+	w.last = now
+}
+
+func (w *priorityWatch) low() bool { return w.seen > 0 && !w.held && 2*w.above <= w.seen }
+
 // processes reads the priority and command of pid and of its children.
-func processes(t *testing.T, pid int) (own int, command string, children []int) {
+func processes(t *testing.T, pid int) (own int, command string, children []proc) {
 	t.Helper()
 	out, err := exec.Command("ps", "-axo", "pid=,ppid=,pri=,comm=").Output()
 	if err != nil {
@@ -159,7 +197,7 @@ func processes(t *testing.T, pid int) (own int, command string, children []int) 
 		case id == pid:
 			own, command = pri, strings.Join(f[3:], " ")
 		case parent == pid:
-			children = append(children, pri)
+			children = append(children, proc{id, pri, strings.Join(f[3:], " ")})
 		}
 	}
 	return own, command, children
@@ -227,13 +265,11 @@ func TestOneProcessCPU(t *testing.T) {
 
 	// Start-up is not measured: wait for every task's check, then settle. It runs
 	// many children, so their priority is read here.
-	childSeen, childMax := 0, 0
-	for deadline := time.Now().Add(10 * time.Minute); ; time.Sleep(200 * time.Millisecond) {
+	var watch priorityWatch
+	for deadline := time.Now().Add(10 * time.Minute); ; time.Sleep(10 * time.Millisecond) {
 		alive()
 		_, _, children := processes(t, serve.Process.Pid)
-		for _, pri := range children {
-			childSeen, childMax = childSeen+1, max(childMax, pri)
-		}
+		watch.add(children)
 		b.hq.mu.Lock()
 		n := len(b.hq.seen)
 		b.hq.mu.Unlock()
@@ -253,9 +289,12 @@ func TestOneProcessCPU(t *testing.T) {
 	if filepath.Base(name) != "rig-relay" {
 		t.Fatalf("the measured process is %q", name)
 	}
-	t.Logf("priority: serve %d, highest of %d samples of its children %d", pri, childSeen, childMax)
-	if pri > backgroundPriority || childMax > backgroundPriority || childSeen == 0 {
-		problem("not all at low priority: serve %d, children %d in %d samples", pri, childMax, childSeen)
+	t.Logf("priority: serve %d; %d of %d samples of its children above %d, highest %d", pri, watch.above, watch.seen, backgroundPriority, watch.highest)
+	for _, c := range watch.high {
+		t.Logf("above the low priority: %s", c)
+	}
+	if pri > backgroundPriority || !watch.low() {
+		problem("not all at low priority: serve %d, %d of %d samples of its children above it", pri, watch.above, watch.seen)
 	}
 
 	measure := func(label string, load func(stop <-chan struct{})) float64 {
@@ -267,6 +306,7 @@ func TestOneProcessCPU(t *testing.T) {
 			own, children = cpu(t, serve.Process.Pid)
 			start := time.Now()
 			time.Sleep(*window)
+			alive() // before cpu, which only says that the process is gone
 			own2, children2 = cpu(t, serve.Process.Pid)
 			elapsed = time.Since(start).Seconds()
 			usage = rusage(t, serve.Process.Pid)

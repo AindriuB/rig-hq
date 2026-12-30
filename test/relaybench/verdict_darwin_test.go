@@ -5,6 +5,7 @@ package relaybench
 import (
 	"fmt"
 	"net/http/httptest"
+	"os/exec"
 	"runtime"
 	"strings"
 	"testing"
@@ -38,6 +39,60 @@ func TestLoadEndsWithItsWindow(t *testing.T) {
 	case <-ended:
 	default:
 		t.Error("the load is still running")
+	}
+}
+
+func TestPriorityWatch(t *testing.T) {
+	low, high := proc{1, 4, "git"}, proc{2, 46, "(git)"}
+	short := func(pid int) []proc { return []proc{{pid, 31, "(git)"}} }
+	for _, c := range []struct {
+		name    string
+		samples [][]proc
+		want    bool
+	}{
+		{"all at low priority", [][]proc{{low}, {low}}, true},
+		{"above it in one sample", [][]proc{{low}, {low, high}, {low}}, true},
+		{"above it in two samples apart", [][]proc{{low, high}, {low}, {low, high}, {low}}, true},
+		{"one child above it in two samples in a row", [][]proc{{low}, {low, high}, {low, high}, {low}, {low}}, false},
+		{"short children at normal priority, each seen once", [][]proc{short(3), short(4), short(5)}, false},
+		{"no child seen", [][]proc{{}}, false},
+	} {
+		var w priorityWatch
+		for _, s := range c.samples {
+			w.add(s)
+		}
+		if w.low() != c.want {
+			t.Errorf("%s: low priority %v, want %v", c.name, w.low(), c.want)
+		}
+	}
+}
+
+// Real processes: the child of a shell, at normal and at low priority.
+func TestPriorityWatchSeesARealChild(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		prefix []string
+		want   bool
+	}{
+		{"normal priority", nil, false},
+		{"low priority", []string{"taskpolicy", "-b"}, true},
+	} {
+		args := append(c.prefix, "/bin/sh", "-c", "sleep 1; true")
+		parent := exec.Command(args[0], args[1:]...)
+		if err := parent.Start(); err != nil {
+			t.Fatal(err)
+		}
+		var w priorityWatch
+		for end := time.Now().Add(700 * time.Millisecond); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+			_, _, children := processes(t, parent.Process.Pid)
+			w.add(children)
+		}
+		if err := parent.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		if w.low() != c.want {
+			t.Errorf("%s: low priority %v, want %v; %d of %d samples above, highest %d", c.name, w.low(), c.want, w.above, w.seen, w.highest)
+		}
 	}
 }
 
