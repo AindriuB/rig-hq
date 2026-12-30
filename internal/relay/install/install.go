@@ -48,24 +48,13 @@ type Env struct {
 	LingerDir string // directory holding one file per lingering user
 }
 
-// Platform installs and removes the per-repo service.
+// Platform writes and starts the service of one clone, as relays did before the
+// one service for the machine; the move of those reads the files it writes.
 type Platform interface {
 	Install(ctx context.Context, s Spec, env Env) error
-	Uninstall(ctx context.Context, repo string, env Env) error
 }
 
-// Controller is a Platform that can also stop and inspect the service. The
-// registered launchd and systemd platforms implement it; assert p.(Controller).
-type Controller interface {
-	Platform
-	// Stop stops the clone's service, leaving its unit files. A service that is
-	// not loaded or not installed is nil.
-	Stop(ctx context.Context, repo string, env Env) error
-	// Status reports whether the clone's unit exists and is running.
-	Status(ctx context.Context, repo string, env Env) (Status, error)
-}
-
-// Status is what Controller.Status reports.
+// Status says whether a service's file exists and whether it runs.
 type Status struct{ Installed, Running bool }
 
 var (
@@ -201,8 +190,3 @@ func writeFile(path string, data []byte) error {
 	}
 	return os.Rename(tmp.Name(), path)
 }
-
-var (
-	_ Controller = launchd{}
-	_ Controller = systemd{}
-)

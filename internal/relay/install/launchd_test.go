@@ -269,43 +269,6 @@ func TestLaunchdFailures(t *testing.T) {
 	}
 }
 
-func TestLaunchdUninstall(t *testing.T) {
-	log := fakeLaunchctl(t, "", "")
-	home := t.TempDir()
-	env, out, _ := launchEnv(home)
-	if err := (launchd{}).Uninstall(context.Background(), "/r", env); err != nil || strings.TrimSpace(out.String()) != "not installed" {
-		t.Fatalf("err %v out %q", err, out)
-	}
-	if _, err := os.Stat(log); err == nil {
-		t.Fatal("launchctl ran with nothing installed")
-	}
-	s := Spec{Repo: "/r", RigRelay: "/x/rig-relay", Rig: "/x/rig", Path: "/bin", Store: "file"}
-	if err := (launchd{}).Install(context.Background(), s, env); err != nil {
-		t.Fatal(err)
-	}
-	store := filepath.Join(home, "store.json")
-	state := filepath.Join(home, "state")
-	os.WriteFile(store, []byte("{}"), 0o600)
-	os.MkdirAll(state, 0o755)
-	lf := logPath(home, ID("/r"))
-	os.WriteFile(lf, []byte("x"), 0o644)
-	if err := (launchd{}).Uninstall(context.Background(), "/r", env); err != nil {
-		t.Fatal(err)
-	}
-	if exists(plistPath(home, ID("/r"))) {
-		t.Error("plist remains")
-	}
-	for _, p := range []string{store, state, lf} {
-		if !exists(p) {
-			t.Errorf("%s removed", p)
-		}
-	}
-	c := calls(t, log)
-	if last := c[len(c)-1]; last != "bootout gui/501/"+labelPrefix+ID("/r") {
-		t.Errorf("last call %q", last)
-	}
-}
-
 func TestLaunchdAdvice(t *testing.T) {
 	fakeLaunchctl(t, "", "")
 	env, out, errb := launchEnv(t.TempDir())
@@ -318,31 +281,6 @@ func TestLaunchdAdvice(t *testing.T) {
 	}
 	if strings.Contains(out.String()+errb.String(), "loginctl") {
 		t.Error("loginctl advice on darwin")
-	}
-}
-
-func TestLaunchdUninstallLaunchctlMissing(t *testing.T) {
-	home := t.TempDir()
-	env, out, _ := launchEnv(home)
-	repo := "/r"
-	plist := plistPath(home, ID(repo))
-	if err := os.MkdirAll(filepath.Dir(plist), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(plist, []byte("x"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	oldCtl := launchctlPath
-	launchctlPath = filepath.Join(t.TempDir(), "absent")
-	t.Cleanup(func() { launchctlPath = oldCtl })
-	if err := (launchd{}).Uninstall(context.Background(), repo, env); err == nil {
-		t.Fatal("uninstall succeeded with launchctl missing")
-	}
-	if _, err := os.Stat(plist); err != nil {
-		t.Fatalf("plist removed: %v", err)
-	}
-	if strings.Contains(out.String(), "removed") {
-		t.Fatalf("printed %q", out.String())
 	}
 }
 
