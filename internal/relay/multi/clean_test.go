@@ -136,7 +136,6 @@ func TestMachineCmdNoPasswordFromCoreWorktree(t *testing.T) {
 	h.state(r, s.url(), Retrying, 15*time.Second)
 	time.Sleep(time.Second)
 	h.stop()
-	t.Log(h.dump(), logs.String())
 	noPassword(t, "status.json", h.dump())
 	noPassword(t, "the log", logs.String())
 }
