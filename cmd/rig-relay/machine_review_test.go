@@ -302,3 +302,21 @@ func TestMachineCmdANoToTheRemoteQuestionLeavesEveryRecord(t *testing.T) { // f-
 		t.Fatalf("records %+v, were %+v", got, before)
 	}
 }
+
+func TestMachineCmdUninstallRecordsTheSavedServerAsOff(t *testing.T) { // f-39dn
+	e := newIenv(t)
+	e.oldInstall(e.server, "")
+	if code, out, errOut := e.uninstallSaved(); code != 0 {
+		t.Fatalf("exit %d %s %s", code, out, errOut)
+	}
+	e.allow("github.com/Org/*")
+	e.checkOff()
+}
+
+func TestMachineCmdUninstallWithNoServerSaysNothingWasRecorded(t *testing.T) { // f-39dn
+	e := newIenv(t)
+	code, out, errOut := e.run("", append([]string{"uninstall", "--repo", e.repo}, e.bareFlags("--server")...)...)
+	if code != 1 || !strings.Contains(errOut, "nothing was recorded") || len(e.records()) != 0 {
+		t.Fatalf("exit %d %s %s %+v", code, out, errOut, e.records())
+	}
+}

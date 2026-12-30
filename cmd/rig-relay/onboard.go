@@ -1299,10 +1299,14 @@ func uninstallRepo(ctx context.Context, c common, repo string, getenv func(strin
 		fmt.Fprintf(stderr, "rig-relay: uninstall: the repo could not be turned off: %v\n", merr)
 		exit = 1
 	} else if gitDir != "" || len(records) > 0 {
-		if n, err := turnOff(ctx, mpath, gitDir, absRepo, records, named); err != nil {
+		if n, err := turnOff(ctx, mpath, gitDir, absRepo, records, named, saved.Server); err != nil {
 			fmt.Fprintf(stderr, "rig-relay: uninstall: the repo could not be turned off: %v\n", err)
 			exit = 1
-		} else if n > 0 {
+		} else if n == 0 {
+			// A rule added later would send it.
+			fmt.Fprintln(stderr, "rig-relay: uninstall: no server is known, so nothing was recorded and the repo is not turned off; give --server")
+			exit = 1
+		} else {
 			fmt.Fprintf(stdout, "turned off: %s\n", absRepo)
 		}
 	}
@@ -1580,8 +1584,8 @@ func uninstallRepo(ctx context.Context, c common, repo string, getenv func(strin
 }
 
 // turnOff records the clone as off for the server of each of its records, of
-// each allow rule and of named, and says how many records are off.
-func turnOff(ctx context.Context, mpath, gitDir, absRepo string, records []machine.Repo, named string) (int, error) {
+// each allow rule and of each of named, and says how many records are off.
+func turnOff(ctx context.Context, mpath, gitDir, absRepo string, records []machine.Repo, named ...string) (int, error) {
 	// The key lets the repo's own allow rule turn it on again.
 	key, path := "", absRepo
 	if gitDir != "" {
@@ -1612,8 +1616,10 @@ func turnOff(ctx context.Context, mpath, gitDir, absRepo string, records []machi
 				servers = append(servers, r.Server)
 			}
 		}
-		if named != "" {
-			servers = append(servers, named)
+		for _, s := range named {
+			if s != "" {
+				servers = append(servers, s)
+			}
 		}
 		slices.Sort(servers)
 		for _, server := range slices.Compact(servers) {
