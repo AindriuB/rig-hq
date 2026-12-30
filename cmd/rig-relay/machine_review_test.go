@@ -809,6 +809,27 @@ func TestMachineCmdLoginRunWithAnInferredServerObeysTheRules(t *testing.T) { // 
 	}
 }
 
+// A run that infers its server does not send a repo that is off there, also when
+// it is on at a server that run does not know.
+func TestMachineCmdLoginRunKeepsARepoOffAtTheServerItInfers(t *testing.T) { // f-b6rj
+	e := newIenv(t)
+	e.login()
+	other := e.otherHQ()
+	e.allowAt("github.com/Org/*", other.url())
+	common := e.common(e.repo)
+	e.editMachine(func(f *machine.File) {
+		delete(f.Stores, e.server)
+		f.Repos = []machine.Repo{
+			{CommonDir: common, Path: e.repo, Repo: orgRepo, Server: e.server, On: true},
+			{CommonDir: common, Path: e.repo, Repo: orgRepo, Server: other.url()},
+		}
+	})
+	code, _, errOut := e.run("", append([]string{"run", "--once", "--repo", e.repo, "--rig", filepath.Join(e.bin, "rig")}, e.onlyConfig()...)...)
+	if code != 1 || len(other.calls("POST", "/v1/events")) != 0 {
+		t.Fatalf("exit %d, sent %q: %s", code, other.paths(), errOut)
+	}
+}
+
 // The next step after a failed sync adds the repo.
 func TestMachineCmdLoginTheStepAfterAFailedSyncAddsTheRepo(t *testing.T) { // 73-4
 	e := newIenv(t)
@@ -1529,6 +1550,19 @@ func TestMachineCmdLoginUninstallNamesEachOtherRepoItTurnsOff(t *testing.T) { //
 				strings.Contains(named[0], "login ended") == c.revokeErr {
 				t.Fatalf("named %q in %s", named, out)
 			}
+			// A login that ends on the rerun is named too, though X is off by then.
+			if c.revokeErr {
+				e.hq.set(func() { e.hq.revokeCode = 0 })
+				rerun := lines(errOut, "or when HQ is reachable, rerun: ")
+				if len(rerun) == 0 {
+					t.Fatalf("no rerun: %s", errOut)
+				}
+				code, out, errOut := e.shown("", strings.TrimPrefix(rerun[0], "or when HQ is reachable, rerun: "))
+				again := lines(out, "also turned off: ")
+				if code != 0 || len(again) != 1 || !strings.Contains(again[0], x) || !strings.Contains(again[0], "its login ended") {
+					t.Fatalf("%q: %d %s %s", rerun[0], code, out, errOut)
+				}
+			}
 			commands := lines(out, "rig-relay install ")
 			if len(commands) != len(servers) {
 				t.Fatalf("commands %q", commands)
@@ -1590,6 +1624,48 @@ func TestMachineCmdLoginUninstallNamesARepoThatIsGoneToo(t *testing.T) { // off 
 	}
 	if len(commands) != 2 || !strings.Contains(commands[0], "'"+e.server+"'") || !strings.Contains(commands[1], "'https://b.example'") {
 		t.Errorf("commands %q in %s", commands, out)
+	}
+}
+
+// A repo whose remotes git cannot read is named as such, by the folder it was
+// recorded at.
+func TestMachineCmdLoginUninstallNamesARepoWhoseRemotesCannotBeRead(t *testing.T) { // f-xhqd
+	e := newIenv(t)
+	e.login()
+	root := e.real(t.TempDir())
+	gone, x := filepath.Join(root, "w"), filepath.Join(root, "x.git")
+	e.git(root, "init", "-q", "--bare", x)
+	e.git(x, "remote", "add", "origin", "git@github.com:Org/X.git")
+	e.git(x, "config", "remote.origin.prune", "banana") // git remote fails, rev-parse does not
+	e.editMachine(func(f *machine.File) {
+		f.Repos = []machine.Repo{{CommonDir: x, Path: gone, Repo: "github.com/Org/X", Server: e.server, On: true}}
+	})
+	code, out, errOut := e.cli("uninstall", "--repo", gone)
+	if code != 0 {
+		t.Fatalf("%d %s %s", code, out, errOut)
+	}
+	named, commands := lines(out, "also turned off: "), lines(out, "rig-relay install --repo '"+gone+"' ")
+	if len(named) != 1 || !strings.Contains(named[0], "cannot be read now") || len(commands) != 1 {
+		t.Errorf("named %q, commands %q in %s", named, commands, out)
+	}
+}
+
+// The next step names a relative --rig by its whole path, so that it runs from
+// any folder.
+func TestMachineCmdLoginTheStepOfInstallRunsFromAnotherFolder(t *testing.T) { // f-xhqd
+	e := newIenv(t)
+	e.login()
+	e.hq.set(func() { e.hq.down = true })
+	t.Chdir(e.bin)
+	code, out, errOut := e.run("", append([]string{"install", "--json", "--repo", e.repo, "--team", "t1", "--rig", "./rig"}, e.flags()...)...)
+	r := report1(t, out)
+	if code != 5 || len(r.NextAction) != 1 {
+		t.Fatalf("exit %d %s %s", code, out, errOut)
+	}
+	e.hq.set(func() { e.hq.down = false })
+	t.Chdir(t.TempDir())
+	if code, out, errOut := e.shown("", r.NextAction[0]); code != 0 {
+		t.Fatalf("%q: %d %s %s", r.NextAction[0], code, out, errOut)
 	}
 }
 
