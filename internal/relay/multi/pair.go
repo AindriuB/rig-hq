@@ -331,7 +331,7 @@ func (p *pair) attempt(ctx context.Context) (how ending) {
 	s.mu.Unlock()
 	if account == "" || renamed || lost {
 		var done func()
-		if cloneID, done, err = s.ownCloneID(common, dir); err != nil {
+		if cloneID, done, err = s.ownCloneID(common, start.key, dir); err != nil {
 			p.sawRead(ctx, err)
 			fail(err)
 			return
@@ -504,11 +504,10 @@ type joining struct {
 	renamed, lost          bool
 }
 
-// ownCloneID is the id the folder common joins under. A folder that has the id
-// of another one (cp -R copies it) first gets its own: the server ends the
-// token of the same repo and clone id at each new one. Call done once the join
-// is recorded or given up.
-func (s *server) ownCloneID(common string, dir *state.Dir) (id string, done func(), err error) {
+// ownCloneID is the id the folder common joins the repo key under. A folder
+// that clashes with another one first gets its own. Call done once the join is
+// recorded or given up.
+func (s *server) ownCloneID(common, key string, dir *state.Dir) (id string, done func(), err error) {
 	s.idMu.Lock()
 	defer s.idMu.Unlock()
 	if id, err = dir.CloneID(); err != nil {
@@ -518,11 +517,7 @@ func (s *server) ownCloneID(common string, dir *state.Dir) (id string, done func
 	if err != nil {
 		return "", nil, err
 	}
-	others := slices.Collect(maps.Keys(s.joining))
-	for _, r := range f.Repos {
-		others = append(others, r.CommonDir)
-	}
-	if anotherHas(common, id, others) {
+	if clashWith(f, slices.Collect(maps.Keys(s.joining)), common, id, key) != "" {
 		if err := s.cfg.remove(filepath.Join(filepath.Dir(dir.Path()), "clone-id")); err != nil {
 			return "", nil, fmt.Errorf("replace the copied clone id: %w", err)
 		}
@@ -540,21 +535,43 @@ func (s *server) ownCloneID(common string, dir *state.Dir) (id string, done func
 	}, nil
 }
 
-// anotherHas says whether one of others is a folder, not common, that has the
-// clone id. A folder that is gone or cannot be read has none.
-func anotherHas(common, id string, others []string) bool {
+// clashWith is the folder, not common, whose clone id (cp -R copies it) or
+// login entry common would join key with, or "". The server ends the token of
+// the same repo and clone id at each new one, and the entry is named by the id.
+func clashWith(f machine.File, joining []string, common, id, key string) string {
 	mine, err := os.Stat(common)
 	if err != nil {
-		return false
+		return ""
 	}
-	return slices.ContainsFunc(others, func(other string) bool {
+	another := func(other string) (there, is bool) {
 		theirs, err := os.Stat(other)
-		if err != nil || os.SameFile(mine, theirs) {
-			return false
+		if errors.Is(err, os.ErrNotExist) {
+			return false, filepath.Clean(other) != filepath.Clean(common)
 		}
+		return err == nil, err != nil || !os.SameFile(mine, theirs)
+	}
+	has := func(other string) bool {
 		got, err := state.NewReader(other, "").CloneID()
 		return err == nil && got == id
-	})
+	}
+	for _, other := range joining {
+		if there, is := another(other); there && is && has(other) {
+			return other
+		}
+	}
+	for _, r := range f.Repos {
+		there, is := another(r.CommonDir)
+		if !is {
+			continue
+		}
+		named := r.Account == "svc:"+id+"@"+r.Server
+		// A folder that is gone, whose record has this key, is where common
+		// was before a move.
+		if there && has(r.CommonDir) || named && (there || r.Repo != key) {
+			return r.CommonDir
+		}
+	}
+	return ""
 }
 
 // errNotJoined says the status tells why the pair waits.
