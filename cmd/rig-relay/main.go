@@ -3,6 +3,7 @@ package main
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -492,7 +493,7 @@ func runRelay(ctx context.Context, p relayRun) int {
 		return fail("%v", err)
 	}
 	if p.ruled != "" {
-		p.gate = ruledGate(p.ruled, cfg.Server, common, runner)
+		p.gate = ruledGate(p.ruled, p.cfgPath, cfg.Server, common, runner)
 	}
 	retried := false
 	loop, err := multi.NewLoop(ctx, multi.LoopSpec{
@@ -523,8 +524,9 @@ func runRelay(ctx context.Context, p relayRun) int {
 }
 
 // ruledGate holds a repo that machine.json at path denies, or has turned off.
-// A repo with no rule is not held: run sends what it is told to.
-func ruledGate(path, server, common string, runner source.Runner) func(context.Context) (string, error) {
+// A repo with no off record is not held for want of a rule: run sends what it
+// is told to. It reads that file and this repo only.
+func ruledGate(path, cfgPath, server, common string, runner source.Runner) func(context.Context) (string, error) {
 	return func(ctx context.Context) (string, error) {
 		f, err := machine.Load(path)
 		if err != nil {
@@ -550,11 +552,16 @@ func ruledGate(path, server, common string, runner source.Runner) func(context.C
 		if err != nil {
 			return "", err
 		}
-		switch d.Why {
-		case machine.Denied:
+		switch {
+		case d.Why == machine.Denied:
 			return "", errors.New(deniedReason(f, d, path))
-		case machine.TurnedOff, machine.OffElsewhere:
-			return "", errors.New(d.Reason())
+		case !d.Allowed && f.Off(common):
+			reason := cmp.Or(d.Reason(), "the repo was turned off")
+			if c := machine.Commands(d.Key, server, f.RuleTeam(server, d.Key)); c != nil {
+				reason = fmt.Sprintf("the repo was turned off, so it is not sent here without a rule for exactly %q: %s%s",
+					d.Key, c[0], multi.ConfigFlag(cfgPath))
+			}
+			return "", errors.New(reason)
 		}
 		return runner.RepoKey(ctx)
 	}

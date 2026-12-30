@@ -3651,3 +3651,50 @@ func TestServeLoginAFailedCheckDoesNotStayShown(t *testing.T) { // AC8, f-3bsp
 		t.Error("the failure is forgotten")
 	}
 }
+
+// The gate reads its own repo only: what the record of another names cannot
+// hold it up.
+func TestServeLoginAnOtherReposFolderIsNotRead(t *testing.T) { // off rule, gate
+	t.Parallel()
+	h, s := setup(t)
+	s.mode = "oidc"
+	odd := t.TempDir()
+	if out, err := exec.Command("mkfifo", filepath.Join(odd, ".git")).CombinedOutput(); err != nil {
+		t.Skipf("mkfifo: %v %s", err, out)
+	}
+	// Lets a reader that hangs go, so that the test ends.
+	t.Cleanup(func() {
+		if f, err := os.OpenFile(filepath.Join(odd, ".git"), os.O_RDWR, 0); err == nil {
+			time.Sleep(100 * time.Millisecond)
+			_ = f.Close()
+		}
+	})
+	h.update(func(f *machine.File) error {
+		f.Repos = []machine.Repo{{CommonDir: filepath.Join(odd, "gone.git"), Path: odd, Repo: "github.com/acme/odd", Server: s.url(), Move: "moved"}}
+		return nil
+	})
+	r := h.repo("app", origin("app"))
+	h.start()
+	h.arrives(s, r.event(), 5*time.Second)
+}
+
+func TestServeLoginADeviceLoginIsShownAfterALogout(t *testing.T) { // f-amqx (3)
+	t.Parallel()
+	h, s := setup(t)
+	s.mode = "oidc" // the developer login sends
+	b, err := json.Marshal(login.Credential{Kind: "oidc", Issuer: "https://issuer.invalid", ClientID: "relay",
+		Access: "access-1", Refresh: "refresh-1", Expiry: time.Now().Add(time.Hour)})
+	must(t, err)
+	must(t, secret.File(h.creds).Set(context.Background(), s.url(), string(b)))
+	r := h.repo("app", origin("app"))
+	h.start()
+	h.arrives(s, r.event(), 10*time.Second)
+	h.state(r, s.url(), Delivering, 5*time.Second)
+	must(t, secret.File(h.creds).Delete(context.Background(), s.url()))
+	s.set(func() { s.refuse["access-1"] = true })
+	r.event()
+	p := h.state(r, s.url(), SignInRequired, 10*time.Second)
+	if len(p.Commands) != 1 || !strings.Contains(p.Commands[0], "--device --issuer 'https://issuer.invalid' --client-id 'relay'") {
+		t.Fatalf("commands %q", p.Commands)
+	}
+}
