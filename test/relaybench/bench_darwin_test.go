@@ -95,13 +95,18 @@ func (s *server) report() (posts, events, checks int, oldest time.Duration) {
 // children it has reaped.
 func cpu(t *testing.T, pid int) (own, children uint64) {
 	t.Helper()
+	buf := rusage(t, pid)
+	return buf[2] + buf[3], buf[12] + buf[13]
+}
+
+func rusage(t *testing.T, pid int) (buf [64]uint64) {
+	t.Helper()
 	// proc_pid_rusage: proc_info(PIDRUSAGE, pid, RUSAGE_INFO_V2). The buffer is
 	// a 16-byte uuid, then uint64s.
-	var buf [64]uint64
 	if _, _, errno := syscall.Syscall6(336, 9, uintptr(pid), 2, 0, uintptr(unsafe.Pointer(&buf[0])), 0); errno != 0 {
 		t.Fatalf("rusage of %d: %v", pid, errno)
 	}
-	return buf[2] + buf[3], buf[12] + buf[13]
+	return buf
 }
 
 func command(t *testing.T, dir, name string, args ...string) (string, *os.ProcessState) {
@@ -137,7 +142,21 @@ func allowDropping(t *testing.T, path string) {
 	}
 }
 
-func TestRelayCPU(t *testing.T) {
+// bench is the 12 repos, the fake server and the relay's login, under a scratch
+// HOME.
+type bench struct {
+	root, bin, rig, url string
+	hz                  float64
+	repos               []string
+	tasks               int // those rig next lists
+	hq                  *server
+	common              []string // the relay flags of the login
+}
+
+// newBench sets the bench up with gitConfig as git's global config. wrap, if not
+// nil, sees each request before the fake server.
+func newBench(t *testing.T, gitConfig string, wrap func(http.Handler) http.Handler) *bench {
+	t.Helper()
 	rig, err := exec.LookPath("rig")
 	if err != nil {
 		t.Fatal(err)
@@ -157,7 +176,7 @@ func TestRelayCPU(t *testing.T) {
 	}
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_CONFIG_HOME", "")
-	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_GLOBAL", gitConfig)
 	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
 	if got, err := os.UserHomeDir(); err != nil || got != home {
 		t.Fatalf("HOME is %q, not the scratch one: %v", got, err)
@@ -221,7 +240,11 @@ func TestRelayCPU(t *testing.T) {
 	}
 
 	hq := &server{seen: map[string]time.Time{}}
-	srv := httptest.NewServer(hq)
+	var handler http.Handler = hq
+	if wrap != nil {
+		handler = wrap(hq)
+	}
+	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
 	conf := filepath.Join(root, "relay")
 	if err := os.Mkdir(conf, 0o700); err != nil {
@@ -233,6 +256,13 @@ func TestRelayCPU(t *testing.T) {
 	if out, err := login.CombinedOutput(); err != nil {
 		t.Fatalf("login: %v %s", err, out)
 	}
+	return &bench{root: root, bin: bin, rig: rig, url: srv.URL, hz: hz, repos: repos, tasks: tasks, hq: hq, common: common}
+}
+
+func TestRelayCPU(t *testing.T) {
+	b := newBench(t, os.DevNull, nil)
+	root, bin, rig, hz, repos, tasks, hq, common := b.root, b.bin, b.rig, b.hz, b.repos, b.tasks, b.hq, b.common
+	var err error
 
 	logs := make([]*os.File, len(repos))
 	relays := make([]*exec.Cmd, len(repos))
