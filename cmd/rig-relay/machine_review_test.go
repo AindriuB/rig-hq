@@ -192,51 +192,43 @@ func TestMachineCmdScanWithNoKnownServerNamesNone(t *testing.T) { // f-rgz3
 }
 
 func TestMachineCmdALaterInstallKeepsTheServicesRigAndInterval(t *testing.T) { // f-4mtz
-	for _, goos := range []string{"linux", "darwin"} {
-		t.Run(goos, func(t *testing.T) {
-			e := newIenv(t)
-			e.login()
-			unit := e.machineUnit()
-			if goos == "darwin" {
-				installGOOS = goos
-				e.write(filepath.Join(e.bin, "launchctl"), "#!/bin/sh\necho 'state = running'\n")
-				unit = filepath.Join(e.home, "Library", "LaunchAgents", "com.github.aindriub.rig-relay.machine.plist")
-			}
-			odd := filepath.Join(t.TempDir(), `ri%g $x "2"`)
-			e.write(odd, ienvRig)
-			other := filepath.Join(t.TempDir(), "rig3")
-			e.write(other, ienvRig)
-			check := func(rig, interval string, args ...string) {
-				t.Helper()
-				if code, _, errOut := e.cli("install", args...); code != 0 {
-					t.Fatalf("%v: %d %s", args, code, errOut)
-				}
-				got, ok := e.installedService()
-				if !ok || got.Rig != rig || got.Interval != interval {
-					b, _ := os.ReadFile(unit)
-					t.Fatalf("after %v: %+v, want %q %s\n%s", args, got, rig, interval, b)
-				}
-			}
-			check(odd, "30s", "--repo", e.repo, "--rig", odd, "--interval", "30s")
-			check(odd, "30s", "--repo", e.newRepo(t.TempDir(), "Two"))
-			check(odd, "1m0s", "--interval", "1m")
-			check(other, "1m0s", "--rig", other)
-			t.Setenv("RIGHQ_RELAY_INTERVAL", "40s")
-			check(other, "40s")
-			t.Setenv("RIGHQ_RELAY_INTERVAL", "")
-			cfg := filepath.Join(e.cfgDir, "config.json")
-			e.write(cfg, `{"interval":"50s"}`)
-			if err := os.Chmod(cfg, 0o600); err != nil {
-				t.Fatal(err)
-			}
-			check(other, "50s")
-			// A rig that is gone cannot be kept: the one on PATH is taken.
-			if err := os.Remove(other); err != nil {
-				t.Fatal(err)
-			}
-			check(filepath.Join(e.bin, "rig"), "50s")
-		})
+	// Linux only: launchctl is run by its absolute path, which no test here can fake.
+	e := newIenv(t)
+	e.login()
+	unit := e.machineUnit()
+	odd := filepath.Join(t.TempDir(), `ri%g $x "2"`)
+	e.write(odd, ienvRig)
+	other := filepath.Join(t.TempDir(), "rig3")
+	e.write(other, ienvRig)
+	check := func(rig, interval string, args ...string) {
+		t.Helper()
+		if code, _, errOut := e.cli("install", args...); code != 0 {
+			t.Fatalf("%v: %d %s", args, code, errOut)
+		}
+		got, ok := e.installedService()
+		if !ok || got.Rig != rig || got.Interval != interval {
+			b, _ := os.ReadFile(unit)
+			t.Fatalf("after %v: %+v, want %q %s\n%s", args, got, rig, interval, b)
+		}
 	}
+	check(odd, "30s", "--repo", e.repo, "--rig", odd, "--interval", "30s")
+	check(odd, "30s", "--repo", e.newRepo(t.TempDir(), "Two"))
+	check(odd, "1m0s", "--interval", "1m")
+	check(other, "1m0s", "--rig", other)
+	t.Setenv("RIGHQ_RELAY_INTERVAL", "40s")
+	check(other, "40s")
+	t.Setenv("RIGHQ_RELAY_INTERVAL", "")
+	cfg := filepath.Join(e.cfgDir, "config.json")
+	e.write(cfg, `{"interval":"50s"}`)
+	if err := os.Chmod(cfg, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	check(other, "50s")
+	// A rig that is gone cannot be kept: the one on PATH is taken.
+	if err := os.Remove(other); err != nil {
+		t.Fatal(err)
+	}
+	check(filepath.Join(e.bin, "rig"), "50s")
 }
 
 // installedService is the rig and interval of the written service.

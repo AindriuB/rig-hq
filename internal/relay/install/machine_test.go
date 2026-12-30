@@ -625,3 +625,20 @@ func TestMachineUnitRemove(t *testing.T) {
 		}
 	}
 }
+
+func TestMachineCmdInstalledServiceReadsBack(t *testing.T) { // f-4mtz
+	want := machineSpec()
+	want.Rig, want.Interval = `/opt/ri%g $x "2" \ & <a>/rig`, "30s"
+	for _, m := range []Machine{launchd{}, systemd{}} {
+		b := newMachineBox(t, "")
+		if got, ok := m.InstalledMachine(b.env); ok {
+			t.Errorf("%T: none installed, read %+v", m, got)
+		}
+		if err := m.InstallMachine(context.Background(), want, b.env); err != nil {
+			t.Fatalf("%T: %v", m, err)
+		}
+		if got, ok := m.InstalledMachine(b.env); !ok || got.Rig != want.Rig || got.Interval != want.Interval {
+			t.Errorf("%T: read %+v %t, want %q %s", m, got, ok, want.Rig, want.Interval)
+		}
+	}
+}
