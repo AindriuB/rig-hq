@@ -72,6 +72,12 @@ func systemctl(ctx context.Context, args ...string) error {
 // systemctlOutput returns the combined output even when the command exits
 // non-zero, so callers can read is-active answers.
 func systemctlOutput(ctx context.Context, args ...string) (string, error) {
+	// A program that is not found fails below, as it always has.
+	if p, err := exec.LookPath("systemctl"); err == nil {
+		if err := testSafe(p); err != nil {
+			return "", err
+		}
+	}
 	full := append([]string{"--user"}, args...)
 	cmd := exec.CommandContext(ctx, "systemctl", full...)
 	var out bytes.Buffer
@@ -170,54 +176,6 @@ func advise(env Env) {
 	fmt.Fprintf(env.Stderr, "rig-relay: the service stops when you log out; to keep it running run: loginctl enable-linger %s\n", name)
 }
 
-func (systemd) Uninstall(ctx context.Context, repo string, env Env) error {
-	dir, err := unitDir(env)
-	if err != nil {
-		return err
-	}
-	name := "rig-relay-" + ID(repo)
-	svcPath, timerPath := filepath.Join(dir, name+".service"), filepath.Join(dir, name+".timer")
-	hasSvc, hasTimer := exists(svcPath), exists(timerPath)
-	if !hasSvc && !hasTimer {
-		fmt.Fprintln(env.Stdout, "not installed")
-		return nil
-	}
-	for _, u := range []struct {
-		has  bool
-		name string
-		path string
-	}{{hasTimer, name + ".timer", timerPath}, {hasSvc, name + ".service", svcPath}} {
-		if !u.has {
-			continue
-		}
-		if err := systemctl(ctx, "disable", "--now", u.name); err != nil {
-			return err
-		}
-		if err := os.Remove(u.path); err != nil {
-			return err
-		}
-		fmt.Fprintf(env.Stdout, "removed %s\n", u.path)
-	}
-	return systemctl(ctx, "daemon-reload")
-}
-
-func (systemd) Stop(ctx context.Context, repo string, env Env) error {
-	dir, err := unitDir(env)
-	if err != nil {
-		return err
-	}
-	name := "rig-relay-" + ID(repo)
-	for _, u := range []string{".timer", ".service"} {
-		if !exists(filepath.Join(dir, name+u)) {
-			continue
-		}
-		if err := systemctl(ctx, "stop", name+u); err != nil && !unitNotLoaded(err) {
-			return err
-		}
-	}
-	return nil
-}
-
 // unitNotLoaded reports a stop failure that only means the unit was not loaded.
 func unitNotLoaded(err error) bool {
 	var ee *exec.ExitError
@@ -229,27 +187,6 @@ func unitNotLoaded(err error) bool {
 }
 
 var unitState = map[string]bool{"active": true, "inactive": true, "failed": true, "activating": true, "deactivating": true, "reloading": true, "unknown": true, "maintenance": true}
-
-func (systemd) Status(ctx context.Context, repo string, env Env) (Status, error) {
-	dir, err := unitDir(env)
-	if err != nil {
-		return Status{}, err
-	}
-	name := "rig-relay-" + ID(repo)
-	hasSvc, hasTimer := exists(filepath.Join(dir, name+".service")), exists(filepath.Join(dir, name+".timer"))
-	if !hasSvc && !hasTimer {
-		return Status{}, nil
-	}
-	unit := name + ".service"
-	if hasTimer {
-		unit = name + ".timer"
-	}
-	running, err := unitActive(ctx, unit)
-	if err != nil {
-		return Status{}, err
-	}
-	return Status{Installed: true, Running: running}, nil
-}
 
 // unitActive asks systemd whether unit is running.
 func unitActive(ctx context.Context, unit string) (bool, error) {

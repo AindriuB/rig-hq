@@ -129,6 +129,9 @@ func labelDisabled(out, label string) bool {
 }
 
 func launchctlOutput(ctx context.Context, args ...string) (string, error) {
+	if err := testSafe(launchctlPath); err != nil {
+		return "", err
+	}
 	cmd := exec.CommandContext(ctx, launchctlPath, args...)
 	var out bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &out
@@ -233,52 +236,4 @@ func (launchd) Install(ctx context.Context, s Spec, env Env) error {
 		fmt.Fprintf(env.Stdout, "run `rig-relay run --once --repo %s` once in a terminal to approve keychain access\n", s.Repo)
 	}
 	return nil
-}
-
-func (launchd) Uninstall(ctx context.Context, repo string, env Env) error {
-	h, err := home(env)
-	if err != nil {
-		return err
-	}
-	id := ID(repo)
-	plist := plistPath(h, id)
-	if !exists(plist) {
-		fmt.Fprintln(env.Stdout, "not installed")
-		return nil
-	}
-	if err := bootout(ctx, labelPrefix+id); err != nil {
-		return err
-	}
-	if err := os.Remove(plist); err != nil {
-		return err
-	}
-	fmt.Fprintf(env.Stdout, "removed %s\n", plist)
-	return nil
-}
-
-func (launchd) Stop(ctx context.Context, repo string, env Env) error {
-	return bootout(ctx, labelPrefix+ID(repo))
-}
-
-func (launchd) Status(ctx context.Context, repo string, env Env) (Status, error) {
-	h, err := home(env)
-	if err != nil {
-		return Status{}, err
-	}
-	id := ID(repo)
-	if !exists(plistPath(h, id)) {
-		return Status{}, nil
-	}
-	out, err := launchctlOutput(ctx, "print", fmt.Sprintf("gui/%d/%s", launchdUID(), labelPrefix+id))
-	if err != nil {
-		if notLoaded(err) {
-			// print exits non-zero for a service that is not loaded.
-			return Status{Installed: true}, nil
-		}
-		return Status{}, err
-	}
-	// A timer-mode job is loaded but idle between runs; loop mode must be running.
-	plist, _ := os.ReadFile(plistPath(h, id))
-	timer := strings.Contains(string(plist), "<key>StartInterval</key>")
-	return Status{Installed: true, Running: timer || strings.Contains(out, "state = running")}, nil
 }

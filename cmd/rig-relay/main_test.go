@@ -927,7 +927,7 @@ func TestRunKeepsPostingWhenTokenSaveFails(t *testing.T) {
 
 func TestUsageNamesLaunchAgentAndExplainsD(t *testing.T) {
 	_, _, errOut := newEnv(t).do(context.Background(), "")
-	for _, w := range []string{"LaunchAgent on macOS", "D is a duration", "--timer D (at least 1m)", "--interval"} {
+	for _, w := range []string{"LaunchAgent on macOS", "D is a duration", "--interval D"} {
 		if !strings.Contains(errOut, w) {
 			t.Fatalf("usage lacks %q", w)
 		}

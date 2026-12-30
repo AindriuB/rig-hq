@@ -21,8 +21,7 @@ func TestID(t *testing.T) {
 
 type fakePlat struct{}
 
-func (fakePlat) Install(context.Context, Spec, Env) error     { return nil }
-func (fakePlat) Uninstall(context.Context, string, Env) error { return nil }
+func (fakePlat) Install(context.Context, Spec, Env) error { return nil }
 
 func TestRegistry(t *testing.T) {
 	if _, err := For("linux"); err != nil {

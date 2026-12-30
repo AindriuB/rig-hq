@@ -553,6 +553,9 @@ func setWait(t *testing.T, v *time.Duration, d time.Duration) {
 func onboardArgs(e *ienv, is *shared, cmd string) []string {
 	e.hq.mode = "oidc"
 	putCred(e.t, secret.File(e.store), e.server, is.cred(0, time.Second))
+	if cmd == "status" {
+		e.allowRepo()
+	}
 	return append([]string{cmd, "--repo", e.repo, "--rig", filepath.Join(e.bin, "rig")}, e.flags()...)
 }
 
