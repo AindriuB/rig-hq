@@ -414,6 +414,22 @@ func denyRule(f machine.File, key string) string {
 	return ""
 }
 
+func deniedReason(f machine.File, d machine.Decision, path string) string {
+	return fmt.Sprintf("%s by the rule %q in %s", d.Reason(), denyRule(f, d.Key), path)
+}
+
+// unrulable is the first remote with a key that no rule for one repo can name.
+func unrulable(remotes []machine.Remote) (name, key string, ok bool) {
+	for _, r := range remotes {
+		for _, k := range r.Keys {
+			if machine.Commands(k, "", "") == nil {
+				return r.Name, k, true
+			}
+		}
+	}
+	return "", "", false
+}
+
 // heldReport prints a repo the rules hold as not installed, with why and what
 // would settle it, and returns its exit code.
 func heldReport(f onboard.Facts, reason string, commands []string, asJSON bool, stdout io.Writer) int {
@@ -775,6 +791,25 @@ func (in *installer) addRepo(ctx context.Context, common string, fl repoFlags) i
 		return report(f, errMsg, extra, in.asJSON, in.stdout)
 	}
 
+	found, err := runner.Remotes(ctx)
+	if err != nil {
+		return in.fail("install: %v", err)
+	}
+	remotes := machineRemotes(found)
+	// A key that is no rule's pattern can never be allowed: held before the
+	// sign-in. A deny rule still names itself, at step 2.
+	if name, key, bad := unrulable(remotes); bad {
+		d, err := unrecorded(mf, common, server).Decide(common, server, remotes)
+		if err != nil {
+			return in.fail("install: %v", err)
+		}
+		if d.Why != machine.Denied {
+			_, f.Cred, _ = devCredential(ctx, st, server, f.Now)
+			return heldReport(f, fmt.Sprintf("remote %q: %q cannot have an allow rule: rules need host/owner/name", name, key), nil, in.asJSON, in.stdout)
+		}
+		return heldReport(f, deniedReason(mf, d, in.machine), nil, in.asJSON, in.stdout)
+	}
+
 	// Step 1: sign in.
 	var tokens client.TokenSource
 	var flush func(context.Context) error
@@ -845,18 +880,13 @@ func (in *installer) addRepo(ctx context.Context, common string, fl repoFlags) i
 	}
 
 	// Step 2: the rules.
-	found, err := runner.Remotes(ctx)
-	if err != nil {
-		return in.fail("install: %v", err)
-	}
-	remotes := machineRemotes(found)
 	d, err := unrecorded(mf, common, server).Decide(common, server, remotes)
 	if err != nil {
 		return in.fail("install: %v", err)
 	}
 	switch d.Why {
 	case machine.Denied:
-		return heldReport(f, fmt.Sprintf("%s by the rule %q in %s", d.Reason(), denyRule(mf, d.Key), in.machine), nil, in.asJSON, in.stdout)
+		return heldReport(f, deniedReason(mf, d, in.machine), nil, in.asJSON, in.stdout)
 	case machine.Unusable:
 		return heldReport(f, d.Reason(), nil, in.asJSON, in.stdout)
 	}

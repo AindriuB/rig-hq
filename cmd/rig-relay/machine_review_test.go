@@ -485,3 +485,60 @@ func TestMachineCmdInstallAfterARenameTakesTheRulesTeam(t *testing.T) { // 73-1
 		t.Errorf("rules %+v", f.Rules)
 	}
 }
+
+// An allow rule is host/owner/name at least, so such a repo is held before
+// anything is asked or written.
+func TestMachineCmdAKeyNoRuleCanCoverIsHeld(t *testing.T) { // 73-2
+	for name, c := range map[string]struct {
+		args          []string // of git remote
+		invite        bool
+		remote, names string
+	}{
+		"origin": {args: []string{"set-url", "origin", "git@git.example.com:notes.git"},
+			remote: `remote "origin"`, names: "git.example.com/notes"},
+		"invite": {args: []string{"set-url", "origin", "git@git.example.com:notes.git"}, invite: true,
+			remote: `remote "origin"`, names: "git.example.com/notes"},
+		"second remote": {args: []string{"add", "up", "git@nas:repo.git"}, remote: `remote "up"`, names: "nas/repo"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newIenv(t)
+			args := []string{"install", "--repo", e.repo, "--rig", filepath.Join(e.bin, "rig"), "--team", "t1", "--json"}
+			stdin := "y\n"
+			if c.invite {
+				args, stdin = append(args, "--invite", "-"), e.invite("t1")+"\n"
+			} else {
+				e.login()
+			}
+			e.gitRemote(append([]string{"remote"}, c.args...)...)
+			code, out, errOut := e.run(stdin, append(args, e.flags()...)...)
+			if code != 7 {
+				t.Fatalf("exit %d %s %s", code, out, errOut)
+			}
+			r := report1(t, out)
+			if r.State != "not_installed" || !strings.Contains(r.Error, c.remote) || !strings.Contains(r.Error, c.names) ||
+				!strings.Contains(r.Error, "host/owner/name") || len(r.NextAction) != 0 {
+				t.Errorf("report %s", out)
+			}
+			if strings.Contains(errOut, "[y/N]") {
+				t.Errorf("asked: %s", errOut)
+			}
+			if f := e.machineFile(); e.hq.paths() != "" || len(f.Rules) != 0 || len(f.Repos) != 0 {
+				t.Errorf("sent %q, wrote %+v", e.hq.paths(), f)
+			}
+			e.noUnits()
+		})
+	}
+}
+
+func TestMachineCmdADenyRuleIsNamedBeforeAKeyNoRuleCanCover(t *testing.T) { // 73-2
+	e := newIenv(t)
+	e.login()
+	if code, _, errOut := e.run("", "deny", "github.com/Org/*", "--config", filepath.Join(e.cfgDir, "config.json")); code != 0 {
+		t.Fatalf("deny: %d %s", code, errOut)
+	}
+	e.gitRemote("remote", "add", "up", "git@nas:repo.git")
+	code, out, errOut := e.add(e.repo)
+	if code != 7 || !strings.Contains(out, "github.com/Org/*") || e.hq.paths() != "" {
+		t.Fatalf("exit %d %s %s", code, out, errOut)
+	}
+}
