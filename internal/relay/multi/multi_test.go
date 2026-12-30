@@ -3421,7 +3421,6 @@ func (h *harness) bothArrive(s *hq, a, b *testRepo) {
 func original(t *testing.T) (*harness, *hq, *testRepo) {
 	t.Helper()
 	h, s := setup(t)
-	h.shortRetry()
 	app := h.repo("app", origin("app"))
 	h.start()
 	h.arrives(s, app.event(), 10*time.Second)
