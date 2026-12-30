@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/AindriuB/rig-hq/internal/relay/install"
@@ -142,7 +143,14 @@ func statusCmd(ctx context.Context, args []string, getenv func(string) string, s
 	}
 
 	now := time.Now()
-	f := onboard.Facts{Command: onboard.CmdStatus, Now: now, Server: cfg.Server, Repo: repoKey, Dir: absRepo, Team: cmp.Or(rec.Team, legacy.Team)}
+	// The record's team is for the record's own key: after a rename the rules
+	// say, as for install and serve. The older relay's record names no key.
+	team := cmp.Or(rec.Team, legacy.Team)
+	if rec.Repo != "" && rec.Repo != repoKey {
+		team = ""
+	}
+	team = cmp.Or(team, mf.RuleTeam(cfg.Server, repoKey))
+	f := onboard.Facts{Command: onboard.CmdStatus, Now: now, Server: cfg.Server, Repo: repoKey, Dir: absRepo, Team: team}
 	ack, hasAck := ps.LastAck()
 	failed, hasFail := ps.LastFail()
 	f.LastAck = ack
@@ -161,15 +169,29 @@ func statusCmd(ctx context.Context, args []string, getenv func(string) string, s
 		return fail("read credential for %s: %v", cfg.Server, err)
 	}
 	f.Cred, f.CredExpires = cs, cred.ExpiresAt
+	// What a command that install is shown in needs beside its repo.
+	store := mf.Stores[cfg.Server]
+	install := multi.InstallCommand(cfgPath, absRepo, cfg.Server, store)
 	if !d.Allowed {
 		var commands []string
 		switch d.Why {
 		case machine.NoRule:
 			commands = machine.Commands(d.Key, cfg.Server, f.Team)
 		case machine.TurnedOff:
-			if c := machine.Commands(repoKey, cfg.Server, f.Team); c != nil {
+			// allow turns on a record of this key only, and needs a team.
+			if c := machine.Commands(repoKey, cfg.Server, f.Team); c != nil && rec.Repo == repoKey && f.Team != "" {
+				commands = c[:1]
+			} else {
+				commands = []string{install}
+			}
+		case machine.OffElsewhere:
+			if c := machine.Commands(d.Key, cfg.Server, mf.RuleTeam(cfg.Server, d.Key)); c != nil {
 				commands = c[:1]
 			}
+			commands = append(commands, install)
+		}
+		for i := range commands {
+			commands[i] += multi.ConfigFlag(cfgPath)
 		}
 		return heldReport(f, d.Reason(), commands, *asJSON, stdout)
 	}
@@ -195,7 +217,15 @@ func statusCmd(ctx context.Context, args []string, getenv func(string) string, s
 	if f.SyncFailed {
 		f.SyncError = "the last sync failed with nothing acknowledged since"
 	}
-	out := func(errMsg string) int { return report(f, errMsg, nil, *asJSON, stdout) }
+	out := func(errMsg string) int {
+		next := onboard.Derive(f).NextAction
+		for i, c := range next {
+			if strings.HasPrefix(c, "rig relay install") {
+				next[i] = c + " --server " + shellQuote(cfg.Server) + multi.StoreFlags(cfgPath, store) + multi.ConfigFlag(cfgPath)
+			}
+		}
+		return report(f, errMsg, next, *asJSON, stdout)
+	}
 
 	if cs != onboard.CredOK {
 		return out("")

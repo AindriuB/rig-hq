@@ -202,6 +202,12 @@ func isDefaultStore(configPath string, store machine.Store) bool {
 	return store.Kind == "file" && samePath(store.File, f.StoreFile, filepath.Dir)
 }
 
+// InstallCommand adds the repo at path for server, or gets it a new token.
+// config.json may name another server, or none. Add ConfigFlag to it.
+func InstallCommand(configPath, path, server string, store machine.Store) string {
+	return "rig-relay install --repo " + quote(path) + " --server " + quote(server) + StoreFlags(configPath, store)
+}
+
 // command is cmd, to act on the files this service reads.
 func (s *server) command(cmd string) string { return cmd + ConfigFlag(s.cfg.ConfigPath) }
 
@@ -247,13 +253,6 @@ func (p *pair) loginCommand(ctx context.Context) string {
 		}
 	}
 	return s.command("rig-relay login --server " + quote(p.server) + how + StoreFlags(s.cfg.ConfigPath, p.store))
-}
-
-// installCommand gets the repo at path a new token. config.json may name
-// another server, or none.
-func (p *pair) installCommand(path string) string {
-	s := p.w.s
-	return s.command("rig-relay install --repo " + quote(path) + " --server " + quote(p.server) + StoreFlags(s.cfg.ConfigPath, p.store))
 }
 
 // ending is how an attempt ended.
@@ -624,7 +623,7 @@ func (p *pair) stopped(ctx context.Context, err error, account, path string) end
 			break
 		}
 		if strings.HasPrefix(account, "svc:") {
-			p.set(SignInRequired, text, p.installCommand(path))
+			p.set(SignInRequired, text, p.w.s.command(InstallCommand(p.w.s.cfg.ConfigPath, path, p.server, p.store)))
 			break
 		}
 		p.set(SignInRequired, text, p.loginCommand(ctx))

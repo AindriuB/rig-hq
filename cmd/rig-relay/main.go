@@ -63,7 +63,8 @@ commands:
                          with --repo: turn that repo off and revoke its service token; the service,
                          the checkpoint and the developer credential stay. Without: remove the service
   allow PATTERN --server URL --team T [--remove] [--config FILE]
-                         let repos that match PATTERN (host/owner/name or host/owner/*) be sent to URL
+                         let repos that match PATTERN (host/owner/name, host/name or host/owner/*)
+                         be sent to URL
   deny PATTERN [--remove] [--config FILE]
                          never send repos that match PATTERN
   version                print the version
@@ -350,8 +351,17 @@ func runCmd(ctx context.Context, args []string, getenv func(string) string, stde
 		fmt.Fprintf(stderr, "rig-relay: %v\n", err)
 		return 1
 	}
+	stated := c.server != "" || getenv("RIGHQ_RELAY_SERVER") != ""
 	if !loginServer(&c, getenv, stderr) {
 		return 2
+	}
+	// A server taken from machine.json brings its deny rules and off records.
+	ruled := ""
+	if !stated && c.server != "" {
+		if ruled, err = machinePath(c); err != nil {
+			fmt.Fprintf(stderr, "rig-relay: %v\n", err)
+			return 1
+		}
 	}
 	cfg, code := loadConf(c, relayconf.Overrides{Rig: *rigBin, Interval: *interval, Environment: *environment}, getenv, stderr)
 	if code != 0 {
@@ -391,7 +401,7 @@ func runCmd(ctx context.Context, args []string, getenv func(string) string, stde
 	}
 	cfgPath, _ := configPath(c)
 	return runRelay(ctx, relayRun{
-		cfg: cfg, cfgPath: cfgPath, repo: absRepo, remote: *remote, tokens: tokens, flush: flush,
+		cfg: cfg, cfgPath: cfgPath, repo: absRepo, remote: *remote, tokens: tokens, flush: flush, ruled: ruled,
 		watchWorkflow: *watchWorkflow, watchHeads: *watchHeads, once: *once, fromStart: *fromStart, log: log, stderr: stderr,
 	})
 }
@@ -416,6 +426,7 @@ type relayRun struct {
 	// request; nil sends as asked.
 	locked bool
 	gate   func(context.Context) (string, error)
+	ruled  string // machine.json, whose deny rules and off records then hold
 }
 
 // runRelay holds the clone's lock and runs the loop; it returns run's exit code.
@@ -480,6 +491,9 @@ func runRelay(ctx context.Context, p relayRun) int {
 	if err != nil {
 		return fail("%v", err)
 	}
+	if p.ruled != "" {
+		p.gate = ruledGate(p.ruled, cfg.Server, common, runner)
+	}
 	retried := false
 	loop, err := multi.NewLoop(ctx, multi.LoopSpec{
 		Runner: runner, CommonDir: common, State: dir, CloneID: cloneID, RepoKey: repoKey, Server: cfg.Server,
@@ -506,6 +520,43 @@ func runRelay(ctx context.Context, p relayRun) int {
 	}
 	flushTokens(p.flush, log)
 	return code
+}
+
+// ruledGate holds a repo that machine.json at path denies, or has turned off.
+// A repo with no rule is not held: run sends what it is told to.
+func ruledGate(path, server, common string, runner source.Runner) func(context.Context) (string, error) {
+	return func(ctx context.Context) (string, error) {
+		f, err := machine.Load(path)
+		if err != nil {
+			return "", err
+		}
+		found, err := runner.Remotes(ctx)
+		if err != nil {
+			return "", err
+		}
+		if r, ok := recordOf(f, common, server); ok && !r.On {
+			return "", errors.New(machine.Decision{Why: machine.TurnedOff}.Reason())
+		}
+		// A remote with an unusable URL must not hide a denied one.
+		var remotes []machine.Remote
+		for _, r := range machineRemotes(found) {
+			if len(r.Keys) > 0 {
+				r.Unusable = false
+				remotes = append(remotes, r)
+			}
+		}
+		d, err := f.Decide(common, server, remotes)
+		if err != nil {
+			return "", err
+		}
+		switch d.Why {
+		case machine.Denied:
+			return "", errors.New(deniedReason(f, d, path))
+		case machine.TurnedOff, machine.OffElsewhere:
+			return "", errors.New(d.Reason())
+		}
+		return runner.RepoKey(ctx)
+	}
 }
 
 // flushTokens saves refreshed tokens with a fresh 5s context; a nil flush is a no-op.

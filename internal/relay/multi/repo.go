@@ -1,6 +1,7 @@
 package multi
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -278,6 +279,20 @@ func (w *worker) evaluate(ctx context.Context) {
 				servers = append(servers, a.Server)
 			}
 		}
+		// A server that a repo turned off would go to is shown as held.
+		for _, r := range v.file.Rules {
+			if r.Action != machine.ActionAllow || slices.Contains(servers, r.Server) {
+				continue
+			}
+			d, err := v.file.Decide(v.common, r.Server, v.remotes)
+			if err != nil {
+				w.unreadable(ctx, v, records, err)
+				return
+			}
+			if d.Why == machine.OffElsewhere {
+				servers = append(servers, r.Server)
+			}
+		}
 	}
 	var static []Pair
 	run := map[string]string{} // server -> what a change of restarts the loop
@@ -289,16 +304,26 @@ func (w *worker) evaluate(ctx context.Context) {
 			return
 		}
 		entry := Pair{CommonDir: v.common, Path: v.path, Repo: rec.Repo, Server: server, Team: rec.Team}
+		install := func() string {
+			return InstallCommand(w.s.cfg.ConfigPath, v.path, server, v.file.Stores[server])
+		}
 		switch {
 		case has && rec.Move == "old":
 			entry.State, entry.Reason = Old, "its old service still sends it"
 		case d.Why == machine.TurnedOff:
 			entry.State, entry.Reason = Off, d.Reason()
-			if c := machine.Commands(rec.Repo, server, rec.Team); c != nil {
+			// Without a key or a team, install finds both.
+			team := cmp.Or(rec.Team, v.file.RuleTeam(server, rec.Repo))
+			if c := machine.Commands(rec.Repo, server, team); c != nil && team != "" {
 				entry.Commands = c[:1]
+			} else {
+				entry.Commands = []string{install()}
 			}
 		case !d.Allowed:
 			held(&entry, v.file, d)
+			if d.Why == machine.OffElsewhere {
+				entry.Commands = append(entry.Commands, install())
+			}
 		default:
 			run[server] = signature(basisOf(w.s.cfg.MachinePath, v.file, v.common, server, v.path, v.remotes, temporary))
 			continue
@@ -326,12 +351,24 @@ func (w *worker) evaluate(ctx context.Context) {
 		held(&entry, v.file, d)
 		static = append(static, entry)
 	}
+	for _, p := range static {
+		for i := range p.Commands {
+			p.Commands[i] = w.s.command(p.Commands[i])
+		}
+	}
 	w.apply(ctx, v, static, run)
 }
 
 // held fills the entry of a held repo, with the commands that would settle it.
 func held(entry *Pair, f machine.File, d machine.Decision) {
 	entry.State, entry.Reason = Held, clean(d.Reason())
+	if d.Why == machine.OffElsewhere {
+		entry.Repo, entry.Team = d.Key, f.RuleTeam(entry.Server, d.Key)
+		if c := machine.Commands(d.Key, entry.Server, entry.Team); c != nil {
+			entry.Commands = c[:1] // not deny, which would turn it off everywhere
+		}
+		return
+	}
 	if d.Why != machine.NoRule {
 		return
 	}

@@ -152,7 +152,7 @@ func TestRulesTwoServersEachWithItsTeam(t *testing.T) {
 	}{
 		"not covered": {File{V: 1, Rules: []Rule{mine, client}}, []string{home}},
 		"denied":      {File{V: 1, Rules: []Rule{mine, allow("github.com/me/*", work, "W"), deny("github.com/me/a")}}, nil},
-		"turned off":  {File{V: 1, Rules: []Rule{mine, allow("github.com/me/*", work, "W")}, Repos: []Repo{{CommonDir: dir, Server: home}}}, []string{work}},
+		"turned off":  {File{V: 1, Rules: []Rule{mine, allow("github.com/me/*", work, "W")}, Repos: []Repo{{CommonDir: dir, Server: home}}}, nil}, // off: an owner's rule takes it nowhere new
 	} {
 		got, err := c.f.Servers(dir, []Remote{rem("origin", "github.com/me/a")})
 		var servers []string
@@ -189,7 +189,7 @@ func TestRulesEachKeyHasTheTeamOfItsOwnRule(t *testing.T) {
 func TestRulesOnlyTheRecordOfThisRepoAndServerApplies(t *testing.T) {
 	f := File{V: 1, Rules: []Rule{allow("github.com/me/*", home, "T")}, Repos: []Repo{
 		{CommonDir: "/repos/y/.git", Repo: "github.com/me/b", Server: home, Team: "other-repo"},
-		{CommonDir: dir, Repo: "github.com/me/a", Server: work, Team: "other-server"},
+		{CommonDir: dir, Repo: "github.com/me/a", Server: work, On: true, Team: "other-server"},
 	}}
 	d := decide(t, f, home, rem("origin", "github.com/me/a"))
 	if !d.Allowed || d.Teams["github.com/me/a"] != "T" {
@@ -342,5 +342,25 @@ func TestRulesCommandsAreQuotedForAShell(t *testing.T) {
 	// A key that would be read as an owner rule is never offered.
 	if got := Commands("github.com/me/*", home, "T"); got != nil {
 		t.Errorf("wildcard key: %q", got)
+	}
+}
+
+// A key with one path part has an exact rule, which matches that key alone.
+func TestOnePartKeyPattern(t *testing.T) {
+	p, err := ParsePattern("git.example.com/notes")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for key, want := range map[string]bool{
+		"git.example.com/notes": true, "git.example.com/notes/x": false, "git.example.com/other": false,
+	} {
+		if p.allows(key) != want || p.denies(key) != want {
+			t.Errorf("%s: allows %t, denies %t", key, p.allows(key), p.denies(key))
+		}
+	}
+	for _, bad := range []string{"git.example.com/*", "git.example.com", "git.example.com/notes.git"} {
+		if _, err := ParsePattern(bad); err == nil {
+			t.Errorf("%q is taken", bad)
+		}
 	}
 }

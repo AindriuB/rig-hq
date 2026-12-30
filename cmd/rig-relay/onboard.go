@@ -133,9 +133,10 @@ func report(f onboard.Facts, errMsg string, extraNext []string, asJSON bool, std
 
 // syncFailed prints a sync_failed report (exit 5) for a failure Derive cannot
 // reach: the credential is not signed-in yet, but HQ gave no verdict on it.
-func syncFailed(f onboard.Facts, msg string, asJSON bool, stdout io.Writer) int {
+// next runs the same install again.
+func syncFailed(f onboard.Facts, msg, next string, asJSON bool, stdout io.Writer) int {
 	r := onboard.NewReport(f)
-	r.State, r.Error, r.NextAction = onboard.StateSyncFailed, msg, []string{"rig relay install"}
+	r.State, r.Error, r.NextAction = onboard.StateSyncFailed, msg, []string{next}
 	printReport(stdout, r, asJSON)
 	return onboard.ExitSyncFailed
 }
@@ -418,11 +419,12 @@ func deniedReason(f machine.File, d machine.Decision, path string) string {
 	return fmt.Sprintf("%s by the rule %q in %s", d.Reason(), denyRule(f, d.Key), path)
 }
 
-// unrulable is the first remote with a key that no rule for one repo can name.
-func unrulable(remotes []machine.Remote) (name, key string, ok bool) {
+// unrulable is the first remote with a key that no rule for one repo can name
+// and no rule of server covers.
+func unrulable(f machine.File, server string, remotes []machine.Remote) (name, key string, ok bool) {
 	for _, r := range remotes {
 		for _, k := range r.Keys {
-			if machine.Commands(k, "", "") == nil {
+			if machine.Commands(k, "", "") == nil && f.RuleTeam(server, k) == "" {
 				return r.Name, k, true
 			}
 		}
@@ -497,6 +499,7 @@ type repoFlags struct {
 	repo, invite, remote, team string
 	environment                string // pinned by a flag or variable
 	fromStart                  bool
+	again                      string // the other flags, for a next step
 }
 
 func installCmd(ctx context.Context, args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -646,9 +649,29 @@ func installCmd(ctx context.Context, args []string, getenv func(string) string, 
 	if !withRepo {
 		return in.serviceOnly(ctx)
 	}
+	// The flags a next step repeats, with each path as this run read it. The
+	// server is the invite's.
+	again := ""
+	fs.Visit(func(f *flag.Flag) {
+		v := f.Value.String()
+		switch f.Name {
+		case "repo", "invite", "json", "scan", "server":
+			return
+		case "from-start":
+			again += " --from-start"
+			return
+		case "config":
+			v = in.cfgPath
+		case "store-file":
+			v = cfg.StoreFile
+		case "rig":
+			v = rigPath
+		}
+		again += " --" + f.Name + " " + shellQuote(v)
+	})
 	return in.addRepo(ctx, common, repoFlags{
 		repo: absRepo, invite: inviteCode, remote: *remoteFlag, team: *teamFlag,
-		environment: pinnedEnvironment(cfg), fromStart: *fromStart,
+		environment: pinnedEnvironment(cfg), fromStart: *fromStart, again: again,
 	})
 }
 
@@ -798,14 +821,14 @@ func (in *installer) addRepo(ctx context.Context, common string, fl repoFlags) i
 	remotes := machineRemotes(found)
 	// A key that is no rule's pattern can never be allowed: held before the
 	// sign-in. A deny rule still names itself, at step 2.
-	if name, key, bad := unrulable(remotes); bad {
+	if name, key, bad := unrulable(mf, server, remotes); bad {
 		d, err := unrecorded(mf, common, server).Decide(common, server, remotes)
 		if err != nil {
 			return in.fail("install: %v", err)
 		}
+		_, f.Cred, _ = devCredential(ctx, st, server, f.Now)
 		if d.Why != machine.Denied {
-			_, f.Cred, _ = devCredential(ctx, st, server, f.Now)
-			return heldReport(f, fmt.Sprintf("remote %q: %q cannot have an allow rule: rules need host/owner/name", name, key), nil, in.asJSON, in.stdout)
+			return heldReport(f, fmt.Sprintf("remote %q: %q cannot have an allow rule: rules need host/owner/name or host/name", name, key), nil, in.asJSON, in.stdout)
 		}
 		return heldReport(f, deniedReason(mf, d, in.machine), nil, in.asJSON, in.stdout)
 	}
@@ -831,7 +854,8 @@ func (in *installer) addRepo(ctx context.Context, common string, fl repoFlags) i
 			if status, _ := apiStatus(err); errors.Is(err, onboard.ErrUnreachable) || status >= 500 {
 				// HQ did not answer: report the stored developer credential as it stands.
 				_, f.Cred, _ = devCredential(ctx, st, server, f.Now)
-				return syncFailed(f, onboard.Redact(err.Error(), fl.invite), in.asJSON, in.stdout)
+				next := "rig relay install --repo " + shellQuote(absRepo) + " --invite -" + fl.again
+				return syncFailed(f, onboard.Redact(err.Error(), fl.invite), next, in.asJSON, in.stdout)
 			}
 			f.Cred = onboard.CredRejected
 			if status, code := apiStatus(err); status == http.StatusConflict && code == "MODE_UNSUPPORTED" {
@@ -899,9 +923,7 @@ func (in *installer) addRepo(ctx context.Context, common string, fl repoFlags) i
 	}
 	team := cmp.Or(fl.team, recorded, inviteTeam)
 	if team == "" {
-		if d, err := unrecorded(mf, common, server).Decide(common, server, []machine.Remote{{Keys: []string{repoKey}}}); err == nil {
-			team = d.Teams[repoKey]
-		}
+		team = mf.RuleTeam(server, repoKey)
 	}
 	if team == "" {
 		team = saved.Team
@@ -935,7 +957,9 @@ func (in *installer) addRepo(ctx context.Context, common string, fl repoFlags) i
 			if err != nil {
 				return in.fail("install: %v", err)
 			}
-			if key != repoKey && !one.Allowed && !slices.Contains(others, key) {
+			// A key that no rule can name is allowed by its owner's, or not at all.
+			covered := one.Allowed || machine.Commands(key, "", "") == nil && mf.RuleTeam(server, key) != ""
+			if key != repoKey && !covered && !slices.Contains(others, key) {
 				others = append(others, key)
 				fmt.Fprintf(in.stderr, "rig-relay: install: remote %q: no allow rule for %q\n", r.Name, key)
 			}
@@ -974,8 +998,10 @@ func (in *installer) addRepo(ctx context.Context, common string, fl repoFlags) i
 		// As it was before the rule, which turns a repo that is off on again.
 		prior, had = recordOf(*m, common, server)
 		was := slices.Clone(m.Repos)
-		if err := m.Allow(repoKey, server, team); err != nil {
-			return err
+		if machine.Commands(repoKey, "", "") != nil || m.RuleTeam(server, repoKey) == "" {
+			if err := m.Allow(repoKey, server, team); err != nil {
+				return err
+			}
 		}
 		if yes {
 			for _, k := range others {
@@ -1320,6 +1346,21 @@ func repoRecords(f machine.File, gitDir, given, absRepo string) []machine.Repo {
 	return out
 }
 
+// offDir is the git directory to record as off: the one git found. For a clone
+// that is away and that only config.json knows, it is the usual one of its path,
+// so that no rule sends it when the folder is back.
+func offDir(gitDir, given string, id identity, records []machine.Repo, saved relayconf.Saved) string {
+	if gitDir != "" || id.cause != nil || len(records) > 0 {
+		return gitDir
+	}
+	for _, r := range saved.Clones {
+		if r.Path == given {
+			return filepath.Join(given, ".git")
+		}
+	}
+	return ""
+}
+
 // uninstallRepo turns the repo off for its servers and revokes its tokens.
 func uninstallRepo(ctx context.Context, c common, repo string, getenv func(string) string, stdout, stderr io.Writer) int {
 	absRepo, err := install.AbsRepo(repo)
@@ -1390,8 +1431,9 @@ func uninstallRepo(ctx context.Context, c common, repo string, getenv func(strin
 	if merr != nil {
 		fmt.Fprintf(stderr, "rig-relay: uninstall: the repo could not be turned off: %v\n", merr)
 		exit = 1
-	} else if gitDir != "" || len(records) > 0 {
-		if n, err := turnOff(ctx, mpath, gitDir, absRepo, records, named, saved.Server); err != nil {
+	} else if off := offDir(gitDir, given, id, records, saved); off != "" || len(records) > 0 {
+		chosen := saved.Clones[id.cloneID].Remote // an older relay's
+		if n, err := turnOff(ctx, mpath, off, absRepo, chosen, records, named, saved.Server); err != nil {
 			fmt.Fprintf(stderr, "rig-relay: uninstall: the repo could not be turned off: %v\n", err)
 			exit = 1
 		} else if n == 0 {
@@ -1677,12 +1719,16 @@ func uninstallRepo(ctx context.Context, c common, repo string, getenv func(strin
 
 // turnOff records the clone as off for the server of each of its records, of
 // each allow rule and of each of named, and says how many records are off.
-func turnOff(ctx context.Context, mpath, gitDir, absRepo string, records []machine.Repo, named ...string) (int, error) {
-	// The key lets the repo's own allow rule turn it on again.
-	key, path := "", absRepo
+func turnOff(ctx context.Context, mpath, gitDir, absRepo, chosen string, records []machine.Repo, named ...string) (int, error) {
+	// The key lets the repo's own allow rule turn it on again. It is the one of
+	// now, by the remote each record has chosen.
+	keys, path := map[string]string{}, absRepo
 	if gitDir != "" {
-		if remote, err := source.ResolveRemote(ctx, absRepo, ""); err == nil {
-			key, _ = source.Runner{Repo: absRepo, Remote: remote}.RepoKey(ctx)
+		for _, r := range append([]machine.Repo{{}}, records...) {
+			name := cmp.Or(r.Remote, chosen)
+			if remote, err := source.ResolveRemote(ctx, absRepo, name); err == nil {
+				keys[r.Remote], _ = source.Runner{Repo: absRepo, Remote: remote}.RepoKey(ctx)
+			}
 		}
 		if p, err := repos.PathFor(ctx, gitDir, ""); err == nil {
 			path = p
@@ -1718,7 +1764,14 @@ func turnOff(ctx context.Context, mpath, gitDir, absRepo string, records []machi
 			n++
 			setRecord(f, gitDir, server, func(r *machine.Repo) {
 				r.On = false
-				r.Repo, r.Path = cmp.Or(r.Repo, key), cmp.Or(r.Path, path)
+				if key := keys[r.Remote]; key != "" && key != r.Repo {
+					// The old key's team goes with it.
+					if r.Repo != "" {
+						r.Team = ""
+					}
+					r.Repo = key
+				}
+				r.Path = cmp.Or(r.Path, path)
 			})
 		}
 		return nil

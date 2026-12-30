@@ -17,6 +17,8 @@ import (
 
 	"github.com/AindriuB/rig-hq/internal/relay/install"
 	"github.com/AindriuB/rig-hq/internal/relay/machine"
+	"github.com/AindriuB/rig-hq/internal/relay/multi"
+	"github.com/AindriuB/rig-hq/internal/relay/onboard"
 	"github.com/AindriuB/rig-hq/internal/relay/relayconf"
 	"github.com/AindriuB/rig-hq/internal/relay/repos"
 	"github.com/AindriuB/rig-hq/internal/relay/state"
@@ -494,11 +496,11 @@ func TestMachineCmdAKeyNoRuleCanCoverIsHeld(t *testing.T) { // 73-2
 		invite        bool
 		remote, names string
 	}{
-		"origin": {args: []string{"set-url", "origin", "git@git.example.com:notes.git"},
-			remote: `remote "origin"`, names: "git.example.com/notes"},
-		"invite": {args: []string{"set-url", "origin", "git@git.example.com:notes.git"}, invite: true,
-			remote: `remote "origin"`, names: "git.example.com/notes"},
-		"second remote": {args: []string{"add", "up", "git@nas:repo.git"}, remote: `remote "up"`, names: "nas/repo"},
+		"origin": {args: []string{"set-url", "origin", "git@git.example.com:a*b"},
+			remote: `remote "origin"`, names: "git.example.com/a*b"},
+		"invite": {args: []string{"set-url", "origin", "git@git.example.com:a*b"}, invite: true,
+			remote: `remote "origin"`, names: "git.example.com/a*b"},
+		"second remote": {args: []string{"add", "up", "git@nas:repo.git.git"}, remote: `remote "up"`, names: "nas/repo.git"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			e := newIenv(t)
@@ -536,9 +538,282 @@ func TestMachineCmdADenyRuleIsNamedBeforeAKeyNoRuleCanCover(t *testing.T) { // 7
 	if code, _, errOut := e.run("", "deny", "github.com/Org/*", "--config", filepath.Join(e.cfgDir, "config.json")); code != 0 {
 		t.Fatalf("deny: %d %s", code, errOut)
 	}
-	e.gitRemote("remote", "add", "up", "git@nas:repo.git")
+	e.gitRemote("remote", "add", "up", "git@nas:repo.git.git")
 	code, out, errOut := e.add(e.repo)
 	if code != 7 || !strings.Contains(out, "github.com/Org/*") || e.hq.paths() != "" {
 		t.Fatalf("exit %d %s %s", code, out, errOut)
+	}
+}
+
+// A repo turned off at one server does not go to another by a rule for its
+// owner: only a command that names the repo sends it there.
+func TestMachineCmdLoginARepoTurnedOffIsNotSentByAnOwnerRule(t *testing.T) { // AC10, f-x38h
+	for name, pick := range map[string]int{"allow": 0, "install": 1} {
+		t.Run(name, func(t *testing.T) {
+			e := newIenv(t)
+			e.login()
+			other := newHQ(t)
+			cfg := filepath.Join(e.cfgDir, "config.json")
+			if code, _, errOut := e.run("tok\n", "login", "--token", "--server", other.url(), "--config", cfg, "--store", "file", "--store-file", e.store); code != 0 {
+				t.Fatalf("login: %d %s", code, errOut)
+			}
+			e.listed(e.repo)
+			for _, c := range [][]string{{"install", "--repo", e.repo, "--rig", filepath.Join(e.bin, "rig")}, {"uninstall", "--repo", e.repo}} {
+				if code, _, errOut := e.cli(c[0], c[1:]...); code != 0 {
+					t.Fatalf("%v: %d %s", c, code, errOut)
+				}
+			}
+			if code, _, errOut := e.run("", "allow", "github.com/Org/*", "--server", other.url(), "--team", "t1", "--config", cfg); code != 0 {
+				t.Fatalf("allow: %d %s", code, errOut)
+			}
+			e.rescan(e.repo)
+			e.service()
+			p := e.waitPair(e.repo, other.url(), multi.Held)
+			if len(p.Commands) != 2 || !strings.HasPrefix(p.Commands[0], "rig-relay allow '"+orgRepo+"' --server '"+other.url()+"' --team 't1'") ||
+				!strings.HasPrefix(p.Commands[1], "rig-relay install --repo ") {
+				t.Fatalf("reason %q commands %q", p.Reason, p.Commands)
+			}
+			for _, want := range []string{"rig-relay allow", "install --repo"} {
+				if !strings.Contains(p.Reason, want) {
+					t.Errorf("the reason does not name %q: %q", want, p.Reason)
+				}
+			}
+			code, out, errOut := e.run("", "status", "--repo", e.repo, "--json", "--server", other.url(), "--config", cfg, "--store", "file", "--store-file", e.store)
+			if r := report1(t, out); code != 7 || len(r.NextAction) != 2 {
+				t.Errorf("status: %d %s %s", code, out, errOut)
+			}
+			if got := other.paths(); got != "" {
+				t.Fatalf("asked of the other server: %s", got)
+			}
+			if code, out, errOut := e.shown("", p.Commands[pick]); code != 0 {
+				t.Fatalf("%q: %d %s %s", p.Commands[pick], code, out, errOut)
+			}
+			e.until("it is sent to the other server", func() bool { return len(other.calls("POST", "/v1/events")) > 0 })
+			e.waitPair(e.repo, other.url(), multi.Delivering)
+			e.waitPair(e.repo, e.server, multi.Off)
+			for _, r := range e.records() {
+				if r.On != (r.Server == other.url()) {
+					t.Errorf("record %+v", r)
+				}
+			}
+		})
+	}
+}
+
+// status is status --repo, as JSON.
+func (e *ienv) status() (onboard.Report, string) {
+	e.t.Helper()
+	_, out, _ := e.cli("status", "--repo", e.repo, "--rig", filepath.Join(e.bin, "rig"), "--json")
+	return report1(e.t, out), out
+}
+
+func TestMachineCmdLoginStatusTakesTheNewKeysTeam(t *testing.T) { // AC12, f-04vy
+	for name, rule := range map[string]bool{"a rule for beta": true, "no rule": false} {
+		t.Run(name, func(t *testing.T) {
+			e := newIenv(t)
+			e.hq.teams = []string{"alpha"}
+			e.login()
+			if code, _, errOut := e.add(e.repo, "--team", "alpha"); code != 0 {
+				t.Fatalf("install: %d %s", code, errOut)
+			}
+			if rule {
+				if code, _, errOut := e.run("", "allow", "github.com/Org2/*", "--server", e.server, "--team", "beta",
+					"--config", filepath.Join(e.cfgDir, "config.json")); code != 0 {
+					t.Fatalf("allow: %d %s", code, errOut)
+				}
+			}
+			e.gitRemote("remote", "set-url", "origin", "git@github.com:Org2/B.git")
+			e.hq.mu.Lock()
+			e.hq.repoState = "not_registered"
+			e.hq.mu.Unlock()
+			r, out := e.status()
+			_, text, _ := e.cli("status", "--repo", e.repo, "--rig", filepath.Join(e.bin, "rig"))
+			if strings.Contains(out, "alpha") || strings.Contains(text, "alpha") {
+				t.Errorf("the old team is named:\n%s\n%s", out, text)
+			}
+			if rule && (r.Team != "beta" || !strings.Contains(text, "team: beta") || !strings.Contains(strings.Join(r.NextAction, " "), "beta")) {
+				t.Errorf("team %q, next %q\n%s", r.Team, r.NextAction, text)
+			}
+		})
+	}
+}
+
+// The command status shows for a repo that is off turns it on, whenever it was
+// renamed.
+func TestMachineCmdLoginARenamedRepoComesBackOn(t *testing.T) { // f-73es
+	for name, c := range map[string]struct{ before, rule bool }{
+		"renamed then off":             {before: true},
+		"renamed then off, owner rule": {before: true, rule: true},
+		"off then renamed":             {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newIenv(t)
+			// With no rule for the new key, install takes the only team.
+			if c.rule {
+				e.hq.teams = []string{"t1", "t2"}
+			}
+			e.login()
+			if code, _, errOut := e.add(e.repo, "--team", "t1"); code != 0 {
+				t.Fatalf("install: %d %s", code, errOut)
+			}
+			rename := func() { e.gitRemote("remote", "set-url", "origin", "git@github.com:Org2/B.git") }
+			if c.rule {
+				if code, _, errOut := e.run("", "allow", "github.com/Org2/*", "--server", e.server, "--team", "t2",
+					"--config", filepath.Join(e.cfgDir, "config.json")); code != 0 {
+					t.Fatalf("allow: %d %s", code, errOut)
+				}
+			}
+			if c.before {
+				rename()
+			}
+			if code, _, errOut := e.cli("uninstall", "--repo", e.repo); code != 0 {
+				t.Fatalf("uninstall: %d %s", code, errOut)
+			}
+			if !c.before {
+				rename()
+			}
+			r, out := e.status()
+			if len(r.NextAction) != 1 {
+				t.Fatalf("status %s", out)
+			}
+			// The record took the new key, and lost the old one's team.
+			if want := "rig-relay allow 'github.com/Org2/B' --server '" + e.server + "' --team 't2'"; c.rule && !strings.HasPrefix(r.NextAction[0], want) {
+				t.Fatalf("next %q, want %q", r.NextAction[0], want)
+			}
+			if code, out, errOut := e.shown("", r.NextAction[0]); code != 0 {
+				t.Fatalf("%q: %d %s %s", r.NextAction[0], code, out, errOut)
+			}
+			e.listed(e.repo)
+			e.rescan(e.repo)
+			sent := len(e.sent())
+			e.service()
+			e.until("the new key is sent", func() bool { return slices.Contains(e.sent()[sent:], "github.com/Org2/B") })
+		})
+	}
+}
+
+func TestMachineCmdLoginAOnePartKeyIsSentByItsOwnRule(t *testing.T) { // AC11, 73-2
+	e := newIenv(t)
+	e.login()
+	e.allow("github.com/Org/Elsewhere") // gives the command its server and team
+	e.gitRemote("remote", "set-url", "origin", "git@git.example.com:notes.git")
+	e.listed(e.repo)
+	e.service()
+	p := e.waitPair(e.repo, "", multi.Held)
+	if len(p.Commands) != 2 || !strings.HasPrefix(p.Commands[0], "rig-relay allow 'git.example.com/notes' --server '"+e.server+"' --team 't1'") {
+		t.Fatalf("reason %q commands %q", p.Reason, p.Commands)
+	}
+	if got := e.hq.paths(); got != "" {
+		t.Fatalf("requests for a held repo: %s", got)
+	}
+	if code, _, errOut := e.shown("", p.Commands[0]); code != 0 {
+		t.Fatalf("%q: %d %s", p.Commands[0], code, errOut)
+	}
+	e.until("it is sent", func() bool { return slices.Contains(e.sent(), "git.example.com/notes") })
+}
+
+// denyOwner denies the whole owner.
+func (e *ienv) denyOwner() {
+	e.t.Helper()
+	if code, _, errOut := e.run("", "deny", "github.com/Org/*", "--config", filepath.Join(e.cfgDir, "config.json")); code != 0 {
+		e.t.Fatalf("deny: %d %s", code, errOut)
+	}
+}
+
+func TestMachineCmdLoginARemoteCoveredByItsOwnerIsNotRefused(t *testing.T) { // f-wbpe
+	for _, second := range []string{"git@github.com:Org/foo.git.git", "git@github.com:Org/a*b"} {
+		t.Run(second, func(t *testing.T) {
+			e := newIenv(t)
+			e.login()
+			e.allow("github.com/Org/*")
+			e.gitRemote("remote", "add", "up", second)
+			if code, out, errOut := e.add(e.repo); code != 0 || !e.record().On {
+				t.Fatalf("exit %d %s %s", code, out, errOut)
+			}
+		})
+	}
+}
+
+func TestMachineCmdLoginADeniedRepoReportsItsLogin(t *testing.T) { // f-fxw7
+	e := newIenv(t)
+	e.login()
+	e.denyOwner()
+	e.gitRemote("remote", "add", "up", "git@nas:a*b")
+	code, out, errOut := e.add(e.repo, "--json")
+	if r := report1(t, out); code != 7 || r.Credential.State != "present" {
+		t.Fatalf("exit %d %s %s", code, out, errOut)
+	}
+}
+
+// A clone that only config.json knows, away for now, is turned off all the same.
+func TestMachineCmdLoginUninstallOfACloneThatIsAway(t *testing.T) { // f-1rjx
+	e := newIenv(t)
+	e.repo = strings.TrimSuffix(e.common(e.repo), "/.git") // as it was saved
+	e.oldInstall(e.server, "")
+	away := e.repo + ".away"
+	if err := os.Rename(e.repo, away); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errOut := e.uninstallSaved()
+	if code != 0 || !strings.Contains(out, "turned off") {
+		t.Fatalf("exit %d %s %s", code, out, errOut)
+	}
+	if err := os.Rename(away, e.repo); err != nil {
+		t.Fatal(err)
+	}
+	e.allow("github.com/Org/*")
+	e.checkOff()
+	e.listed(e.repo)
+	e.service()
+	e.waitPair(e.repo, e.server, multi.Off)
+	if got := e.sent(); len(got) != 0 {
+		t.Fatalf("sent %v", got)
+	}
+}
+
+// A run that takes its server from machine.json obeys the deny rules and off
+// records; one that names its server does not.
+func TestMachineCmdLoginRunWithAnInferredServerObeysTheRules(t *testing.T) { // f-9wc1
+	for name, hold := range map[string]func(e *ienv){
+		"a deny rule": func(e *ienv) { e.denyOwner() },
+		"an off record": func(e *ienv) {
+			if code, _, errOut := e.cli("uninstall", "--repo", e.repo); code != 0 {
+				e.t.Fatalf("uninstall: %d %s", code, errOut)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newIenv(t)
+			e.login()
+			hold(e)
+			runOnce := append([]string{"run", "--once", "--repo", e.repo, "--rig", filepath.Join(e.bin, "rig")}, e.onlyConfig()...)
+			code, _, errOut := e.run("", runOnce...)
+			if code == 0 || len(e.sent()) != 0 {
+				t.Fatalf("exit %d sent %v: %s", code, e.sent(), errOut)
+			}
+			e.rescan(e.repo)
+			if code, _, errOut := e.run("", append(runOnce, "--server", e.server, "--store", "file", "--store-file", e.store)...); code != 0 || len(e.sent()) != 1 {
+				t.Fatalf("a named server: exit %d sent %v: %s", code, e.sent(), errOut)
+			}
+		})
+	}
+}
+
+// The next step after a failed sync adds the repo.
+func TestMachineCmdLoginTheStepAfterAFailedSyncAddsTheRepo(t *testing.T) { // 73-4
+	e := newIenv(t)
+	invite := e.invite("t1")
+	e.hq.redeemCode = 503
+	code, out, errOut := e.run(invite+"\n", append([]string{"install", "--repo", e.repo, "--rig", filepath.Join(e.bin, "rig"), "--invite", "-", "--json"}, e.flags()...)...)
+	r := report1(t, out)
+	if code != 5 || len(r.NextAction) != 1 {
+		t.Fatalf("exit %d %s %s", code, out, errOut)
+	}
+	e.hq.redeemCode = 0
+	if code, out, errOut := e.shown(invite+"\n", r.NextAction[0]); code != 0 {
+		t.Fatalf("%q: %d %s %s", r.NextAction[0], code, out, errOut)
+	}
+	if !e.record().On || len(e.sent()) == 0 {
+		t.Fatalf("%q added no repo: %+v", r.NextAction[0], e.record())
 	}
 }

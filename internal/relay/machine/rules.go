@@ -40,6 +40,9 @@ const (
 	Unusable  Why = "unusable remote"
 	TurnedOff Why = "turned off"
 	NoRule    Why = "no rule"
+	// OffElsewhere holds a repo that was turned off from a server that only a
+	// rule for its owner gives it.
+	OffElsewhere Why = "turned off elsewhere"
 )
 
 // Decision says whether a repo may be sent to one server.
@@ -67,6 +70,8 @@ func (d Decision) Reason() string {
 		return "the repo is turned off for this server"
 	case NoRule:
 		return fmt.Sprintf("remote %q: no allow rule for %q", d.Remote, d.Key)
+	case OffElsewhere:
+		return fmt.Sprintf("the repo was turned off, so a rule for an owner does not send %q here; rig-relay allow for exactly this repo, or install --repo, does", d.Key)
 	}
 	return ""
 }
@@ -77,7 +82,8 @@ type Allowance struct {
 	Teams  map[string]string
 }
 
-// Pattern is a parsed rule match: host/owner/…/name or host/owner/…/*.
+// Pattern is a parsed rule match: host/name, host/owner/…/name or
+// host/owner/…/*.
 type Pattern struct {
 	host  string
 	path  []string
@@ -93,8 +99,8 @@ func ParsePattern(s string) (Pattern, error) {
 		return bad("it holds a control character")
 	}
 	parts := strings.Split(s, "/")
-	if len(parts) < 3 {
-		return bad("want host/owner/name or host/owner/*")
+	if len(parts) < 2 || len(parts) == 2 && parts[1] == "*" {
+		return bad("want host/owner/name, host/name or host/owner/*")
 	}
 	if strings.ContainsAny(parts[0], "*:@ ") {
 		return bad("the first part must be a host name")
@@ -195,20 +201,27 @@ func (f File) Decide(commonDir, server string, remotes []Remote) (Decision, erro
 			return Decision{Why: Unusable, Remote: r.Name}, nil
 		}
 	}
-	recordTeam := ""
+	recordTeam, here, on, off := "", false, false, false
 	for _, rec := range f.Repos {
-		if rec.Server != server || filepath.Clean(rec.CommonDir) != filepath.Clean(commonDir) {
+		if filepath.Clean(rec.CommonDir) != filepath.Clean(commonDir) {
+			continue
+		}
+		on, off = on || rec.On, off || !rec.On
+		if rec.Server != server {
 			continue
 		}
 		if !rec.On {
 			return Decision{Why: TurnedOff}, nil
 		}
-		recordTeam = rec.Team
+		here, recordTeam = true, rec.Team
 	}
+	// A repo that is off and nowhere on goes to a new server only when a rule
+	// names it: for each key that a rule can name, and for one at least.
+	named, exactly := off && !on && !here, false
 	teams := map[string]string{}
 	for _, r := range remotes {
 		for _, key := range r.Keys {
-			covered, exact, owner := false, "", "" // the first rule of each kind
+			covered, isExact, exact, owner := false, false, "", "" // the first rule of each kind
 			for i, p := range allows {
 				if !p.allows(key) {
 					continue
@@ -217,16 +230,33 @@ func (f File) Decide(commonDir, server string, remotes []Remote) (Decision, erro
 				if p.owner {
 					owner = cmp.Or(owner, ruleTeams[i])
 				} else {
-					exact = cmp.Or(exact, ruleTeams[i])
+					isExact, exact = true, cmp.Or(exact, ruleTeams[i])
 				}
 			}
 			if !covered {
 				return Decision{Why: NoRule, Remote: r.Name, Key: key}, nil
 			}
+			exactly = exactly || isExact
+			if named && !isExact && Commands(key, "", "") != nil {
+				return Decision{Why: OffElsewhere, Remote: r.Name, Key: key}, nil
+			}
 			teams[key] = cmp.Or(recordTeam, exact, owner)
 		}
 	}
+	if named && !exactly {
+		return Decision{Why: OffElsewhere, Remote: remotes[0].Name, Key: remotes[0].Keys[0]}, nil
+	}
 	return Decision{Allowed: true, Teams: teams}, nil
+}
+
+// RuleTeam is the team that the rules alone give key at server, or "".
+func (f File) RuleTeam(server, key string) string {
+	f.Repos = nil
+	d, err := f.Decide("", server, []Remote{{Keys: []string{key}}})
+	if err != nil {
+		return ""
+	}
+	return d.Teams[key]
 }
 
 // Servers lists every server that allows the repo, in the order of the rules.
