@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/AindriuB/rig-hq/internal/relay/install"
+	"github.com/AindriuB/rig-hq/internal/relay/relayconf"
 	"github.com/AindriuB/rig-hq/internal/relay/repos"
 	"github.com/AindriuB/rig-hq/internal/relay/state"
 )
@@ -318,5 +319,85 @@ func TestMachineCmdUninstallWithNoServerSaysNothingWasRecorded(t *testing.T) { /
 	code, out, errOut := e.run("", append([]string{"uninstall", "--repo", e.repo}, e.bareFlags("--server")...)...)
 	if code != 1 || !strings.Contains(errOut, "nothing was recorded") || len(e.records()) != 0 {
 		t.Fatalf("exit %d %s %s %+v", code, out, errOut, e.records())
+	}
+}
+
+// threeCommands runs run, logout and login with no --server.
+func (e *ienv) threeCommands(flags ...string) (codes []int, errOuts string) {
+	e.t.Helper()
+	bare := append(e.bareFlags("--server"), flags...)
+	for _, c := range []struct {
+		stdin string
+		args  []string
+	}{
+		{"", []string{"run", "--once", "--repo", e.repo, "--rig", filepath.Join(e.bin, "rig")}},
+		{"", []string{"logout"}},
+		{"tok\n", []string{"login", "--token"}},
+	} {
+		code, _, errOut := e.run(c.stdin, append(c.args, bare...)...)
+		codes, errOuts = append(codes, code), errOuts+errOut
+	}
+	return codes, errOuts
+}
+
+func TestMachineCmdTheOneKnownServerIsUsed(t *testing.T) { // f-b9nv
+	e := newIenv(t)
+	code, _, errOut := e.run(e.invite("t1")+"\n", append([]string{"install", "--invite", "-", "--repo", e.repo,
+		"--rig", filepath.Join(e.bin, "rig")}, e.bareFlags("--server")...)...)
+	if code != 0 {
+		t.Fatalf("install: %d %s", code, errOut)
+	}
+	if codes, errOuts := e.threeCommands(); !slices.Equal(codes, []int{0, 0, 0}) {
+		t.Fatalf("exit %v %s", codes, errOuts)
+	}
+	if _, err := e.cred(e.server); err != nil {
+		t.Errorf("not stored under the known server: %v", err)
+	}
+}
+
+func TestMachineCmdSeveralKnownServersAreNamed(t *testing.T) { // f-b9nv
+	e := newIenv(t)
+	for i, s := range []string{"https://a.example", "https://b.example"} {
+		if code, _, errOut := e.run("", "allow", fmt.Sprintf("github.com/Org/r%d", i), "--server", s, "--team", "t1",
+			"--config", filepath.Join(e.cfgDir, "config.json")); code != 0 {
+			t.Fatalf("allow: %d %s", code, errOut)
+		}
+	}
+	codes, errOuts := e.threeCommands()
+	if !slices.Equal(codes, []int{2, 2, 2}) || strings.Count(errOuts, "https://a.example, https://b.example") != 3 || !strings.Contains(errOuts, "--server") {
+		t.Fatalf("exit %v %s", codes, errOuts)
+	}
+}
+
+func TestMachineCmdWithNoKnownServerTheMessageStays(t *testing.T) { // f-b9nv
+	e := newIenv(t)
+	codes, errOuts := e.threeCommands()
+	if !slices.Equal(codes, []int{2, 2, 2}) || strings.Count(errOuts, relayconf.ErrServerNotSet.Error()) != 3 {
+		t.Fatalf("exit %v %s", codes, errOuts)
+	}
+}
+
+// A relay of today: its server is set, whatever machine.json knows.
+func TestMachineCmdASetServerWins(t *testing.T) { // f-b9nv
+	for _, from := range []string{"config.json", "variable"} {
+		t.Run(from, func(t *testing.T) {
+			e := newIenv(t)
+			cfg := filepath.Join(e.cfgDir, "config.json")
+			if code, _, errOut := e.run("", "allow", "github.com/Org/Repo", "--server", "https://other.invalid", "--team", "t1", "--config", cfg); code != 0 {
+				t.Fatalf("allow: %d %s", code, errOut)
+			}
+			if from == "variable" {
+				t.Setenv("RIGHQ_RELAY_SERVER", e.server)
+			} else {
+				e.write(cfg, `{"server":"`+e.server+`"}`)
+				if err := os.Chmod(cfg, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			e.login()
+			if codes, errOuts := e.threeCommands(); !slices.Equal(codes, []int{0, 0, 0}) || len(e.sent()) != 1 {
+				t.Fatalf("exit %v, %d sends: %s", codes, len(e.sent()), errOuts)
+			}
+		})
 	}
 }

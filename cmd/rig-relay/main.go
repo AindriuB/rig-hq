@@ -350,6 +350,9 @@ func runCmd(ctx context.Context, args []string, getenv func(string) string, stde
 		fmt.Fprintf(stderr, "rig-relay: %v\n", err)
 		return 1
 	}
+	if !loginServer(&c, getenv, stderr) {
+		return 2
+	}
 	cfg, code := loadConf(c, relayconf.Overrides{Rig: *rigBin, Interval: *interval, Environment: *environment}, getenv, stderr)
 	if code != 0 {
 		return code
@@ -541,6 +544,9 @@ func loginCmd(ctx context.Context, args []string, getenv func(string) string, st
 	case *device && (*issuer == "" || *clientID == ""):
 		return usageErr("--device needs --issuer and --client-id")
 	}
+	if !loginServer(&c, getenv, stderr) {
+		return 2
+	}
 	cfg, code := loadConf(c, relayconf.Overrides{}, getenv, stderr)
 	if code != 0 {
 		return code
@@ -621,6 +627,9 @@ func logoutCmd(ctx context.Context, args []string, getenv func(string) string, s
 	}
 	if fs.NArg() > 0 {
 		fmt.Fprintln(stderr, "rig-relay: logout: unexpected argument")
+		return 2
+	}
+	if !loginServer(&c, getenv, stderr) {
 		return 2
 	}
 	cfg, code := loadConf(c, relayconf.Overrides{}, getenv, stderr)

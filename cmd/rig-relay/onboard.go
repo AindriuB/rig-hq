@@ -273,13 +273,54 @@ func serverFor(c *common, getenv func(string) string, f machine.File, gitDir str
 			return
 		}
 	}
+	only(knownServers(f))
+}
+
+// knownServers are the servers machine.json has a login store or an allow rule
+// for, not sorted and with repeats.
+func knownServers(f machine.File) []string {
 	all := slices.Collect(maps.Keys(f.Stores))
 	for _, r := range f.Rules {
 		if r.Action == machine.ActionAllow {
 			all = append(all, r.Server)
 		}
 	}
-	only(all)
+	return all
+}
+
+// loginServer fills c.server for run, login and logout when no flag, variable
+// or config file names one: the only server machine.json knows. With several it
+// says so and returns false; with none, loadConf's message stands.
+func loginServer(c *common, getenv func(string) string, stderr io.Writer) bool {
+	if c.server != "" || getenv("RIGHQ_RELAY_SERVER") != "" {
+		return true
+	}
+	cfgPath, err := configPath(*c)
+	if err != nil || cfgPath == "" {
+		return true
+	}
+	if saved, err := relayconf.ReadSaved(cfgPath, ""); err != nil || saved.Server != "" {
+		return true
+	}
+	mpath, err := machinePath(*c)
+	if err != nil {
+		return true
+	}
+	f, err := machine.Load(mpath)
+	if err != nil {
+		return true
+	}
+	servers := knownServers(f)
+	slices.Sort(servers)
+	switch servers = slices.Compact(servers); len(servers) {
+	case 0:
+	case 1:
+		c.server = servers[0]
+	default:
+		fmt.Fprintf(stderr, "rig-relay: server: not set, and several are known; give --server with one of: %s\n", strings.Join(servers, ", "))
+		return false
+	}
+	return true
 }
 
 // machineStore uses the login store machine.json records for the server, as the
