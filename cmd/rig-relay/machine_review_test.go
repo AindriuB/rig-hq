@@ -247,3 +247,66 @@ func (e *ienv) installedService() (install.MachineSpec, bool) {
 	}
 	return p.(install.Machine).InstalledMachine(install.Env{Getenv: os.Getenv})
 }
+
+// onRecords is which of the records of the git directory are on.
+func (e *ienv) onRecords(clone string) (on []bool) {
+	e.t.Helper()
+	real, err := filepath.EvalSymlinks(clone)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	for _, r := range e.machineFile().Repos {
+		if r.CommonDir == filepath.Join(real, ".git") {
+			on = append(on, r.On)
+		}
+	}
+	return on
+}
+
+func TestMachineCmdInstallTurnsOnOnlyTheFolderItNames(t *testing.T) { // f-m1jd
+	e := newIenv(t)
+	e.login()
+	b := e.newRepo(t.TempDir(), "Repo")
+	for _, args := range [][]string{
+		{"install", "--repo", e.repo}, {"install", "--repo", b}, {"uninstall", "--repo", b},
+	} {
+		if args[0] == "install" {
+			args = append(args, "--rig", filepath.Join(e.bin, "rig"))
+		}
+		if code, _, errOut := e.cli(args[0], args[1:]...); code != 0 {
+			t.Fatalf("%v: %d %s", args, code, errOut)
+		}
+	}
+	// Also when this one fails after the rule was written.
+	for _, mintErr := range []int{500, 0} {
+		e.hq.mintErr = mintErr
+		code, _, errOut := e.add(e.repo)
+		if (code != 0) != (mintErr != 0) {
+			t.Fatalf("install: %d %s", code, errOut)
+		}
+		if got := e.onRecords(b); !slices.Equal(got, []bool{false}) {
+			t.Fatalf("mint %d: the folder turned off is %v", mintErr, got)
+		}
+	}
+	if got := e.onRecords(e.repo); !slices.Equal(got, []bool{true}) {
+		t.Fatalf("the folder named is %v", got)
+	}
+}
+
+func TestMachineCmdANoToTheRemoteQuestionLeavesEveryRecord(t *testing.T) { // f-m1jd
+	e := newIenv(t)
+	e.login()
+	for _, args := range [][]string{{"install", "--repo", e.repo, "--rig", filepath.Join(e.bin, "rig")}, {"uninstall", "--repo", e.repo}} {
+		if code, _, errOut := e.cli(args[0], args[1:]...); code != 0 {
+			t.Fatalf("%v: %d %s", args, code, errOut)
+		}
+	}
+	before := e.machineFile().Repos
+	e.gitRemote("remote", "add", "up", "git@github.com:Other/Fork.git")
+	if code, _, errOut := e.add(e.repo); code != 7 {
+		t.Fatalf("install: %d %s", code, errOut)
+	}
+	if got := e.machineFile().Repos; !slices.Equal(got, before) {
+		t.Fatalf("records %+v, were %+v", got, before)
+	}
+}

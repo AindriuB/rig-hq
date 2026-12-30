@@ -881,6 +881,14 @@ func (in *installer) addRepo(ctx context.Context, common string, fl repoFlags) i
 	err = machine.Update(in.machine, func(m *machine.File) error {
 		// As it was before the rule, which turns a repo that is off on again.
 		prior, had = recordOf(*m, common, server)
+		was := slices.Clone(m.Repos)
+		// Allow turns on every folder of the repo; only the one named may be,
+		// and that one at step 5.
+		defer func() {
+			for i := range was {
+				m.Repos[i].On = was[i].On
+			}
+		}()
 		if err := m.Allow(repoKey, server, team); err != nil {
 			return err
 		}
