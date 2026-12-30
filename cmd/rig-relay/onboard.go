@@ -923,24 +923,24 @@ func (in *installer) addRepo(ctx context.Context, common string, fl repoFlags) i
 		// As it was before the rule, which turns a repo that is off on again.
 		prior, had = recordOf(*m, common, server)
 		was := slices.Clone(m.Repos)
-		// Allow turns on every folder of the repo; only the one named may be,
-		// and that one at step 5.
-		defer func() {
-			for i := range was {
-				m.Repos[i].On = was[i].On
-			}
-		}()
 		if err := m.Allow(repoKey, server, team); err != nil {
 			return err
 		}
+		if yes {
+			for _, k := range others {
+				allow = append(allow, k)
+				if err := m.Allow(k, server, team); err != nil {
+					return err
+				}
+			}
+		}
+		// Allow turns on every folder of the repo: only the one named may be,
+		// and that one at step 5.
+		for i := range was {
+			m.Repos[i].On = was[i].On
+		}
 		if !yes {
 			return nil
-		}
-		for _, k := range others {
-			allow = append(allow, k)
-			if err := m.Allow(k, server, team); err != nil {
-				return err
-			}
 		}
 		setRecord(m, common, server, func(r *machine.Repo) {
 			r.On, r.Repo, r.Team = false, repoKey, team
