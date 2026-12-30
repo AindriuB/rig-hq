@@ -1428,10 +1428,10 @@ func TestServeARepoUnderTwoSpellingsIsOnePair(t *testing.T) {
 	})
 	h.start()
 	h.arrives(s, r.event(), 10*time.Second)
-	time.Sleep(time.Second)
+	h.state(r, s.url(), Delivering, 5*time.Second)
 	st, err := ReadStatus(StatusPath(h.machine))
 	must(t, err)
-	if len(st.Pairs) != 1 || st.Pairs[0].State != Delivering {
+	if len(st.Pairs) != 1 {
 		t.Fatalf("pairs %+v", st.Pairs)
 	}
 }
@@ -3150,6 +3150,55 @@ func TestServeAWaitingPairLeavesTheSharedLogin(t *testing.T) {
 	before := asked.Load()
 	write(t, h.creds, string(good), 0o600)
 	eventually(t, 10*time.Second, "another try of the waiting pair", func() bool { return asked.Load() > before })
+}
+
+// An issuer that fails for a while refuses nothing: the login a pair renewed in
+// memory, over a damaged store file, stays.
+func TestServeAFailedRenewalLeavesTheSharedLogin(t *testing.T) {
+	t.Parallel()
+	h, s := setup(t)
+	s.mode = "oidc"
+	var down atomic.Bool
+	var issued, failed atomic.Int32
+	var issuer *httptest.Server
+	issuer = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/token" && down.Load() {
+			failed.Add(1)
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(429)
+			_, _ = io.WriteString(w, "<html>slow down</html>")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/token" {
+			n := issued.Add(1)
+			// Too short to be used twice, so every request renews.
+			_, _ = fmt.Fprintf(w, `{"access_token":"access-%d","refresh_token":"refresh-%d","expires_in":10}`, n, n)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"issuer": issuer.URL, "authorization_endpoint": issuer.URL + "/auth",
+			"token_endpoint": issuer.URL + "/token", "jwks_uri": issuer.URL + "/jwks"})
+	}))
+	t.Cleanup(issuer.Close)
+	b, _ := json.Marshal(login.Credential{Kind: "oidc", Issuer: issuer.URL, ClientID: "relay",
+		Access: "access-0", Refresh: "refresh-0", Expiry: time.Now().Add(-time.Hour)})
+	must(t, secret.File(h.creds).Set(context.Background(), s.url(), string(b)))
+	h.cfg.After = func(time.Duration) <-chan time.Time { return time.After(100 * time.Millisecond) }
+	app, idle := h.repo("app", origin("app")), h.repo("idle", origin("idle"))
+	h.start()
+	h.arrives(s, app.event(), 10*time.Second)
+	h.arrives(s, idle.event(), 10*time.Second)
+	write(t, h.creds, "{", 0o600) // the store cannot be read or written
+	h.arrives(s, app.event(), 10*time.Second)
+	down.Store(true)
+	during := app.event()
+	h.state(app, s.url(), Retrying, 10*time.Second)
+	if failed.Load() == 0 {
+		t.Fatal("no renewal failed")
+	}
+	down.Store(false)
+	h.arrives(s, during, 10*time.Second)
+	h.arrives(s, idle.event(), 10*time.Second)
 }
 
 func TestServeALogoutTakesEffect(t *testing.T) {

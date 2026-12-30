@@ -439,8 +439,11 @@ func (p *pair) stopped(ctx context.Context, err error, account, path string) end
 	switch {
 	// A token that could not be had in time was not refused.
 	case ce.Class == client.Unauthorized && !errors.Is(ce.Cause, oidcdev.ErrIssuerUnreachable) && !errors.Is(ce.Cause, context.DeadlineExceeded):
-		// The next attempt reads the login again.
-		s.drop(ctx, p.server, account)
+		// Only a refused login is dropped, for the next attempt to read it again:
+		// one renewed in memory cannot be had back from a damaged store.
+		if needsSignIn(ce) || ce.Status == http.StatusUnauthorized {
+			s.drop(ctx, p.server, account)
+		}
 		if !needsSignIn(ce) {
 			p.set(Retrying, text)
 			break
