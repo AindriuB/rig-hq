@@ -4,6 +4,7 @@
 package multi
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -23,6 +24,7 @@ import (
 	"github.com/AindriuB/rig-hq/internal/relay/notice"
 	"github.com/AindriuB/rig-hq/internal/relay/repos"
 	"github.com/AindriuB/rig-hq/internal/relay/source"
+	"github.com/AindriuB/rig-hq/internal/relay/state"
 )
 
 // Config is what Run needs. Only MachinePath is required.
@@ -99,6 +101,13 @@ func Run(ctx context.Context, cfg Config) error {
 	if cfg.Log == nil {
 		cfg.Log = slog.New(slog.DiscardHandler)
 	}
+	// Every message and error of the service passes here.
+	cfg.Log = slog.New(scrubHandler{cfg.Log.Handler()})
+	if cfg.Stderr != nil {
+		w := &scrubWriter{w: cfg.Stderr}
+		cfg.Stderr = w
+		defer w.flush()
+	}
 	if cfg.Notify == nil {
 		cfg.Notify = notice.Show
 	}
@@ -112,6 +121,15 @@ func Run(ctx context.Context, cfg Config) error {
 			return err
 		}
 	}
+	unlock, err := lockServe(cfg.MachinePath)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err := unlock(); err != nil {
+			cfg.Log.Error("release lock", "err", err)
+		}
+	}()
 	s := &server{
 		cfg: cfg, home: home, slots: source.NewSlots(rigSlots), dirty: make(chan struct{}, 1),
 		logins: map[[2]string]machine.Store{}, lost: map[pairID]bool{}, joining: map[string]int{},
@@ -133,13 +151,29 @@ func (s *server) changed() {
 	}
 }
 
+// lockServe lets one service run for this machine.json, so that a second one
+// writes nothing.
+func lockServe(machinePath string) (func() error, error) {
+	dir, err := state.Open(filepath.Dir(machinePath), "serve")
+	if err != nil {
+		return nil, err
+	}
+	unlock, err := dir.Lock()
+	if errors.Is(err, state.ErrLocked) {
+		return nil, errors.New("rig-relay serve is already running on this machine")
+	}
+	return unlock, err
+}
+
 // supervisor is what the one goroutine that watches the machine remembers.
 type supervisor struct {
 	*server
 	workers map[string]*worker // by the directory as found
 	status  Status
-	written []byte
 	noticed map[string]bool // held repos already named in a notice
+	// unwritten is set from a failed write of the status file to the next that
+	// works.
+	unwritten bool
 	// prior is the last status file of the run before, for repos not yet read.
 	prior   map[string][]Pair
 	deleted []Problem
@@ -206,6 +240,11 @@ func (sv *supervisor) find(ctx context.Context, wg *sync.WaitGroup) []Problem {
 	if err != nil {
 		problems = append(problems, Problem{dir, err.Error()})
 	}
+	// One that rig has written again is a problem no more.
+	sv.deleted = slices.DeleteFunc(sv.deleted, func(p Problem) bool {
+		_, err := os.Lstat(p.File)
+		return err == nil
+	})
 	for _, file := range list.Deleted {
 		sv.cfg.Log.Warn("deleted a damaged repository file; rig writes it again", "file", file)
 		sv.deleted = append(sv.deleted, Problem{file, "damaged and deleted; rig writes it again"})
@@ -281,20 +320,37 @@ func (sv *supervisor) watchMarker(ctx context.Context) {
 	for _, w := range sv.workers {
 		workers = append(workers, w)
 	}
+	accounts := map[string][]string{} // server -> the accounts it has a source for
+	for _, w := range workers {
+		for _, server := range w.servers("") {
+			accounts[server] = nil
+		}
+	}
 	sv.mu.Lock()
-	var keys [][2]string
 	for k := range sv.logins {
-		keys = append(keys, k)
+		accounts[k[0]] = append(accounts[k[0]], k[1])
 	}
 	sv.mu.Unlock()
-	go func() {
-		for _, k := range keys {
-			sv.drop(ctx, k[0], k[1])
-		}
-		for _, w := range workers {
-			w.kickPairs()
-		}
-	}()
+	// Each server by itself: the renewal of one login may hang.
+	for server, names := range accounts {
+		go func() {
+			for _, account := range names {
+				sv.drop(ctx, server, account)
+			}
+			for _, w := range workers {
+				w.kickPair(server)
+			}
+		}()
+	}
+}
+
+// kickPair starts the pair of server again now, if there is one.
+func (w *worker) kickPair(server string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if p := w.pairs[server]; p != nil {
+		p.wake()
+	}
 }
 
 // token is a new handle on the shared token source of server and account. A
@@ -341,6 +397,10 @@ func (sv *supervisor) report(ctx context.Context, path string, problems []Proble
 			continue
 		}
 		st.Pairs = append(st.Pairs, entries...)
+		// A repo that delivers again gets a notice when it is next held.
+		if slices.ContainsFunc(entries, func(p Pair) bool { return p.State == Delivering }) {
+			delete(sv.noticed, common)
+		}
 		if len(entries) > 0 && !slices.ContainsFunc(entries, func(p Pair) bool { return p.State != Held }) && !sv.noticed[common] {
 			held = append(held, common)
 			p := entries[0]
@@ -350,6 +410,23 @@ func (sv *supervisor) report(ctx context.Context, path string, problems []Proble
 	if !complete && !late {
 		return
 	}
+	for i, p := range st.Pairs {
+		// A pair with no loop keeps what its cursor directory holds.
+		if p.Server != "" && (p.State == Held || p.State == Off || p.State == Old) {
+			r := state.NewReader(p.CommonDir, p.Server)
+			if t, ok := r.LastAck(); ok {
+				p.LastDelivery = t
+			}
+			if t, ok := r.LastFail(); ok {
+				p.LastFailure = t
+			}
+		}
+		st.Pairs[i] = scrubbed(p)
+	}
+	st.Problems = slices.Clone(st.Problems)
+	for i, p := range st.Problems {
+		st.Problems[i] = Problem{scrub(p.File), scrub(p.Reason)}
+	}
 	slices.SortFunc(st.Pairs, func(a, b Pair) int {
 		if c := strings.Compare(a.CommonDir, b.CommonDir); c != 0 {
 			return c
@@ -358,12 +435,16 @@ func (sv *supervisor) report(ctx context.Context, path string, problems []Proble
 	})
 	slices.SortFunc(st.Problems, func(a, b Problem) int { return strings.Compare(a.File, b.File) })
 	data, err := encodeStatus(st)
-	if err == nil && string(data) != string(sv.written) {
-		if err = writeStatus(path, data); err == nil {
-			sv.written = data
+	if err == nil {
+		// Compared with the file, which may have been removed or damaged.
+		if disk, rerr := os.ReadFile(path); rerr != nil || !bytes.Equal(disk, data) {
+			if err = writeStatus(path, data); err == nil {
+				sv.unwritten = false
+			}
 		}
 	}
-	if err != nil {
+	if err != nil && !sv.unwritten {
+		sv.unwritten = true
 		sv.cfg.Log.Error("write the status file", "err", err)
 	}
 	if len(held) == 0 {
@@ -381,7 +462,7 @@ func (sv *supervisor) report(ctx context.Context, path string, problems []Proble
 	var body []string
 	for _, c := range held {
 		sv.noticed[c] = true
-		body = append(body, lines[c])
+		body = append(body, scrub(lines[c]))
 	}
 	title := fmt.Sprintf("rig-relay holds %d repo(s); see rig-relay status", len(held))
 	go func() {
