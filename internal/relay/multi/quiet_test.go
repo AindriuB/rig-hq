@@ -184,6 +184,11 @@ func TestServeQuietADeletedRepoWaitingForItsLockIsNotMadeAgain(t *testing.T) {
 	t.Parallel()
 	h, s := setup(t)
 	r, _, _ := lockedRepo(h, s)
+	// With a record the pair stays when rig no longer lists the repo.
+	h.update(func(f *machine.File) error {
+		f.Repos = []machine.Repo{{CommonDir: r.commonDir, Server: s.url(), On: true, Move: "moved"}}
+		return nil
+	})
 	h.tries()
 	h.start()
 	h.state(r, s.url(), WaitingForLock, 10*time.Second)
