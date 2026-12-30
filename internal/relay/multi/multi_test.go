@@ -221,7 +221,7 @@ func TestServeGateReadsEverythingEachTime(t *testing.T) {
 	write(t, h.machine, string(good), 0o600)
 	open("machine.json is back")
 
-	h.breakGit("fail", r, " remote -v")
+	h.breakGit("fail", r, " remote")
 	shut("git fails")
 	h.breakGit("fail", r, "")
 	open("git works")
@@ -259,7 +259,7 @@ func TestServeSendsNothingWhileSettingsOrGitCannotBeRead(t *testing.T) {
 			must(h.t, err)
 			write(h.t, h.machine, string(b), 0o600)
 		}},
-		{"git", func(h *harness, r *testRepo) { h.breakGit("fail", r, " remote -v") },
+		{"git", func(h *harness, r *testRepo) { h.breakGit("fail", r, " remote") },
 			func(h *harness, r *testRepo) { h.breakGit("fail", r, "") }},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -2722,7 +2722,7 @@ func TestServeStartsAWaitingPairOnceItsCauseIsGone(t *testing.T) {
 						good, _ = os.ReadFile(h.machine)
 						_ = os.WriteFile(h.machine, []byte("{"), 0o600)
 					case "git":
-						_ = os.WriteFile(filepath.Join(shimDir, "fail"), []byte(r.path+" remote -v\n"), 0o600)
+						_ = os.WriteFile(filepath.Join(shimDir, "fail"), []byte(r.path+" remote\n"), 0o600)
 					case "login":
 						refused.Store(true)
 					}
