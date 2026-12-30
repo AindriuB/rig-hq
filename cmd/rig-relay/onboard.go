@@ -927,6 +927,8 @@ func (in *installer) addRepo(ctx context.Context, common string, fl repoFlags) i
 	}()
 
 	// Step 4: join with a new token, and sync once.
+	var held string // why the gate last refused
+	var heldCommands []string
 	gate := func(ctx context.Context) (string, error) {
 		now, err := runner.Remotes(ctx)
 		if err != nil {
@@ -942,6 +944,13 @@ func (in *installer) addRepo(ctx context.Context, common string, fl repoFlags) i
 			return "", err
 		}
 		if !d.Allowed {
+			held, heldCommands = d.Reason(), nil
+			switch d.Why {
+			case machine.Denied:
+				held = fmt.Sprintf("%s by the rule %q in %s", held, denyRule(m, d.Key), in.machine)
+			case machine.NoRule:
+				heldCommands = machine.Commands(d.Key, server, team)
+			}
 			return "", errors.New(d.Reason())
 		}
 		return runner.RepoKey(ctx)
@@ -1049,8 +1058,12 @@ func (in *installer) addRepo(ctx context.Context, common string, fl repoFlags) i
 		f.ServiceRunning = s.Running
 	}
 
+	hq.Gate = gate // this request names the repo too
 	me, err := hq.Me(ctx, repoKey)
 	if err != nil {
+		if errors.Is(err, onboard.ErrHeld) {
+			return heldReport(f, cmp.Or(held, err.Error()), heldCommands, in.asJSON, in.stdout)
+		}
 		if hqFailure(&f, err) {
 			return finish("")
 		}

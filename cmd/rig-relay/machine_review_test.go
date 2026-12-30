@@ -1,10 +1,14 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/AindriuB/rig-hq/internal/relay/state"
 )
@@ -58,5 +62,55 @@ func TestMachineCmdUninstallReadsTheSavedServerInNormalForm(t *testing.T) { // f
 				t.Fatalf("exit %d, %d deletes, entry kept %t: %s %s", code, len(e.deletes()), e.hasK(account), out, errOut)
 			}
 		})
+	}
+}
+
+// duringScan runs do while the first scan of rig is under way.
+func (e *ienv) duringScan(do func()) (wait func()) {
+	e.t.Helper()
+	started, goOn := filepath.Join(e.bin, "scan-started"), filepath.Join(e.bin, "scan-go")
+	e.write(filepath.Join(e.bin, "rig"), strings.Replace(ienvRig, "events) ",
+		"events) : > '"+started+"'; while [ ! -f '"+goOn+"' ]; do /bin/sleep 0.05; done; ", 1))
+	done := make(chan struct{})
+	quit := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			if _, err := os.Stat(started); err == nil {
+				break
+			}
+			select {
+			case <-quit:
+				return
+			case <-time.After(20 * time.Millisecond):
+			}
+		}
+		do()
+		if err := os.WriteFile(goOn, nil, 0o600); err != nil {
+			e.t.Error(err)
+		}
+	}()
+	return func() { close(quit); <-done }
+}
+
+func TestMachineCmdARuleAddedDuringTheSyncStopsTheLastRequest(t *testing.T) { // f-r7yg
+	e := newIenv(t)
+	e.login()
+	wait := e.duringScan(func() {
+		var out, errOut bytes.Buffer
+		if code := run(context.Background(), []string{"deny", orgRepo, "--config", filepath.Join(e.cfgDir, "config.json")},
+			os.Getenv, strings.NewReader(""), &out, &errOut); code != 0 {
+			e.t.Errorf("deny: %d %s", code, errOut.String())
+		}
+	})
+	code, out, errOut := e.add(e.repo, "--json")
+	wait()
+	r := report1(t, out)
+	if code != 7 || r.State != "not_installed" || !strings.Contains(r.Error, "is denied") {
+		t.Fatalf("exit %d %s %s", code, out, errOut)
+	}
+	paths := e.hq.paths()
+	if _, after, ok := strings.Cut(paths, "POST /v1/relay-tokens"); !ok || strings.Contains(after, "GET /v1/me") || strings.Contains(after, "/v1/events") {
+		t.Errorf("requests after the token: %s", paths)
 	}
 }
