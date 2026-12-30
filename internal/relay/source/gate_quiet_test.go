@@ -159,10 +159,15 @@ func TestGateQuietDoesNotTakeAnotherRepoForItsOwn(t *testing.T) {
 	}
 }
 
-// AC2: one remote with one URL is two git runs, and no read is kept.
+// AC2: a clone, and a linked worktree with gh's setting, are two git runs, and
+// no read is kept.
 func TestGateQuietReadsOneRemoteInTwoRuns(t *testing.T) {
 	d := newRepo(t)
 	git(t, d, "remote", "add", "origin", "git@github.com:acme/app.git")
+	git(t, d, "commit", "-q", "--allow-empty", "-m", "a")
+	wt := filepath.Join(t.TempDir(), "wt")
+	git(t, d, "worktree", "add", "-q", wt)
+	git(t, d, "config", "remote.origin.gh-resolved", "base")
 	common := commonOf(t, d)
 	real, err := exec.LookPath("git")
 	if err != nil {
@@ -172,17 +177,20 @@ func TestGateQuietReadsOneRemoteInTwoRuns(t *testing.T) {
 	log := filepath.Join(shim, "log")
 	write(t, filepath.Join(shim, "git"), "#!/bin/sh\necho \"$*\" >> '"+log+"'\nexec '"+real+"' \"$@\"\n", 0o700)
 	t.Setenv("PATH", shim+string(os.PathListSeparator)+os.Getenv("PATH"))
-	for range 2 {
-		if _, belongs, err := (Runner{Repo: d}).RemotesIn(context.Background(), common); err != nil || !belongs {
-			t.Fatal(belongs, err)
+	for _, path := range []string{d, wt} {
+		write(t, log, "", 0o600)
+		for range 2 {
+			if remotes, belongs, err := (Runner{Repo: path}).RemotesIn(context.Background(), common); err != nil || !belongs || len(remotes) != 1 {
+				t.Fatal(remotes, belongs, err)
+			}
 		}
-	}
-	data, err := os.ReadFile(log)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if n := strings.Count(string(data), "\n"); n != 4 {
-		t.Fatalf("%d git runs for two reads:\n%s", n, data)
+		data, err := os.ReadFile(log)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := strings.Count(string(data), "\n"); n != 4 {
+			t.Errorf("%d git runs for two reads:\n%s", n, data)
+		}
 	}
 }
 

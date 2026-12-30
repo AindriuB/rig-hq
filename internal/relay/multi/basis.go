@@ -129,20 +129,15 @@ func look(ctx context.Context, machinePath, server, common, held string, tempora
 // and the remotes read there. path is set if only the remotes fail.
 func readRepo(ctx context.Context, common, held string) (path string, remotes []source.Remote, err error) {
 	// One read gives both while held is still the repo's.
-	var belongs bool
-	var heldErr error
 	if held != "" {
-		remotes, belongs, heldErr = source.Runner{Repo: held}.RemotesIn(ctx, common)
-		if belongs && heldErr == nil {
+		if remotes, belongs, _ := (source.Runner{Repo: held}).RemotesIn(ctx, common); belongs {
 			return held, remotes, nil
 		}
 	}
 	if path, err = repos.PathFor(ctx, common, held); err != nil {
 		return "", nil, err
 	}
-	if path == held {
-		return path, remotes, heldErr
-	}
+	// Read after PathFor: the folder may have changed since the read above.
 	remotes, err = source.Runner{Repo: path}.Remotes(ctx)
 	return path, remotes, err
 }

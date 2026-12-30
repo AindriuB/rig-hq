@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,128 +23,127 @@ type Remote struct {
 // Remotes returns every remote of the clone, with the keys of all its fetch and
 // push URLs as git rewrites them.
 func (r Runner) Remotes(ctx context.Context) ([]Remote, error) {
-	remotes, _, err := r.RemotesIn(ctx, "")
-	return remotes, err
-}
-
-// shownRemote is a remote as git remote -v prints it.
-type shownRemote struct {
-	name        string
-	fetch, push []string
-}
-
-// RemotesIn is Remotes, and whether git at Repo finds the git directory
-// commonDir, in two git runs while no remote has several URLs.
-func (r Runner) RemotesIn(ctx context.Context, commonDir string) ([]Remote, bool, error) {
-	out, err := r.run(ctx, "git", "-C", r.Repo, "remote", "-v")
+	out, err := r.run(ctx, "git", "-C", r.Repo, "remote")
 	if err != nil {
-		return nil, false, err
-	}
-	config, err := r.config(ctx)
-	if err != nil {
-		return nil, false, err
-	}
-	belongs := commonDir != "" && r.reads(config, commonDir)
-	shown, ok := parseRemotes(string(out))
-	// git remote -v gives one fetch URL: the config says whether there are more.
-	urls, last := map[string]int{}, map[string]string{}
-	for _, e := range config {
-		if !strings.HasPrefix(e.key, "remote.") && !strings.HasPrefix(e.key, "url.") {
-			continue
-		}
-		// Such a name or URL cannot be told apart in the lines of remote -v.
-		ok = ok && !strings.ContainsAny(e.key+e.value, "\n\t")
-		if name, is := strings.CutSuffix(strings.TrimPrefix(e.key, "remote."), ".url"); is && strings.HasPrefix(e.key, "remote.") {
-			urls[name]++
-			last[name] = e.value
-		}
-	}
-	if !ok {
-		// Read as if nothing were known: git remote, then two runs for each.
-		names, err := r.run(ctx, "git", "-C", r.Repo, "remote")
-		if err != nil {
-			return nil, false, err
-		}
-		shown = nil
-		for _, name := range strings.Split(string(names), "\n") {
-			if name != "" {
-				shown = append(shown, shownRemote{name: name})
-			}
-		}
-		urls = nil
+		return nil, err
 	}
 	var remotes []Remote
-	for _, v := range shown {
-		// A remote can be named after its URL, so the name is redacted too.
-		m := Remote{Name: redactURL(v.name)}
-		all := append(slices.Clone(v.fetch), v.push...)
-		if urls[v.name] != 1 || last[v.name] == "" || len(v.fetch) != 1 || len(v.push) == 0 {
-			if all, err = r.urls(ctx, v.name); err != nil {
-				return nil, false, fmt.Errorf("%s remote: %w", m.Name, err)
-			}
+	for _, name := range strings.Split(string(out), "\n") {
+		if name == "" {
+			continue
 		}
-		for _, u := range all {
-			key, ok := remoteKey(u)
-			switch {
-			case !ok:
-				m.Unusable = true
-			case !slices.Contains(m.Keys, key):
-				m.Keys = append(m.Keys, key)
+		// A remote can be named after its URL, so the name is redacted too.
+		m := Remote{Name: redactURL(name)}
+		for _, args := range [][]string{{"--all"}, {"--push", "--all"}} {
+			urls, err := r.run(ctx, "git", append(append([]string{"-C", r.Repo, "remote", "get-url"}, args...), "--", name)...)
+			if err != nil {
+				return nil, fmt.Errorf("%s remote: %w", m.Name, err)
+			}
+			for _, u := range strings.Split(strings.TrimSuffix(string(urls), "\n"), "\n") {
+				key, ok := remoteKey(u)
+				switch {
+				case !ok:
+					m.Unusable = true
+				case !slices.Contains(m.Keys, key):
+					m.Keys = append(m.Keys, key)
+				}
 			}
 		}
 		remotes = append(remotes, m)
 	}
-	return remotes, belongs, nil
+	return remotes, nil
 }
 
-// urls is all fetch URLs of a remote, then all its push URLs.
-func (r Runner) urls(ctx context.Context, name string) (all []string, err error) {
-	for _, args := range [][]string{{"--all"}, {"--push", "--all"}} {
-		urls, err := r.run(ctx, "git", append(append([]string{"-C", r.Repo, "remote", "get-url"}, args...), "--", name)...)
-		if err != nil {
-			return nil, err
-		}
-		all = append(all, strings.Split(strings.TrimSuffix(string(urls), "\n"), "\n")...)
+// RemotesIn says whether the repository at Repo is the one at commonDir, and if
+// so gives what Remotes gives, in two git runs where they are known to tell it.
+// On any error it is not, and nothing is given.
+func (r Runner) RemotesIn(ctx context.Context, commonDir string) ([]Remote, bool, error) {
+	config, err := r.config(ctx)
+	if err != nil {
+		return nil, false, err
 	}
-	return all, nil
+	if !r.reads(config, commonDir) {
+		return nil, false, nil
+	}
+	if remotes, shown, ok := predict(config); ok {
+		// The run also refuses what the config run does not, as a foreign owner.
+		out, err := r.run(ctx, "git", "-C", r.Repo, "remote", "-v")
+		if err != nil {
+			return nil, false, err
+		}
+		if string(out) == shown {
+			return remotes, true, nil
+		}
+	}
+	remotes, err := r.Remotes(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	return remotes, true, nil
 }
 
-// parseRemotes reads git remote -v; ok is false for a line it cannot be sure of.
-func parseRemotes(out string) (remotes []shownRemote, ok bool) {
-	for _, line := range strings.Split(out, "\n") {
-		if line == "" {
+var (
+	plainName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*$`)
+	plainURL  = regexp.MustCompile(`^[\x21-\x7e]+$`)
+)
+
+// predict gives the remotes of config, and what git remote -v prints for them.
+// ok is false for any setting not known to leave them what Remotes would give.
+func predict(config []configEntry) (remotes []Remote, shown string, ok bool) {
+	urls := map[string][]string{}
+	for _, e := range config {
+		if strings.HasPrefix(e.key, "url.") || e.key == "transfer.credentialsinurl" {
+			return nil, "", false
+		}
+		rest, is := strings.CutPrefix(e.key, "remote.")
+		if !is {
 			continue
 		}
-		name, rest, found := strings.Cut(line, "\t")
-		if !found {
-			return nil, false
+		dot := strings.LastIndex(rest, ".")
+		if e.scope != "local" || dot < 0 || !plainName.MatchString(rest[:dot]) {
+			return nil, "", false
 		}
-		if len(remotes) == 0 || remotes[len(remotes)-1].name != name {
-			remotes = append(remotes, shownRemote{name: name})
-		}
-		last := &remotes[len(remotes)-1]
-		// A partial clone's filter follows the fetch URL.
-		if i := strings.LastIndex(rest, " (fetch) ["); i >= 0 && strings.HasSuffix(rest, "]") {
-			rest = rest[:i+len(" (fetch)")]
-		}
-		if u, is := strings.CutSuffix(rest, " (fetch)"); is {
-			last.fetch = append(last.fetch, u)
-		} else if u, is := strings.CutSuffix(rest, " (push)"); is {
-			last.push = append(last.push, u)
-		} else if rest != "" {
-			return nil, false
+		name := rest[:dot]
+		switch rest[dot+1:] {
+		case "url":
+			urls[name] = append(urls[name], e.value)
+		case "fetch", "gh-resolved":
+			if _, named := urls[name]; !named {
+				urls[name] = nil
+			}
+		default:
+			return nil, "", false
 		}
 	}
-	return remotes, true
+	for _, name := range slices.Sorted(maps.Keys(urls)) {
+		if len(urls[name]) != 1 || !plainURL.MatchString(urls[name][0]) {
+			return nil, "", false
+		}
+		u := urls[name][0]
+		shown += name + "\t" + u + " (fetch)\n" + name + "\t" + u + " (push)\n"
+		m := Remote{Name: name}
+		if key, ok := remoteKey(u); ok {
+			m.Keys = []string{key}
+		} else {
+			m.Unusable = true
+		}
+		remotes = append(remotes, m)
+	}
+	return remotes, shown, true
 }
 
 type configEntry struct{ scope, origin, key, value string }
 
-// config is the settings of remotes and URL rewriting, and where each is from.
+// config is the settings that decide the remotes, as read for the git directory
+// Repo/.git: GIT_DIR stops a search of the folders above.
 func (r Runner) config(ctx context.Context) ([]configEntry, error) {
 	// GIT_CONFIG would point git config, and no other command, at one file.
-	out, err := r.runEnv(ctx, slices.DeleteFunc(os.Environ(), func(v string) bool { return strings.HasPrefix(v, "GIT_CONFIG=") }),
-		"git", "-C", r.Repo, "config", "--null", "--show-scope", "--show-origin", "--get-regexp", `^(core\.repositoryformatversion$|remote\.|url\.)`)
+	env := slices.DeleteFunc(os.Environ(), func(v string) bool {
+		k, _, _ := strings.Cut(v, "=")
+		return k == "GIT_CONFIG" || k == "GIT_DIR" || k == "GIT_COMMON_DIR" || k == "GIT_WORK_TREE"
+	})
+	out, err := r.runEnv(ctx, append(env, "GIT_DIR=.git"), "git", "-C", r.Repo, "config", "--null", "--show-scope", "--show-origin", "--get-regexp",
+		`^(core\.repositoryformatversion$|remote\.|url\.|include\.path$|includeif\.|transfer\.credentialsinurl$)`)
 	var exit *exec.ExitError
 	if errors.As(err, &exit) && exit.ExitCode() == 1 {
 		return nil, nil // nothing matches
@@ -160,30 +160,27 @@ func (r Runner) config(ctx context.Context) ([]configEntry, error) {
 	return entries, nil
 }
 
-// reads says whether the repository's own config, as git read it at Repo, is
-// that of commonDir. Every such version setting must be: one of a config that
-// only includes the other's is not.
+// reads says whether the common directory git read at Repo is commonDir. The
+// first local entry is in that directory's own config: git prints an include
+// line before what it includes. The directory is compared, never the file,
+// which another repository can link to.
 func (r Runner) reads(config []configEntry, commonDir string) bool {
-	want, err := os.Stat(filepath.Join(commonDir, "config"))
+	want, err := os.Stat(commonDir)
 	if err != nil {
 		return false
 	}
-	found := false
-	for _, e := range config {
-		if e.scope != "local" || e.key != "core.repositoryformatversion" {
-			continue
-		}
-		path, ok := strings.CutPrefix(e.origin, "file:")
-		if !filepath.IsAbs(path) {
-			path = filepath.Join(r.Repo, path)
-		}
-		got, err := os.Stat(path)
-		if !ok || err != nil || !os.SameFile(got, want) {
-			return false
-		}
-		found = true
+	i := slices.IndexFunc(config, func(e configEntry) bool { return e.scope == "local" })
+	if i < 0 {
+		return false
 	}
-	return found
+	path, ok := strings.CutPrefix(config[i].origin, "file:")
+	if !filepath.IsAbs(path) {
+		path = r.Repo + string(filepath.Separator) + path
+	}
+	// Split, unlike Dir, leaves ".." for the system to follow.
+	dir, _ := filepath.Split(path)
+	got, err := os.Stat(dir)
+	return ok && err == nil && os.SameFile(got, want)
 }
 
 // helperURL is git's <transport>::<address> form, which names no host.
