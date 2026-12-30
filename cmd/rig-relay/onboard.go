@@ -658,7 +658,9 @@ func installCmd(ctx context.Context, args []string, getenv func(string) string, 
 		case "repo", "invite", "json", "scan", "server":
 			return
 		case "from-start":
-			again += " --from-start"
+			if v == "true" {
+				again += " --from-start"
+			}
 			return
 		case "config":
 			v = in.cfgPath

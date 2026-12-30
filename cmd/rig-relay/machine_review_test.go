@@ -712,6 +712,15 @@ func TestMachineCmdLoginAOnePartKeyIsSentByItsOwnRule(t *testing.T) { // AC11, 7
 	e.until("it is sent", func() bool { return slices.Contains(e.sent(), "git.example.com/notes") })
 }
 
+func TestMachineCmdLoginInstallSendsAOnePartKey(t *testing.T) { // 73-2
+	e := newIenv(t)
+	e.login()
+	e.gitRemote("remote", "set-url", "origin", "git@git.example.com:notes.git")
+	if code, out, errOut := e.add(e.repo); code != 0 || !slices.Contains(e.sent(), "git.example.com/notes") {
+		t.Fatalf("exit %d sent %v: %s %s", code, e.sent(), out, errOut)
+	}
+}
+
 // denyOwner denies the whole owner.
 func (e *ienv) denyOwner() {
 	e.t.Helper()
