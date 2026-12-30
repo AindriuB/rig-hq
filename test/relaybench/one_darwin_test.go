@@ -150,7 +150,7 @@ type proc struct {
 // under taskpolicy -b above the low priority in single samples (about 2%), while
 // it starts or ends, so one sample proves nothing. Children at normal priority
 // that are too short to be seen twice are above it in most samples (about 90%).
-// Names do not tell them apart: ps gives both in parentheses.
+// Names do not tell them apart.
 type priorityWatch struct {
 	seen, above, highest int
 	last                 map[int]bool // above it in the sample before
