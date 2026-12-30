@@ -1,0 +1,329 @@
+package migrate
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/AindriuB/rig-hq/internal/relay/install"
+	"github.com/AindriuB/rig-hq/internal/relay/machine"
+	"github.com/AindriuB/rig-hq/internal/relay/relayconf"
+	"github.com/AindriuB/rig-hq/internal/relay/state"
+)
+
+// maxFile bounds what is read of a service or config file.
+const maxFile = 1 << 20
+
+// readFile is replaced by a test that records what is opened.
+var readFile = os.ReadFile
+
+// entry is one service file as its platform reader saw it.
+type entry struct {
+	file, name string
+	// argvs holds each command of the file; argv[0] is the program.
+	argvs [][]string
+	// problems says what about the file is not as install writes it, or why the
+	// service cannot be stopped and started. With any, the file is only reported.
+	problems   []string
+	timers     []string
+	timerFiles []string
+	// unread is set when the file, or its name, names rig-relay and it is not in
+	// the plain form, so what it runs may not be what it seems.
+	unread    bool
+	scheduled bool
+	// shared is set when another file has this one's label. The file may be
+	// plain, so it is still resolved.
+	shared bool
+}
+
+// Find reads the services of goos ("darwin" or "linux"). chosen is the login
+// store machine.json already holds for each server.
+//
+// Known limit: a relay started from inside a script is not found.
+func Find(ctx context.Context, goos string, env install.Env, chosen map[string]machine.Store) ([]Service, error) {
+	var entries []entry
+	var err error
+	switch goos {
+	case "darwin":
+		entries, err = launchdEntries(env)
+	case "linux":
+		entries, err = systemdEntries(env)
+	default:
+		return nil, fmt.Errorf("there are no old services to read on %s", goos)
+	}
+	if err != nil {
+		return nil, err
+	}
+	stores := map[string]machine.Store{}
+	for server, st := range chosen {
+		stores[server] = canonicalStore(st)
+	}
+	var out []Service
+	for _, e := range entries {
+		s, ok := describe(ctx, goos, env, e)
+		if !ok {
+			continue
+		}
+		if s.Server != "" && s.Store.Kind != "" {
+			if first, ok := stores[s.Server]; ok {
+				if first != s.Store {
+					s.Problems = append(s.Problems, "its login store is not the one chosen for "+s.Server)
+				}
+			} else if s.Understood() {
+				stores[s.Server] = s.Store
+			}
+		}
+		out = append(out, s)
+	}
+	return out, nil
+}
+
+// describe turns an entry into a service; ok is false when it is not one.
+func describe(ctx context.Context, goos string, env install.Env, e entry) (Service, bool) {
+	s := Service{File: e.file, Name: e.name, Timers: e.timers, TimerFiles: e.timerFiles}
+	var runs []invocation
+	found := false
+	own := installName(goos, e.name)
+	for _, argv := range e.argvs {
+		r, ok := command(argv, own)
+		runs, found = append(runs, r...), found || ok
+	}
+	if !found && (!e.unread || serves(e.argvs, own)) {
+		return Service{}, false
+	}
+	first := invocation{wrapped: true}
+	if len(runs) > 0 {
+		first = runs[0]
+	}
+	f := parseArgs(first.args)
+	if found && first.wrapped {
+		s.Problems = []string{"a wrapper script or shell is around the command"}
+	} else if found {
+		s.Problems = f.problems
+	}
+	s.Problems = append(s.Problems, e.problems...)
+	if e.shared {
+		s.Problems = append(s.Problems, "another service file has its label")
+	}
+	if slices.ContainsFunc(runs, func(r invocation) bool { return r.unseen }) {
+		s.Problems = append(s.Problems, "the first two bytes of its program rig-relay cannot be read")
+	}
+	slices.Sort(s.Problems)
+	s.Problems = slices.Compact(s.Problems)
+
+	s.ReviewHeads, s.WorkflowChecks = f.set["review-heads"], f.set["workflow-checks"]
+	if f.set["from-start"] {
+		s.NotKept = append(s.NotKept, "--from-start")
+	}
+	if f.value["interval"] != "" {
+		s.NotKept = append(s.NotKept, "--interval")
+	}
+	if f.set["once"] {
+		s.NotKept = append(s.NotKept, "--once")
+	}
+	if len(e.timers) > 0 || e.scheduled {
+		s.NotKept = append(s.NotKept, "timer mode")
+	}
+
+	s.Partial = len(e.problems) > 0 || len(runs) == 0
+	for i, r := range runs {
+		o := &s
+		if i > 0 {
+			// The other runs are read only for their pairs.
+			o, f = &Service{}, parseArgs(r.args)
+		}
+		if r.wrapped || len(e.problems) > 0 {
+			writtenOut(f, o)
+		} else {
+			resolve(ctx, goos, env, f, o)
+		}
+		p := Pair{o.Repo, o.Server}
+		s.Partial = s.Partial || r.wrapped || r.unseen || p.Repo == "" || p.Server == ""
+		if p != (Pair{}) && !slices.Contains(s.Pairs, p) {
+			s.Pairs = append(s.Pairs, p)
+		}
+	}
+	return s, true
+}
+
+// serves reports whether every command is the new service's.
+func serves(argvs [][]string, own bool) bool {
+	for _, argv := range argvs {
+		if len(argv) < 2 || argv[1] != "serve" || !startsRelay(argv, own) {
+			return false
+		}
+	}
+	return len(argvs) > 0
+}
+
+// writtenOut gives only the repo and server written out on a command line that
+// is not run as it stands. No file it names is opened.
+func writtenOut(f flags, s *Service) {
+	if repo := plain(f.value["repo"]); filepath.IsAbs(repo) {
+		s.Repo = filepath.Clean(repo)
+	}
+	s.Server, _ = relayconf.NormaliseServer(plain(f.value["server"]))
+}
+
+// resolve fills in what `rig-relay run` would take from its flags and its
+// config file. A plain file sets no variable but PATH and no working folder.
+func resolve(ctx context.Context, goos string, env install.Env, f flags, s *Service) {
+	// run takes "." without --repo, which is no more absolute than none.
+	if repo := f.value["repo"]; filepath.IsAbs(repo) {
+		s.Repo = filepath.Clean(repo)
+	} else {
+		s.Problems = append(s.Problems, "--repo is not an absolute path")
+	}
+	// launchd starts a service in "/", systemd a user's in its home folder.
+	wd := "/"
+	if goos == "linux" {
+		wd = env.Getenv("HOME")
+	}
+	abs := func(p string) string {
+		if p == "" || filepath.IsAbs(p) {
+			return p
+		}
+		return filepath.Join(wd, p)
+	}
+	dir := configDir(goos, env)
+	cfgPath := abs(f.value["config"])
+	if cfgPath == "" {
+		cfgPath = filepath.Join(dir, "config.json")
+	}
+	cfgPath = canonical(cfgPath)
+
+	o := relayconf.Overrides{
+		Server: f.value["server"], Rig: f.value["rig"], Interval: f.value["interval"],
+		Store: f.value["store"], StoreFile: abs(f.value["store-file"]), Environment: f.value["environment"],
+	}
+	// Load's default credential file is that of this process, not of the service.
+	file := readConfig(cfgPath)
+	if o.StoreFile == "" && file.StoreFile == nil {
+		o.StoreFile = filepath.Join(dir, "credentials.json")
+	}
+	cfg, err := relayconf.Load(cfgPath, o, func(string) string { return "" }, "")
+	if err != nil {
+		// A service already left alone needs no second reason.
+		if s.Understood() {
+			s.Problems = append(s.Problems, "its settings cannot be read: "+err.Error())
+		}
+		// The new service must be kept off the pair, so still give the server.
+		for _, raw := range []string{o.Server, file.Server} {
+			if raw != "" {
+				s.Server, _ = relayconf.NormaliseServer(raw)
+				break
+			}
+		}
+		return
+	}
+	s.Config, s.Server, s.Rig = cfgPath, cfg.Server, cfg.Rig
+	s.Environment, s.EnvironmentSource = cfg.Environment, cfg.EnvironmentSource
+	s.Store = canonicalStore(machine.Store{Kind: cfg.Store, File: abs(cfg.StoreFile)})
+	s.Account = f.value["credential"]
+	if s.Account == "" {
+		s.Account = cfg.Server
+	}
+	s.Remote = f.value["remote"]
+	if s.Remote == "" {
+		s.Remote, err = savedRemote(ctx, cfgPath, s.Repo)
+		if err != nil {
+			s.Problems = append(s.Problems, "its saved remote cannot be read: "+err.Error())
+		}
+	}
+}
+
+// savedRemote is the remote run takes without --remote: the clone record's,
+// then origin.
+func savedRemote(ctx context.Context, cfgPath, repo string) (string, error) {
+	saved, err := relayconf.ReadSaved(cfgPath, "")
+	if err != nil || len(saved.Clones) == 0 || repo == "" {
+		return "origin", nil
+	}
+	common, err := commonDir(ctx, repo)
+	if err != nil {
+		return "", err
+	}
+	id, err := state.NewReader(common, "").CloneID()
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	if r := saved.Clones[id].Remote; r != "" {
+		return r, nil
+	}
+	return "origin", nil
+}
+
+// commonDir is the git folder of repo, as the service sees it: it runs without
+// the caller's GIT_ variables, which may point git at another repository.
+func commonDir(ctx context.Context, repo string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", "-C", repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	cmd.Env = slices.DeleteFunc(os.Environ(), func(v string) bool { return strings.HasPrefix(v, "GIT_") })
+	cmd.WaitDelay = time.Second // a child may hold the output after the kill
+	out, err := cmd.Output()
+	return strings.TrimSpace(string(out)), err
+}
+
+// readConfig picks out of the config file what relayconf.Load does not tell.
+func readConfig(cfgPath string) (f struct {
+	Server    string  `json:"server"`
+	StoreFile *string `json:"storeFile"`
+}) {
+	if data, err := readRegular(cfgPath); err == nil {
+		// Load reports a damaged file.
+		_ = json.Unmarshal(data, &f)
+	}
+	return f
+}
+
+// configDir is the folder of goos's default config.json.
+func configDir(goos string, env install.Env) string {
+	if goos == "linux" {
+		if x := env.Getenv("XDG_CONFIG_HOME"); filepath.IsAbs(x) {
+			return filepath.Join(x, "rig-relay")
+		}
+		return filepath.Join(env.Getenv("HOME"), ".config", "rig-relay")
+	}
+	return filepath.Join(env.Getenv("HOME"), "Library", "Application Support", "rig-relay")
+}
+
+// canonical resolves the symlinks of the longest existing part of p.
+func canonical(p string) string {
+	if r, err := filepath.EvalSymlinks(p); err == nil {
+		return r
+	}
+	parent := filepath.Dir(p)
+	if parent == p {
+		return p
+	}
+	return filepath.Join(canonical(parent), filepath.Base(p))
+}
+
+// canonicalStore makes two spellings of one store compare equal.
+func canonicalStore(st machine.Store) machine.Store {
+	if st.Kind != "file" {
+		return machine.Store{Kind: st.Kind}
+	}
+	return machine.Store{Kind: st.Kind, File: canonical(st.File)}
+}
+
+// readRegular reads a regular file, following symlinks. Anything else, such as
+// a pipe that would block, is an error.
+func readRegular(path string) ([]byte, error) {
+	st, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !st.Mode().IsRegular() || st.Size() > maxFile {
+		return nil, errors.New("not a regular file of a readable size")
+	}
+	return readFile(path)
+}
