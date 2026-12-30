@@ -104,12 +104,12 @@ func TestGateQuietReadsAsTheSeparateRunsDid(t *testing.T) {
 		},
 		"a remote without a URL":               set("config", "remote.bare.fetch", "+refs/heads/*:refs/remotes/bare/*"),
 		"a remote without a URL but a pushurl": set("config", "remote.p.pushurl", origin),
-		"a remote named like a URL": configs(
-			[]string{"remote.https://user:secret@github.com/acme/named.url", "https://user:secret@github.com/acme/named"},
-			[]string{"remote.git@github.com:acme/own.fetch", "x"}),
-		"a newline in a URL":       configs([]string{"remote.origin.url", "git@github.com:acme/a\ngit@github.com:acme/b"}),
-		"a tab in a remote's name": configs([]string{"remote.a\tb.url", origin}),
-		"a local path":             set("remote", "add", "disk", "/tmp/somewhere"),
+		// Alone, so that only its name can refuse the fast read.
+		"a remote named like a URL":         set("config", "remote.https://user:secret@github.com/acme/named.url", "https://user:secret@github.com/acme/named"),
+		"a remote named like a URL, no URL": set("config", "remote.git@github.com:acme/own.fetch", "x"),
+		"a newline in a URL":                configs([]string{"remote.origin.url", "git@github.com:acme/a\ngit@github.com:acme/b"}),
+		"a tab in a remote's name":          configs([]string{"remote.a\tb.url", origin}),
+		"a local path":                      set("remote", "add", "disk", "/tmp/somewhere"),
 		"a partial clone": configs(
 			[]string{"remote.origin.url", origin},
 			[]string{"remote.origin.promisor", "true"},
@@ -169,14 +169,7 @@ func TestGateQuietReadsOneRemoteInTwoRuns(t *testing.T) {
 	git(t, d, "worktree", "add", "-q", wt)
 	git(t, d, "config", "remote.origin.gh-resolved", "base")
 	common := commonOf(t, d)
-	real, err := exec.LookPath("git")
-	if err != nil {
-		t.Fatal(err)
-	}
-	shim := t.TempDir()
-	log := filepath.Join(shim, "log")
-	write(t, filepath.Join(shim, "git"), "#!/bin/sh\necho \"$*\" >> '"+log+"'\nexec '"+real+"' \"$@\"\n", 0o700)
-	t.Setenv("PATH", shim+string(os.PathListSeparator)+os.Getenv("PATH"))
+	log := logGit(t)
 	for _, path := range []string{d, wt} {
 		write(t, log, "", 0o600)
 		for range 2 {
@@ -191,6 +184,48 @@ func TestGateQuietReadsOneRemoteInTwoRuns(t *testing.T) {
 		if n := strings.Count(string(data), "\n"); n != 4 {
 			t.Errorf("%d git runs for two reads:\n%s", n, data)
 		}
+	}
+}
+
+// logGit puts a git before the real one that logs the arguments of each run.
+func logGit(t *testing.T) (log string) {
+	t.Helper()
+	real, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	shim := t.TempDir()
+	log = filepath.Join(shim, "log")
+	write(t, filepath.Join(shim, "git"), "#!/bin/sh\necho \"$*\" >> '"+log+"'\nexec '"+real+"' \"$@\"\n", 0o700)
+	t.Setenv("PATH", shim+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return log
+}
+
+// AC4: git remote -v would hide these behind the same answer, so the runs show
+// that the separate ones decided. Each has one reason to be left to them.
+func TestGateQuietLeavesTheRestToTheSeparateRuns(t *testing.T) {
+	for name, args := range map[string][]string{
+		"a URL rewrite that matches nothing": {"config", "url.https://example.invalid/.insteadOf", "unused:"},
+		"a remote key without a name":        {"config", "remote.pushDefault", "origin"},
+		"another remote setting":             {"config", "remote.origin.tagOpt", "--no-tags"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := newRepo(t)
+			git(t, d, "remote", "add", "origin", "git@github.com:acme/app.git")
+			git(t, d, args...)
+			common := commonOf(t, d)
+			log := logGit(t)
+			if _, belongs, err := (Runner{Repo: d}).RemotesIn(context.Background(), common); err != nil || !belongs {
+				t.Fatal(belongs, err)
+			}
+			data, err := os.ReadFile(log)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(data), "remote get-url") {
+				t.Errorf("the fast read decided:\n%s", data)
+			}
+		})
 	}
 }
 
