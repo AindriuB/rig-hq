@@ -1,0 +1,801 @@
+package multi
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"math/rand/v2"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime/debug"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/AindriuB/rig-hq/internal/relay"
+	"github.com/AindriuB/rig-hq/internal/relay/client"
+	"github.com/AindriuB/rig-hq/internal/relay/join"
+	"github.com/AindriuB/rig-hq/internal/relay/login"
+	"github.com/AindriuB/rig-hq/internal/relay/machine"
+	"github.com/AindriuB/rig-hq/internal/relay/oidcdev"
+	"github.com/AindriuB/rig-hq/internal/relay/onboard"
+	"github.com/AindriuB/rig-hq/internal/relay/secret"
+	"github.com/AindriuB/rig-hq/internal/relay/source"
+	"github.com/AindriuB/rig-hq/internal/relay/state"
+)
+
+const (
+	minRetry  = time.Second
+	maxRetry  = 5 * time.Minute
+	lockEvery = 3 * time.Second
+)
+
+// pair sends one repo to one server.
+type pair struct {
+	w      *worker
+	server string
+	common string
+	cancel context.CancelFunc
+	done   chan struct{}
+	kick   chan struct{} // start again now
+
+	mu      sync.Mutex
+	st      Pair
+	sig     string // what the running attempt was started with
+	watched string // the settings and remotes last seen
+	abort   context.CancelFunc
+	healthy bool // the attempt has delivered since it started
+	blind   bool // the attempt could not read the repo or machine.json
+	running bool // the loop runs, so the lock is held
+	copied  bool // held as a copy, and new-id would not refuse
+	retried bool // woken for that since the last clean cycle
+}
+
+// sawRead notes a read of the repo or machine.json that failed, not one that
+// held the pair, and asks the worker to read too.
+func (p *pair) sawRead(ctx context.Context, err error) {
+	var held *refusal
+	if err == nil || ctx.Err() != nil || errors.As(err, &held) || errors.Is(err, errOld) {
+		return
+	}
+	p.mu.Lock()
+	p.blind = true
+	p.mu.Unlock()
+	select {
+	case p.w.kick <- struct{}{}:
+	default:
+	}
+}
+
+func (p *pair) stop() {
+	p.cancel()
+	<-p.done
+}
+
+func (p *pair) wake() {
+	select {
+	case p.kick <- struct{}{}:
+	default:
+	}
+}
+
+// update wakes a stopped pair when its settings or remotes changed, and ends an
+// attempt that was started with other ones, or that is still reading them.
+func (p *pair) update(sig, watched string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	stale := p.sig != "" && sig != "" && sig != p.sig
+	if watched != p.watched {
+		p.watched = watched
+		stale = stale || p.sig == ""
+		p.wake()
+	}
+	if stale && p.abort != nil {
+		p.abort()
+		p.sig = ""
+		p.wake()
+	}
+}
+
+// status is the pair's entry, with the times its cursor directory holds.
+func (p *pair) status() Pair {
+	p.mu.Lock()
+	st := p.st
+	st.Commands = slices.Clone(st.Commands)
+	p.mu.Unlock()
+	r := state.NewReader(st.CommonDir, st.Server)
+	if t, ok := r.LastAck(); ok {
+		st.LastDelivery = t
+	}
+	if t, ok := r.LastFail(); ok {
+		st.LastFailure = t
+	}
+	return st
+}
+
+// set records the pair's state.
+func (p *pair) set(state, reason string, commands ...string) {
+	p.mu.Lock()
+	changed := p.st.State != state || p.st.Reason != clean(reason) || !slices.Equal(p.st.Commands, commands)
+	p.st.State, p.st.Reason, p.st.Commands = state, clean(reason), commands
+	p.mu.Unlock()
+	if changed {
+		p.w.s.changed()
+	}
+}
+
+func (p *pair) describe(fn func(*Pair)) {
+	p.mu.Lock()
+	fn(&p.st)
+	p.mu.Unlock()
+}
+
+var urlLogin = regexp.MustCompile(`://[^\s'"/]*@`)
+
+// clean drops the user name and password of any URL in a text.
+func clean(s string) string { return urlLogin.ReplaceAllString(s, "://") }
+
+func quote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
+
+// ending is how an attempt ended.
+type ending int
+
+const (
+	ended     ending = iota // something stopped it
+	lockedOut               // another relay holds the lock
+	changed                 // what it started with is no longer so
+)
+
+// run attempts until ctx ends, waiting longer after each failure. After a
+// change it starts again soon, and later the longer changes keep coming with no
+// delivery between them.
+func (p *pair) run(ctx context.Context) {
+	defer close(p.done)
+	delay, again := minRetry, minRetry // after a failure, after a change
+	for ctx.Err() == nil {
+		select {
+		case <-p.kick:
+		default:
+		}
+		actx, abort := context.WithCancel(ctx)
+		p.mu.Lock()
+		p.abort, p.sig, p.healthy, p.blind, p.copied = abort, "", false, false, false
+		p.mu.Unlock()
+		how := p.guarded(actx)
+		aborted := actx.Err() != nil
+		abort()
+		if ctx.Err() != nil {
+			return
+		}
+		p.mu.Lock()
+		healthy := p.healthy
+		p.mu.Unlock()
+		if healthy {
+			delay, again = minRetry, minRetry
+		}
+		var after <-chan time.Time
+		switch {
+		case aborted && p.woken():
+			delay, again = minRetry, minRetry
+			continue
+		case how == lockedOut:
+			after = p.w.s.cfg.After(lockEvery)
+		case how == changed:
+			after = p.w.s.cfg.After(again)
+			again = min(2*again, maxRetry)
+		default:
+			after = p.w.s.cfg.After(delay)
+			delay = min(2*delay, maxRetry)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-after:
+		case <-p.kick:
+			delay, again = minRetry, minRetry
+		}
+	}
+}
+
+func (p *pair) woken() bool {
+	select {
+	case <-p.kick:
+		return true
+	default:
+		return false
+	}
+}
+
+// guarded keeps a panic in one pair from stopping the others.
+func (p *pair) guarded(ctx context.Context) (how ending) {
+	defer func() {
+		if v := recover(); v != nil {
+			p.w.s.cfg.Log.Error("internal error", "repo", p.common, "server", p.server, "panic", v, "stack", string(debug.Stack()))
+			p.set(Retrying, fmt.Sprintf("internal error: %v", v))
+		}
+	}()
+	return p.attempt(ctx)
+}
+
+// attempt runs the steps of one pair until something stops it. It reads
+// everything afresh.
+func (p *pair) attempt(ctx context.Context) (how ending) {
+	s := p.w.s
+	log := s.cfg.Log.With("repo", p.common, "server", p.server)
+	fail := func(err error) {
+		if ctx.Err() == nil {
+			log.Warn("pair stopped; will retry", "err", err)
+			p.set(Retrying, err.Error())
+		}
+	}
+	// Step 1: the decision.
+	f, err := machine.Load(s.cfg.MachinePath)
+	if err != nil {
+		p.sawRead(ctx, err)
+		fail(err)
+		return
+	}
+	rec, _ := recordOf(f, p.common, p.server)
+	common, err := source.Runner{Repo: p.common}.CommonDir(ctx)
+	if err != nil {
+		p.sawRead(ctx, err)
+		fail(errors.New(reasonOf(err)))
+		return
+	}
+	read := func(held string) func(context.Context) (basis, error) {
+		return func(ctx context.Context) (basis, error) {
+			b, err := look(ctx, s.cfg.MachinePath, p.server, common, held, p.w.isTemporary())
+			p.sawRead(ctx, err)
+			return b, err
+		}
+	}
+	start, err := read(rec.Path)(ctx)
+	if start.path != "" {
+		p.describe(func(st *Pair) { st.Path = start.path })
+	}
+	var held *refusal
+	switch {
+	case errors.As(err, &held):
+		p.set(Held, held.Error())
+		return
+	// Step 2: an old pair is left to its service.
+	case errors.Is(err, errOld):
+		p.set(Old, "its old service still sends it")
+		return
+	case err != nil:
+		fail(err)
+		return
+	}
+	p.mu.Lock()
+	p.sig = signature(start, nil)
+	p.mu.Unlock()
+	p.describe(func(st *Pair) { st.Repo, st.Team = start.key, start.team })
+
+	// Step 3: the lock, before the first request.
+	dir, err := state.Open(common, p.server)
+	if err != nil {
+		fail(err)
+		return
+	}
+	unlock, err := dir.Lock()
+	if errors.Is(err, state.ErrLocked) {
+		p.set(WaitingForLock, "another relay is sending this repo")
+		return lockedOut
+	}
+	if err != nil {
+		fail(err)
+		return
+	}
+	defer func() {
+		if err := unlock(); err != nil {
+			log.Error("release lock", "err", err)
+		}
+	}()
+	lockFile := filepath.Join(dir.Path(), "lock")
+	taken, err := os.Stat(lockFile)
+	if err != nil {
+		fail(err)
+		return
+	}
+	// A repo made again at the same path has another lock file.
+	locked := func() bool {
+		now, err := os.Stat(lockFile)
+		return err == nil && os.SameFile(taken, now)
+	}
+	if p.status().State == WaitingForLock {
+		p.set(Retrying, "starting")
+	}
+	cloneID, err := dir.CloneID()
+	if err != nil {
+		fail(err)
+		return
+	}
+	signIn := func() string { return "rig-relay login --server " + quote(p.server) }
+	if start.store == (machine.Store{}) {
+		p.set(SignInRequired, "not logged in to "+p.server, signIn())
+		return
+	}
+	store, err := login.OpenStore(start.store)
+	if err != nil {
+		fail(err)
+		return
+	}
+
+	// Step 4: join.
+	account := start.rec.Account
+	renamed := start.rec.Repo != "" && start.rec.Repo != start.key
+	s.mu.Lock()
+	lost := s.lost[pairID{common, p.server}]
+	s.mu.Unlock()
+	if account == "" || renamed || lost {
+		done, other, err := s.claimCloneID(common, cloneID, start.key)
+		if err != nil {
+			p.sawRead(ctx, err)
+			fail(err)
+			return
+		}
+		if other != "" {
+			p.holdCopy(ctx, common, start.path, cloneID, other)
+			return
+		}
+		defer done()
+		written, err := p.join(ctx, joining{common: common, cloneID: cloneID, start: start, store: store, dir: dir,
+			gate: gate(read(start.path), start, locked), renamed: renamed, lost: lost, login: signIn()})
+		if errors.Is(err, errChanged) {
+			return changed
+		}
+		if err != nil {
+			return
+		}
+		start.rec, start.exists, account = written, true, written.Account
+	} else if start.rec.Repo == "" {
+		// A record with a login and no key keeps its token; the key is noted, so
+		// that a later rename is seen.
+		written, err := p.write(common, start, func(r *machine.Repo) { r.Repo = start.key })
+		if err != nil {
+			return p.stopped(ctx, err, account, start.path)
+		}
+		start.rec = written
+	}
+	ask := gate(read(start.path), start, locked)
+	// A repo token is this pair's alone: a new one, of a join or an install, is
+	// read. The developer login is shared and stays.
+	if account != p.server {
+		s.drop(ctx, p.server, account)
+	}
+
+	// Step 5: the loop.
+	environment := start.rec.Environment
+	if environment == "" {
+		environment = s.cfg.Environment
+	}
+	runner := runnerFor(s.cfg, start.path, s.slots)
+	loop, err := NewLoop(ctx, LoopSpec{
+		Runner: runner, CommonDir: common, State: dir, CloneID: cloneID, RepoKey: start.key, Server: p.server,
+		Tokens: &askedTokens{TokenSource: s.token(ctx, p.server, account, start.store), gate: ask}, Gate: ask, Environment: environment,
+		MaxEvents: s.cfg.MaxEvents, MaxBytes: s.cfg.MaxBytes, Interval: s.cfg.Interval, CheckEvery: s.cfg.CheckEvery,
+		UserAgent: "rig-relay/" + s.cfg.Version, WorkflowChecks: true, ReviewHeads: start.rec.ReviewHeads, Log: log,
+	})
+	if err != nil {
+		fail(err)
+		return
+	}
+	loop.Shared = p.w.shared
+	watch := &observed{p: p, dir: dir}
+	lctx, stop := context.WithCancel(ctx)
+	defer stop()
+	watch.stop = stop
+	loop.Scanner = observedScanner{loop.Scanner, watch}
+	loop.Poster = observedPoster{loop.Poster, watch}
+	loop.State = observedState{dir, watch, func() error { _, err := ask(lctx); return err }, locked}
+	loop.Wait = func(ctx context.Context, d time.Duration) error {
+		watch.waiting()
+		// Loops that share a check must not run in step.
+		if d == loop.Interval {
+			d = spread(d)
+		}
+		sleep := s.cfg.sleep
+		if sleep == nil {
+			sleep = time.After
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-sleep(d):
+			return nil
+		}
+	}
+	if s.cfg.Tune != nil {
+		s.cfg.Tune(loop)
+	}
+	p.setRunning(true)
+	code := loop.Run(lctx)
+	p.setRunning(false)
+	if ctx.Err() != nil {
+		return
+	}
+	switch {
+	case watch.refused != nil:
+		return p.stopped(ctx, watch.refused, account, start.path)
+	case code != 0:
+		return p.stopped(ctx, loop.Err(), account, start.path)
+	}
+	return
+}
+
+func (p *pair) setRunning(running bool) {
+	p.mu.Lock()
+	p.running = running
+	p.mu.Unlock()
+}
+
+// stopped records why a loop ended.
+func (p *pair) stopped(ctx context.Context, err error, account, path string) ending {
+	s := p.w.s
+	s.cfg.Log.Warn("pair stopped; will retry", "repo", p.common, "server", p.server, "err", err)
+	var held *refusal
+	var asked *gateError
+	var ce *client.Error
+	switch {
+	case errors.Is(err, errChanged):
+		p.set(Retrying, errChanged.Error())
+		return changed
+	case errors.As(err, &held):
+		p.set(Held, held.Error())
+		return ended
+	case errors.As(err, &asked):
+		p.set(Retrying, asked.Error())
+		return ended
+	case !errors.As(err, &ce):
+		p.set(Retrying, fmt.Sprint(err))
+		return ended
+	}
+	text := ce.Error()
+	if ce.Cause != nil {
+		text += ": " + ce.Cause.Error()
+	}
+	switch {
+	// A token that could not be had in time was not refused.
+	case ce.Class == client.Unauthorized && !errors.Is(ce.Cause, oidcdev.ErrIssuerUnreachable) && !errors.Is(ce.Cause, context.DeadlineExceeded):
+		// Only a refused login is dropped, for the next attempt to read it again:
+		// one renewed in memory cannot be had back from a damaged store.
+		if needsSignIn(ce) || ce.Status == http.StatusUnauthorized {
+			s.drop(ctx, p.server, account)
+		}
+		if !needsSignIn(ce) {
+			p.set(Retrying, text)
+			break
+		}
+		command := "rig-relay login --server " + quote(p.server)
+		if strings.HasPrefix(account, "svc:") {
+			command = "rig-relay install --repo " + quote(path)
+		}
+		p.set(SignInRequired, text, command)
+	case ce.Class == client.Forbidden:
+		p.set(Retrying, "the server refused access to this repo: "+text)
+	default:
+		p.set(Retrying, text)
+	}
+	return ended
+}
+
+// needsSignIn says whether only a new sign-in repairs an Unauthorized error.
+// The causes are those of join.classify, which join does not export; any other,
+// such as a store that cannot be read, is tried again.
+func needsSignIn(e *client.Error) bool {
+	// No cause: the server answered 401 and there was nothing to renew.
+	if e.Cause == nil {
+		return true
+	}
+	for _, cause := range []error{secret.ErrNotFound, login.ErrUnreadable, login.ErrUnknownKind,
+		oidcdev.ErrNoRefreshToken, oidcdev.ErrRefreshRejected, oidcdev.ErrLoginReplaced} {
+		if errors.Is(e.Cause, cause) {
+			return true
+		}
+	}
+	// A pasted token the server answered 401. login has no sentinel for this.
+	return e.Status == http.StatusUnauthorized && e.Cause.Error() == "a stored token cannot be refreshed"
+}
+
+// failed records when the pair last failed, for the status.
+func (p *pair) failed(dir *state.Dir) {
+	if err := dir.WriteLastFail(time.Now()); err != nil {
+		p.w.s.cfg.Log.Warn("record sync time", "err", err)
+	}
+}
+
+// joining is what the join of one attempt uses.
+type joining struct {
+	common, cloneID, login string
+	start                  basis
+	store                  secret.Store
+	dir                    *state.Dir
+	gate                   func(context.Context) (string, error)
+	renamed, lost          bool
+}
+
+// claimCloneID marks the folder common as joining the repo key, or gives the
+// folder it clashes with. Call done once the join is recorded or given up.
+func (s *server) claimCloneID(common, id, key string) (done func(), other string, err error) {
+	s.idMu.Lock()
+	defer s.idMu.Unlock()
+	f, err := machine.Load(s.cfg.MachinePath)
+	if err != nil {
+		return nil, "", err
+	}
+	if other = clashWith(f, slices.Collect(maps.Keys(s.joining)), common, id, key); other != "" {
+		return nil, other, nil
+	}
+	s.joining[common]++
+	return func() {
+		s.idMu.Lock()
+		defer s.idMu.Unlock()
+		if s.joining[common]--; s.joining[common] == 0 {
+			delete(s.joining, common)
+		}
+	}, "", nil
+}
+
+// holdCopy holds a folder that clashes with other, and names the command that
+// ends it, or why that command would refuse.
+func (p *pair) holdCopy(ctx context.Context, common, path, id, other string) {
+	s := p.w.s
+	reason := fmt.Sprintf("%s has the relay clone id or the login entry of %s, as a copied folder does", path, folderOf(other))
+	f, err := machine.Load(s.cfg.MachinePath)
+	why := ""
+	if err != nil {
+		why = err.Error()
+	} else {
+		why = refused(ctx, f, s.cfg.ConfigPath, common, id, p.w.servers(p.server))
+	}
+	p.mu.Lock()
+	p.copied = why == ""
+	p.mu.Unlock()
+	if why != "" {
+		p.set(Held, reason+refusedText+why)
+		return
+	}
+	p.set(Held, reason, "rig-relay new-id --repo "+quote(path))
+}
+
+const refusedText = "; rig-relay new-id would refuse: "
+
+// errNotJoined says the status tells why the pair waits.
+var errNotJoined = errors.New("not joined")
+
+// join registers the repo, gets its token and records it. It returns the record
+// as written. On an error the status tells why the pair waits.
+func (p *pair) join(ctx context.Context, j joining) (machine.Repo, error) {
+	s := p.w.s
+	id := pairID{j.common, p.server}
+	asked := false
+	res, err := join.Join(ctx, join.Request{
+		Client: &onboard.Client{Server: p.server, HTTP: &http.Client{Timeout: 30 * time.Second},
+			Token: (&askedTokens{TokenSource: s.token(ctx, p.server, p.server, j.start.store), gate: j.gate}).Token, Gate: j.gate},
+		// No Account: the entry is this clone id's, not the one the record names,
+		// which may be another folder's.
+		Repo: j.start.key, CloneID: j.cloneID, Store: j.store,
+		NewToken: j.renamed || j.lost,
+		// The team the gate compares with.
+		Team:        func(string, onboard.Me) (string, error) { return j.start.team, nil },
+		BeforeToken: func(context.Context) error { asked = true; return nil },
+	})
+	// A request for a token may have ended the old one. Until the join is
+	// recorded, the next one asks for another.
+	if asked {
+		s.mu.Lock()
+		s.lost[id] = true
+		s.mu.Unlock()
+	}
+	if ctx.Err() != nil && (err != nil || res.Status != join.Ready) {
+		return machine.Repo{}, errNotJoined
+	}
+	var held *refusal
+	switch {
+	case errors.Is(err, errChanged):
+		p.set(Retrying, errChanged.Error())
+		return machine.Repo{}, errChanged
+	case errors.As(err, &held):
+		p.set(Held, held.Error())
+	case err != nil:
+		if serverFailed(err) {
+			p.failed(j.dir)
+		}
+		p.set(Retrying, err.Error())
+	case res.Status == join.Waiting:
+		p.set(ApprovalRequired, "waiting for approval for team "+res.Team)
+	case res.Status == join.SignIn:
+		s.drop(ctx, p.server, p.server)
+		p.failed(j.dir)
+		p.set(SignInRequired, "the server needs a new sign-in", j.login)
+	case res.Status == join.NoAccess:
+		p.failed(j.dir)
+		p.set(Retrying, "the server gives this login no access to the repo")
+	case res.Status == join.Unreachable:
+		p.failed(j.dir)
+		p.set(Retrying, fmt.Sprintf("the server cannot be reached: %v", res.Unreachable))
+	case res.Status == join.Ready:
+		// A new pair is recorded as moved. Remote is left as it is: only a chosen
+		// one is recorded.
+		written, err := p.write(j.common, j.start, func(r *machine.Repo) {
+			r.Repo, r.Path, r.Team, r.Account = j.start.key, j.start.path, res.Team, res.Account
+		})
+		if err != nil {
+			p.set(Retrying, err.Error())
+			return machine.Repo{}, err
+		}
+		s.mu.Lock()
+		delete(s.lost, id)
+		s.mu.Unlock()
+		p.describe(func(st *Pair) { st.Team = res.Team })
+		return written, nil
+	default:
+		p.set(Retrying, "the join did not finish")
+	}
+	return machine.Repo{}, errNotJoined
+}
+
+// serverFailed says whether a join ended at a request to the server, not at the
+// gate or the store.
+func serverFailed(err error) bool {
+	var step *join.StepError
+	return errors.As(err, &step) && step.Step != "read the stored token" && !errors.Is(err, onboard.ErrHeld)
+}
+
+// write changes the record the attempt started from and returns it. A record
+// that has changed or gone since is left alone, and none is made again.
+func (p *pair) write(common string, start basis, change func(*machine.Repo)) (machine.Repo, error) {
+	var written machine.Repo
+	err := machine.Update(p.w.s.cfg.MachinePath, func(f *machine.File) error {
+		i := recordAt(*f, common, p.server)
+		if (i >= 0) != start.exists || i >= 0 && f.Repos[i] != start.rec {
+			return errChanged
+		}
+		if i < 0 {
+			f.Repos = append(f.Repos, machine.Repo{CommonDir: common, Server: p.server, On: true, Move: "moved"})
+			i = len(f.Repos) - 1
+		}
+		change(&f.Repos[i])
+		written = f.Repos[i]
+		return nil
+	})
+	return written, err
+}
+
+// spread is d and up to a fifth more, at random.
+func spread(d time.Duration) time.Duration { return d + rand.N(d/5+1) }
+
+// delivered makes the next wait after a stop the shortest one.
+func (p *pair) delivered() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.healthy = true
+}
+
+// observed follows what a loop does, for the status.
+type observed struct {
+	p    *pair
+	dir  *state.Dir
+	stop context.CancelFunc
+
+	committed, postFailed, posted bool
+	refused                       error
+}
+
+// waiting is called between cycles: after one with no failure, the pair is
+// delivering.
+func (o *observed) waiting() {
+	if !o.committed || o.postFailed {
+		return
+	}
+	if o.posted {
+		o.p.delivered()
+	}
+	o.p.mu.Lock()
+	o.p.retried = false
+	o.p.mu.Unlock()
+	o.p.set(Delivering, "")
+}
+
+type observedScanner struct {
+	relay.Scanner
+	o *observed
+}
+
+func (s observedScanner) Scan(ctx context.Context, cursor string, fromStart bool, fn func(source.Item) error) error {
+	err := s.Scanner.Scan(ctx, cursor, fromStart, fn)
+	if err != nil && ctx.Err() == nil {
+		p := s.o.p
+		p.w.s.cfg.Log.Warn("scan failed; the pair starts again", "repo", p.common, "server", p.server, "err", err)
+		p.set(Retrying, "scan failed: "+err.Error())
+		if s.o.committed { // it had worked: try again soon
+			p.delivered()
+		}
+		// The next attempt looks for the repo and takes its lock again.
+		s.o.stop()
+	}
+	return err
+}
+
+type observedPoster struct {
+	relay.Poster
+	o *observed
+}
+
+func (s observedPoster) Post(ctx context.Context, src client.Source, items []client.Item) (client.Result, error) {
+	res, err := s.Poster.Post(ctx, src, items)
+	s.o.postFailed = err != nil
+	if err == nil {
+		s.o.posted = true
+		return res, nil
+	}
+	var ce *client.Error
+	// A send that timed out failed; one this pair stopped did not.
+	if !errors.As(err, &ce) || errors.Is(ctx.Err(), context.Canceled) {
+		return res, err
+	}
+	// Recorded unless the gate held it, or was cut short.
+	var asked *gateError
+	if !errors.As(err, &asked) && ce.Class != client.Held && (ce.Class != client.Retryable || ce.Cause == nil) {
+		s.o.p.failed(s.o.dir)
+	}
+	// Cut by its own time limit, a send was not refused: the loop goes on.
+	if ctx.Err() != nil {
+		s.o.p.set(Retrying, "the send did not finish in time")
+		return res, err
+	}
+	switch ce.Class {
+	case client.Unauthorized:
+		// A check or head send only warns of this: end the loop. A refused
+		// batch ends it anyway.
+		if len(items) == 0 {
+			s.o.refused = err
+			s.o.stop()
+		}
+	case client.Retryable:
+		s.o.p.set(Retrying, ce.Error())
+	case client.Rejected:
+		s.o.p.set(Retrying, ce.Error())
+	}
+	return res, err
+}
+
+// observedState keeps the cursor to the attempt that holds the lock.
+type observedState struct {
+	*state.Dir
+	o      *observed
+	ask    func() error
+	locked func() bool
+}
+
+func (s observedState) Begin() (string, bool, error) {
+	if !s.locked() {
+		return "", false, errChanged
+	}
+	return s.Dir.Begin()
+}
+
+// Commit asks the gate: a scan with no items commits without a request.
+func (s observedState) Commit() error {
+	err := s.ask()
+	if err == nil {
+		err = s.Dir.Commit()
+	}
+	s.o.committed = err == nil
+	return err
+}
+
+// WriteLastFail records nothing: the poster does, and knows what failed.
+func (s observedState) WriteLastFail(time.Time) error { return nil }
+
+// Abort leaves the scratch cursor of another relay alone.
+func (s observedState) Abort() error {
+	if !s.locked() {
+		return nil
+	}
+	return s.Dir.Abort()
+}
