@@ -192,7 +192,8 @@ func TestServeQuietADeletedRepoWaitingForItsLockIsNotMadeAgain(t *testing.T) {
 	h.tries()
 	h.start()
 	h.state(r, s.url(), WaitingForLock, 10*time.Second)
-	must(t, os.RemoveAll(r.path))
+	// Moved away: removing it file by file races the pair's own reads.
+	must(t, os.Rename(r.path, r.path+".gone"))
 	h.state(r, s.url(), Retrying, 10*time.Second)
 	time.Sleep(500 * time.Millisecond)
 	if _, err := os.Stat(r.path); !os.IsNotExist(err) {
