@@ -32,20 +32,17 @@ func serveCmd(ctx context.Context, args []string, getenv func(string) string, st
 	if code != 0 {
 		return code
 	}
-	path, err := machinePath(c)
+	path, confPath, err := settingsPaths(c)
 	if err != nil {
 		fmt.Fprintf(stderr, "rig-relay: %v\n", err)
 		return 2
 	}
-	// An inherited variable would point git and rig at one repository for all.
-	for _, k := range []string{"GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE"} {
-		if err := os.Unsetenv(k); err != nil {
-			fmt.Fprintf(stderr, "rig-relay: %v\n", err)
-			return 1
-		}
+	if err := unsetGitDir(); err != nil {
+		fmt.Fprintf(stderr, "rig-relay: %v\n", err)
+		return 1
 	}
 	err = multi.Run(ctx, multi.Config{
-		MachinePath: path, Rig: cfg.Rig, Interval: cfg.Interval, Environment: cfg.Environment, Version: version,
+		MachinePath: path, ConfigPath: confPath, Rig: cfg.Rig, Interval: cfg.Interval, Environment: cfg.Environment, Version: version,
 		MaxEvents: cfg.MaxEvents, MaxBytes: cfg.MaxBytes, CheckEvery: workflowCheckEvery,
 		Log: slog.New(slog.NewTextHandler(stderr, nil)), Stderr: stderr,
 	})
@@ -54,4 +51,57 @@ func serveCmd(ctx context.Context, args []string, getenv func(string) string, st
 		return 1
 	}
 	return 0
+}
+
+// newIDCmd gives a copied clone, which serve holds, an id of its own.
+func newIDCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := newFlags("new-id", stderr)
+	var c common
+	fs.StringVar(&c.config, "config", "", "config file")
+	repo := fs.String("repo", ".", "the clone that gets a new id")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintln(stderr, "rig-relay: new-id: unexpected argument")
+		return 2
+	}
+	path, confPath, err := settingsPaths(c)
+	if err != nil {
+		fmt.Fprintf(stderr, "rig-relay: %v\n", err)
+		return 2
+	}
+	if err := unsetGitDir(); err != nil {
+		fmt.Fprintf(stderr, "rig-relay: %v\n", err)
+		return 1
+	}
+	folder, err := multi.NewID(ctx, path, confPath, *repo)
+	if err != nil {
+		fmt.Fprintf(stderr, "rig-relay: new-id: %v\n", err)
+		return 1
+	}
+	// A running serve then looks at its held pairs at once.
+	loginChanged(c, stderr, nil)
+	fmt.Fprintf(stdout, "%s has an id of its own now\n", folder)
+	return 0
+}
+
+// settingsPaths are machine.json and config.json.
+func settingsPaths(c common) (machineFile, configFile string, err error) {
+	if machineFile, err = machinePath(c); err != nil {
+		return "", "", err
+	}
+	configFile, err = configPath(c)
+	return machineFile, configFile, err
+}
+
+// unsetGitDir removes what an inherited environment would use to point git and
+// rig at one repository for all.
+func unsetGitDir() error {
+	for _, k := range []string{"GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE"} {
+		if err := os.Unsetenv(k); err != nil {
+			return err
+		}
+	}
+	return nil
 }

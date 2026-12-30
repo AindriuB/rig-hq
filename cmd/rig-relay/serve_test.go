@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -169,5 +170,77 @@ func TestServeCommandUsage(t *testing.T) {
 	defer cancel()
 	if code, _, errOut := e.do(ctx, "", "serve", "--config", e.config); code != 1 || errOut == "" {
 		t.Errorf("a bad config: exit %d: %s", code, errOut)
+	}
+}
+
+// An old relay finds the remote it was told to send by the clone id, so new-id
+// keeps the id while config.json has that entry.
+func TestServeNewIDKeepsTheIDOfAnOldRelaysRemote(t *testing.T) {
+	e := serveEnv(t)
+	h := newHQ(t)
+	e.write(e.config, `{"interval":"300ms"}`, 0o600)
+	e.login(h.url(), "tok")
+	e.cli("", "allow", "github.com/Org/*", "--server", h.url(), "--team", "t1", "--config", e.config)
+	status := multi.StatusPath(filepath.Join(e.cfgDir, "machine.json"))
+	stop := e.serve()
+	within(t, 10*time.Second, "the original delivers", func() bool { return len(h.calls("POST", "/v1/events")) > 0 })
+	stop()
+
+	two := filepath.Join(t.TempDir(), "two")
+	if out, err := exec.Command("cp", "-R", e.repo, two).CombinedOutput(); err != nil {
+		t.Fatalf("cp: %v %s", err, out)
+	}
+	for _, args := range [][]string{
+		{"remote", "set-url", "origin", "git@github.com:Org/Copy.git"},
+		{"remote", "add", "upstream", "git@github.com:Org/Up.git"},
+	} {
+		if out, err := exec.Command("git", append([]string{"-C", two}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	common, err := source.Runner{Repo: two}.CommonDir(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cloneID := func() string {
+		b, err := os.ReadFile(filepath.Join(common, "rig-relay", "clone-id"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	id := cloneID()
+	sum := sha256.Sum256([]byte(common))
+	b, _ := json.Marshal(map[string]any{"v": 1, "commonDir": common})
+	e.write(filepath.Join(os.Getenv("HOME"), ".rig", "repos", hex.EncodeToString(sum[:8])), string(b), 0o600)
+	b, _ = json.Marshal(map[string]any{"server": h.url(), "store": "file", "storeFile": e.storeFile,
+		"clones": map[string]any{id: map[string]any{"path": two, "remote": "upstream"}}})
+	e.write(e.config, string(b), 0o600)
+
+	stop = e.serve()
+	within(t, 10*time.Second, "the copy is held with the refusal", func() bool {
+		st, err := multi.ReadStatus(status)
+		return err == nil && slices.ContainsFunc(st.Pairs, func(p multi.Pair) bool {
+			return p.State == multi.Held && len(p.Commands) == 0 && strings.Contains(p.Reason, `names remote "upstream"`)
+		})
+	})
+	stop()
+	newID := []string{"new-id", "--repo", two, "--config", e.config}
+	if code, _, errOut := e.do(context.Background(), "", newID...); code != 1 || !strings.Contains(errOut, `names remote "upstream"`) {
+		t.Fatalf("exit %d: %s", code, errOut)
+	}
+	before := len(h.calls("POST", "/v1/events"))
+	e.cli("", "run", "--once", "--from-start", "--repo", two, "--rig", e.rig, "--config", e.config)
+	sent := h.calls("POST", "/v1/events")[before:]
+	if cloneID() != id || len(sent) == 0 || !strings.Contains(sent[0].Body, "github.com/Org/Up") {
+		t.Fatalf("id %q then %q, sent %v", id, cloneID(), sent)
+	}
+
+	e.write(e.config, `{"interval":"300ms"}`, 0o600)
+	if code, out, errOut := e.do(context.Background(), "", newID...); code != 0 || !strings.Contains(out, "an id of its own") {
+		t.Fatalf("exit %d: %s%s", code, out, errOut)
+	}
+	if cloneID() == id {
+		t.Fatal("the id is unchanged")
 	}
 }

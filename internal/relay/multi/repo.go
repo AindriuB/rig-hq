@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -44,8 +45,21 @@ func (w *worker) snapshot() (entries []Pair, common string, evaluated bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	entries = slices.Clone(w.static)
+	// A running pair holds its lock, so new-id would refuse.
+	busy := false
 	for _, p := range w.pairs {
-		entries = append(entries, p.status())
+		p.mu.Lock()
+		busy = busy || p.running
+		p.mu.Unlock()
+	}
+	for _, p := range w.pairs {
+		st := p.status()
+		p.mu.Lock()
+		if p.copied && busy {
+			st.Reason, st.Commands = st.Reason+refusedText+lockHeld, nil
+		}
+		p.mu.Unlock()
+		entries = append(entries, st)
 	}
 	slices.SortFunc(entries, func(a, b Pair) int { return strings.Compare(a.Server, b.Server) })
 	return entries, w.common, w.evaluated
@@ -65,6 +79,13 @@ func (w *worker) wakeBlind(recovered bool) {
 		}
 		p.mu.Unlock()
 	}
+}
+
+// servers are those with a pair, and own.
+func (w *worker) servers(own string) []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return append(slices.Collect(maps.Keys(w.pairs)), own)
 }
 
 func (w *worker) kickPairs() {

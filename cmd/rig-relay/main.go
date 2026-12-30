@@ -39,6 +39,8 @@ commands:
                          forward this clone's rig events to rig-hq
   serve [--rig PATH] [--interval D] [--config FILE]
                          forward every repo the allow rules cover, each to its server
+  new-id [--repo DIR] [--config FILE]
+                         give a copied clone, which serve holds, a relay id of its own
   login [--server URL] (--token | --device --issuer URL --client-id ID [--scope S]...)
       [--config FILE] [--store keychain|file] [--store-file PATH]
                          store a credential; --token reads one line from stdin
@@ -90,6 +92,8 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdin i
 		return runCmd(ctx, args[1:], getenv, stderr)
 	case "serve":
 		return serveCmd(ctx, args[1:], getenv, stderr)
+	case "new-id":
+		return newIDCmd(ctx, args[1:], stdout, stderr)
 	case "login":
 		return loginCmd(ctx, args[1:], getenv, stdin, stderr)
 	case "logout":

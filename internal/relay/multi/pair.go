@@ -50,6 +50,8 @@ type pair struct {
 	abort   context.CancelFunc
 	healthy bool // the attempt has delivered since it started
 	blind   bool // the attempt could not read the repo or machine.json
+	running bool // the loop runs, so the lock is held
+	copied  bool // held as a copy, and new-id would not refuse
 	retried bool // woken for that since the last clean cycle
 }
 
@@ -161,7 +163,7 @@ func (p *pair) run(ctx context.Context) {
 		}
 		actx, abort := context.WithCancel(ctx)
 		p.mu.Lock()
-		p.abort, p.sig, p.healthy, p.blind = abort, "", false, false
+		p.abort, p.sig, p.healthy, p.blind, p.copied = abort, "", false, false, false
 		p.mu.Unlock()
 		how := p.guarded(actx)
 		aborted := actx.Err() != nil
@@ -330,10 +332,14 @@ func (p *pair) attempt(ctx context.Context) (how ending) {
 	lost := s.lost[pairID{common, p.server}]
 	s.mu.Unlock()
 	if account == "" || renamed || lost {
-		var done func()
-		if cloneID, done, err = s.ownCloneID(common, start.key, dir); err != nil {
+		done, other, err := s.claimCloneID(common, cloneID, start.key)
+		if err != nil {
 			p.sawRead(ctx, err)
 			fail(err)
+			return
+		}
+		if other != "" {
+			p.holdCopy(ctx, common, start.path, cloneID, other)
 			return
 		}
 		defer done()
@@ -406,7 +412,9 @@ func (p *pair) attempt(ctx context.Context) (how ending) {
 	if s.cfg.Tune != nil {
 		s.cfg.Tune(loop)
 	}
+	p.setRunning(true)
 	code := loop.Run(lctx)
+	p.setRunning(false)
 	if ctx.Err() != nil {
 		return
 	}
@@ -417,6 +425,12 @@ func (p *pair) attempt(ctx context.Context) (how ending) {
 		return p.stopped(ctx, loop.Err(), account, start.path)
 	}
 	return
+}
+
+func (p *pair) setRunning(running bool) {
+	p.mu.Lock()
+	p.running = running
+	p.mu.Unlock()
 }
 
 // stopped records why a loop ended.
@@ -504,75 +518,51 @@ type joining struct {
 	renamed, lost          bool
 }
 
-// ownCloneID is the id the folder common joins the repo key under. A folder
-// that clashes with another one first gets its own. Call done once the join is
-// recorded or given up.
-func (s *server) ownCloneID(common, key string, dir *state.Dir) (id string, done func(), err error) {
+// claimCloneID marks the folder common as joining the repo key, or gives the
+// folder it clashes with. Call done once the join is recorded or given up.
+func (s *server) claimCloneID(common, id, key string) (done func(), other string, err error) {
 	s.idMu.Lock()
 	defer s.idMu.Unlock()
-	if id, err = dir.CloneID(); err != nil {
-		return "", nil, err
-	}
 	f, err := machine.Load(s.cfg.MachinePath)
 	if err != nil {
-		return "", nil, err
+		return nil, "", err
 	}
-	if clashWith(f, slices.Collect(maps.Keys(s.joining)), common, id, key) != "" {
-		if err := s.cfg.remove(filepath.Join(filepath.Dir(dir.Path()), "clone-id")); err != nil {
-			return "", nil, fmt.Errorf("replace the copied clone id: %w", err)
-		}
-		if id, err = dir.CloneID(); err != nil {
-			return "", nil, err
-		}
+	if other = clashWith(f, slices.Collect(maps.Keys(s.joining)), common, id, key); other != "" {
+		return nil, other, nil
 	}
 	s.joining[common]++
-	return id, func() {
+	return func() {
 		s.idMu.Lock()
 		defer s.idMu.Unlock()
 		if s.joining[common]--; s.joining[common] == 0 {
 			delete(s.joining, common)
 		}
-	}, nil
+	}, "", nil
 }
 
-// clashWith is the folder, not common, whose clone id (cp -R copies it) or
-// login entry common would join key with, or "". The server ends the token of
-// the same repo and clone id at each new one, and the entry is named by the id.
-func clashWith(f machine.File, joining []string, common, id, key string) string {
-	mine, err := os.Stat(common)
+// holdCopy holds a folder that clashes with other, and names the command that
+// ends it, or why that command would refuse.
+func (p *pair) holdCopy(ctx context.Context, common, path, id, other string) {
+	s := p.w.s
+	reason := fmt.Sprintf("%s has the relay clone id or the login entry of %s, as a copied folder does", path, folderOf(other))
+	f, err := machine.Load(s.cfg.MachinePath)
+	why := ""
 	if err != nil {
-		return ""
+		why = err.Error()
+	} else {
+		why = refused(ctx, f, s.cfg.ConfigPath, common, id, p.w.servers(p.server))
 	}
-	another := func(other string) (there, is bool) {
-		theirs, err := os.Stat(other)
-		if errors.Is(err, os.ErrNotExist) {
-			return false, filepath.Clean(other) != filepath.Clean(common)
-		}
-		return err == nil, err != nil || !os.SameFile(mine, theirs)
+	p.mu.Lock()
+	p.copied = why == ""
+	p.mu.Unlock()
+	if why != "" {
+		p.set(Held, reason+refusedText+why)
+		return
 	}
-	has := func(other string) bool {
-		got, err := state.NewReader(other, "").CloneID()
-		return err == nil && got == id
-	}
-	for _, other := range joining {
-		if there, is := another(other); there && is && has(other) {
-			return other
-		}
-	}
-	for _, r := range f.Repos {
-		there, is := another(r.CommonDir)
-		if !is {
-			continue
-		}
-		named := r.Account == "svc:"+id+"@"+r.Server
-		// A folder that is gone, whose record has this key, is where common
-		// was before a move.
-		if there && has(r.CommonDir) || named && (there || r.Repo != key) {
-			return r.CommonDir
-		}
-	}
-	return ""
+	p.set(Held, reason, "rig-relay new-id --repo "+quote(path))
 }
+
+const refusedText = "; rig-relay new-id would refuse: "
 
 // errNotJoined says the status tells why the pair waits.
 var errNotJoined = errors.New("not joined")

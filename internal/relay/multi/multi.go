@@ -28,6 +28,7 @@ import (
 // Config is what Run needs. Only MachinePath is required.
 type Config struct {
 	MachinePath string // machine.json; status.json is written beside it
+	ConfigPath  string // config.json, which old relays read; "" means none
 	Rig         string // the rig binary; "" means rig on PATH
 	Environment string // for a pair whose record names none
 	Version     string
@@ -48,8 +49,6 @@ type Config struct {
 	home string // where ~/.rig is, for tests; "" means the user's home
 	// sleep times a loop's waits, for tests; nil means time.After.
 	sleep func(time.Duration) <-chan time.Time
-	// remove deletes a copied clone id, for tests; nil means os.Remove.
-	remove func(string) error
 }
 
 const (
@@ -85,7 +84,7 @@ type server struct {
 	logins map[[2]string]machine.Store
 	lost   map[pairID]bool // the last token request got no usable answer
 
-	idMu    sync.Mutex     // held to give a copied clone its own id, over no request
+	idMu    sync.Mutex     // held to check for a clash and join, over no request
 	joining map[string]int // the folders joining now
 }
 
@@ -102,9 +101,6 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 	if cfg.Notify == nil {
 		cfg.Notify = notice.Show
-	}
-	if cfg.remove == nil {
-		cfg.remove = os.Remove
 	}
 	if cfg.After == nil {
 		cfg.After = time.After
