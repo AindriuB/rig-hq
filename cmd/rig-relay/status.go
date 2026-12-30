@@ -86,7 +86,8 @@ func statusCmd(ctx context.Context, args []string, getenv func(string) string, s
 			b, _ := json.Marshal(all)
 			fmt.Fprintf(stdout, "%s\n", b)
 		} else {
-			printAll(stdout, all)
+			cfgPath, _ := configPath(c) // machinePath has read it
+			printAll(stdout, all, cfgPath)
 		}
 		return 0
 	}
@@ -170,7 +171,12 @@ func statusCmd(ctx context.Context, args []string, getenv func(string) string, s
 	}
 	f.Cred, f.CredExpires = cs, cred.ExpiresAt
 	// What a command that install is shown in needs beside its repo.
-	store := mf.Stores[cfg.Server]
+	store, recorded := mf.Stores[cfg.Server]
+	if !recorded {
+		if store.Kind = cfg.Store; cfg.Store == "file" {
+			store.File = cfg.StoreFile
+		}
+	}
 	install := multi.InstallCommand(cfgPath, absRepo, cfg.Server, store)
 	if !d.Allowed {
 		var commands []string
@@ -272,10 +278,10 @@ func statusCmd(ctx context.Context, args []string, getenv func(string) string, s
 }
 
 // printAll is status without --repo as text.
-func printAll(w io.Writer, all allRepos) {
+func printAll(w io.Writer, all allRepos, cfgPath string) {
 	fmt.Fprintf(w, "service: installed=%t running=%t\n", all.Service.Installed, all.Service.Running)
 	if len(all.Repos) == 0 {
-		fmt.Fprintln(w, "no repo yet; add one with: rig relay install --repo DIR")
+		fmt.Fprintln(w, "no repo yet; add one with: rig relay install --repo DIR"+multi.ConfigFlag(cfgPath))
 	}
 	line := func(k, v string) {
 		if v != "" {

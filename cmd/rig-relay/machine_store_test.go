@@ -373,3 +373,29 @@ func (e *ienv) real(path string) string {
 	}
 	return real
 }
+
+// A token login ends what is remembered of the device login.
+func TestMachineCmdLoginShownForgetsADeviceLogin(t *testing.T) { // f-1awc (5)
+	e := newIenv(t)
+	b, _ := json.Marshal(credential{Kind: "oidc", Issuer: "https://issuer.invalid", ClientID: "relay",
+		Access: "refused", Expiry: time.Now().Add(-time.Hour)})
+	e.setK(e.server, string(b))
+	if err := login.Record(filepath.Join(e.cfgDir, "machine.json"), e.server, machine.Store{Kind: "file", File: e.real(e.store)}); err != nil {
+		t.Fatal(err)
+	}
+	e.listed(e.repo)
+	e.allow(orgRepo)
+	e.service()
+	how := func(want string) {
+		t.Helper()
+		e.until("the login shown is by "+want, func() bool {
+			p := e.waitPair(e.repo, e.server, multi.SignInRequired)
+			return len(p.Commands) == 1 && strings.HasPrefix(p.Commands[0], "rig-relay login --server '"+e.server+"' "+want+" ")
+		})
+	}
+	how("--device")
+	if code, _, errOut := e.run("refused\n", append([]string{"login", "--token"}, e.flags()...)...); code != 0 {
+		t.Fatalf("login: %d %s", code, errOut)
+	}
+	how("--token")
+}

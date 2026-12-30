@@ -1147,25 +1147,109 @@ func TestMachineCmdLoginUninstallOfAnAwayCloneHoldsItAtEveryServer(t *testing.T)
 	}
 }
 
-func TestMachineCmdLoginInstallDoesNotSendAnotherCloneThatIsOff(t *testing.T) { // off rule, 5
+// installAt adds the clone at dir for a server other than e.server.
+func (e *ienv) installAt(stdin, dir, server string, extra ...string) (int, string, string) {
+	e.t.Helper()
+	return e.run(stdin, append([]string{"install", "--repo", dir, "--rig", filepath.Join(e.bin, "rig"), "--server", server,
+		"--config", filepath.Join(e.cfgDir, "config.json"), "--store", "file", "--store-file", e.store}, extra...)...)
+}
+
+// The rule that install writes for one clone sends no other clone that is off,
+// also one renamed to its key; the command that is then shown does.
+func TestMachineCmdLoginInstallDoesNotSendAnotherCloneThatIsOff(t *testing.T) { // off rule, 7; f-2gp0
+	const fork = "github.com/Other/Fork"
+	for name, c := range map[string]struct {
+		was            string // the key of the clone while it was turned off
+		before, second bool   // renamed before the install; to the install's second remote
+		pick           int    // of the shown commands
+	}{
+		"allow is run":                 {was: "Org/Repo"},
+		"install is run":               {was: "Org/Repo", pick: 1},
+		"renamed before the install":   {was: "Org/OldName", before: true},
+		"renamed after the install":    {was: "Org/OldName"},
+		"it has the install's 2nd key": {was: "Other/Fork", second: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newIenv(t)
+			e.login()
+			other := e.otherHQ()
+			two, key := e.newRepo(t.TempDir(), "Repo"), orgRepo
+			e.git(two, "remote", "set-url", "origin", "git@github.com:"+c.was+".git")
+			rename := func() { e.git(two, "remote", "set-url", "origin", "git@github.com:Org/Repo.git") }
+			if c.second {
+				key = fork
+				rename = func() {}
+				e.gitRemote("remote", "add", "up", "git@"+strings.Replace(fork, "/", ":", 1)+".git")
+			}
+			for _, args := range [][]string{{"install", "--repo", two, "--rig", filepath.Join(e.bin, "rig")}, {"uninstall", "--repo", two}} {
+				if code, out, errOut := e.cli(args[0], args[1:]...); code != 0 {
+					t.Fatalf("%v: %d %s %s", args, code, out, errOut)
+				}
+			}
+			if c.before {
+				rename()
+			}
+			if code, out, errOut := e.installAt("y\n", e.repo, other.url(), "--team", "t1"); code != 0 {
+				t.Fatalf("install: %d %s %s", code, out, errOut)
+			}
+			if !c.before {
+				rename()
+			}
+			if got := e.onRecords(two); !slices.Equal(got, []bool{false}) {
+				t.Fatalf("install wrote records of another clone: %v", got)
+			}
+			id, err := state.NewReader(e.common(two), "").CloneID()
+			if err != nil {
+				t.Fatal(err)
+			}
+			fromTwo := func() (n int) {
+				other.mu.Lock()
+				defer other.mu.Unlock()
+				for _, r := range other.reqs {
+					if strings.Contains(r.Body, id) {
+						n++
+					}
+				}
+				return n
+			}
+			e.listed(two)
+			e.service()
+			p := e.waitPair(two, other.url(), multi.Held)
+			e.waitPair(e.repo, other.url(), multi.Delivering)
+			if got := fromTwo(); got != 0 || len(other.calls("POST", "/v1/relay-tokens")) != 1 {
+				t.Fatalf("%d requests of the clone that is off: %s", got, other.paths())
+			}
+			if len(p.Commands) != 2 || !strings.HasPrefix(p.Commands[0], "rig-relay allow '"+key+"' --server '"+other.url()+"' --team 't1'") {
+				t.Fatalf("reason %q commands %q", p.Reason, p.Commands)
+			}
+			if code, out, errOut := e.shown("", p.Commands[c.pick]); code != 0 {
+				t.Fatalf("%q: %d %s %s", p.Commands[c.pick], code, out, errOut)
+			}
+			e.waitPair(two, other.url(), multi.Delivering)
+			if fromTwo() == 0 {
+				t.Error("it delivers with no request of its own")
+			}
+			e.waitPair(two, e.server, multi.Off)
+			e.waitPair(e.repo, other.url(), multi.Delivering)
+		})
+	}
+}
+
+func TestMachineCmdLoginInstallDoesNotHoldACloneThatIsOnElsewhere(t *testing.T) { // f-1awc (1)
 	e := newIenv(t)
 	e.login()
 	other := e.otherHQ()
 	two := e.newRepo(t.TempDir(), "Repo")
-	rig := filepath.Join(e.bin, "rig")
-	for _, c := range [][]string{{"install", "--repo", two, "--rig", rig}, {"uninstall", "--repo", two}} {
-		if code, out, errOut := e.cli(c[0], c[1:]...); code != 0 {
-			t.Fatalf("%v: %d %s %s", c, code, out, errOut)
-		}
+	if code, out, errOut := e.add(two); code != 0 {
+		t.Fatalf("install: %d %s %s", code, out, errOut)
 	}
-	if code, out, errOut := e.run("", "install", "--repo", e.repo, "--rig", rig, "--server", other.url(), "--team", "t1",
-		"--config", filepath.Join(e.cfgDir, "config.json"), "--store", "file", "--store-file", e.store); code != 0 {
+	if code, out, errOut := e.installAt("", e.repo, other.url(), "--team", "t1"); code != 0 {
 		t.Fatalf("install: %d %s %s", code, out, errOut)
 	}
 	e.listed(two)
 	e.service()
-	e.waitPair(two, other.url(), multi.Off)
-	e.waitPair(e.repo, other.url(), multi.Delivering)
+	e.waitPair(two, other.url(), multi.Delivering)
+	e.waitPair(two, e.server, multi.Delivering)
 }
 
 // runInferred is run --once with its server from machine.json.
@@ -1369,5 +1453,487 @@ func TestMachineCmdLoginScanSaysARepoIsTurnedOff(t *testing.T) { // f-b2cm
 				t.Fatalf("exit %d %s %s", code, out, errOut)
 			}
 		})
+	}
+}
+
+// lines gives the lines of text that start with prefix.
+func lines(text, prefix string) (out []string) {
+	for _, l := range strings.Split(text, "\n") {
+		if strings.HasPrefix(l, prefix) {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// uninstall --repo of a folder that is gone turns off every repo recorded there,
+// and names each other one with the command that turns it back on.
+func TestMachineCmdLoginUninstallNamesEachOtherRepoItTurnsOff(t *testing.T) { // off rule, 8; f-spht
+	for name, c := range map[string]struct {
+		apart     bool // X's own git directory is what is left of the folder
+		two       bool // X is on at a second server too
+		revokeErr bool
+	}{
+		"a bare repo whose worktree was there":   {},
+		"it is on at two servers":                {two: true},
+		"its token cannot be revoked":            {revokeErr: true},
+		"a git directory apart, its folder gone": {apart: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newIenv(t)
+			e.login()
+			other := e.otherHQ()
+			root := e.real(t.TempDir())
+			src, x, w := filepath.Join(root, "src"), filepath.Join(root, "x's.git"), filepath.Join(root, "w")
+			e.git(root, "init", "-q", "-b", "main", src)
+			e.git(src, "commit", "-q", "--allow-empty", "-m", "a")
+			if c.apart {
+				e.git(root, "clone", "-q", "--separate-git-dir="+x, src, w)
+			} else {
+				e.git(root, "clone", "-q", "--bare", src, x)
+				e.git(x, "worktree", "add", "-q", w, "main")
+			}
+			e.git(x, "remote", "set-url", "origin", "git@github.com:Org/X.git")
+			servers := []*hqFake{e.hq}
+			if c.two {
+				servers = append(servers, other)
+			}
+			for _, hq := range servers {
+				if code, out, errOut := e.installAt("", w, hq.url(), "--team", "t1"); code != 0 {
+					t.Fatalf("install x: %d %s %s", code, out, errOut)
+				}
+			}
+			if !c.apart {
+				e.git(x, "worktree", "remove", w)
+				if code, out, errOut := e.add(e.newRepo(w, "Y")); code != 0 {
+					t.Fatalf("install y: %d %s %s", code, out, errOut)
+				}
+			}
+			if err := os.RemoveAll(w); err != nil {
+				t.Fatal(err)
+			}
+			if c.revokeErr {
+				e.hq.revokeCode = 500
+			}
+			code, out, errOut := e.cli("uninstall", "--repo", w)
+			if (code != 0) != c.revokeErr {
+				t.Fatalf("uninstall: %d %s %s", code, out, errOut)
+			}
+			for _, r := range e.machineFile().Repos {
+				if r.On {
+					t.Errorf("still on: %+v", r)
+				}
+			}
+			named := lines(out, "also turned off: ")
+			if len(named) != 1 || !strings.Contains(named[0], x) || !strings.Contains(named[0], "github.com/Org/X") ||
+				strings.Contains(named[0], "login ended") == c.revokeErr {
+				t.Fatalf("named %q in %s", named, out)
+			}
+			commands := lines(out, "rig-relay install ")
+			if len(commands) != len(servers) {
+				t.Fatalf("commands %q", commands)
+			}
+			for i, command := range commands {
+				if code, out, errOut := e.shown("", command); code != 0 {
+					t.Fatalf("%d %q: %d %s %s", i, command, code, out, errOut)
+				}
+			}
+			for _, r := range e.machineFile().Repos {
+				if r.On != (r.CommonDir == x && (r.Server == e.server || c.two)) {
+					t.Errorf("record %+v", r)
+				}
+			}
+			for _, hq := range servers {
+				_ = os.Remove(state.NewReader(x, hq.url()).CursorPath())
+			}
+			sent := make([]int, len(servers))
+			for i, hq := range servers {
+				sent[i] = len(hq.calls("POST", "/v1/events"))
+			}
+			e.service()
+			for i, hq := range servers {
+				e.until("x delivers again", func() bool {
+					return slices.ContainsFunc(hq.calls("POST", "/v1/events")[sent[i]:], func(r hqReq) bool { return strings.Contains(r.Body, "github.com/Org/X") })
+				})
+			}
+			// What was off before is not turned off by this run.
+			e.hq.mu.Lock()
+			e.hq.revokeCode = 0
+			e.hq.mu.Unlock()
+			if code, out, errOut := e.cli("uninstall", "--repo", x); code != 0 {
+				t.Fatalf("uninstall x: %d %s %s", code, out, errOut)
+			}
+			if _, out, errOut := e.cli("uninstall", "--repo", w); len(lines(out, "also turned off: ")) != 0 {
+				t.Errorf("named though it was off: %s %s", out, errOut)
+			}
+		})
+	}
+}
+
+// A server that only a rule gives the other repo is one that it is turned off
+// for as well. A repo that is gone too is named with what brings it back.
+func TestMachineCmdLoginUninstallNamesARepoThatIsGoneToo(t *testing.T) { // off rule, 8
+	e := newIenv(t)
+	e.login()
+	e.allowAt("github.com/Org/*", "https://b.example")
+	gone, x := filepath.Join(e.real(t.TempDir()), "w"), filepath.Join(e.real(t.TempDir()), "x.git")
+	e.editMachine(func(f *machine.File) {
+		f.Repos = []machine.Repo{{CommonDir: x, Path: gone, Repo: "github.com/Org/X", Server: e.server, On: true, Move: "moved"}}
+	})
+	code, out, errOut := e.cli("uninstall", "--repo", gone)
+	if code != 0 {
+		t.Fatalf("%d %s %s", code, out, errOut)
+	}
+	named, commands := lines(out, "also turned off: "), lines(out, "rig-relay install --repo '"+gone+"' --server ")
+	if len(named) != 1 || !strings.Contains(named[0], x) || strings.Contains(named[0], "login ended") || !strings.Contains(named[0], "is back") {
+		t.Errorf("named %q in %s", named, out)
+	}
+	if len(commands) != 2 || !strings.Contains(commands[0], "'"+e.server+"'") || !strings.Contains(commands[1], "'https://b.example'") {
+		t.Errorf("commands %q in %s", commands, out)
+	}
+}
+
+// saveServer has config.json name server, and nothing else.
+func (e *ienv) saveServer(server string) {
+	e.t.Helper()
+	cfg := filepath.Join(e.cfgDir, "config.json")
+	e.write(cfg, `{"server":"`+server+`"}`)
+	if err := os.Chmod(cfg, 0o600); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+func (h *hqFake) set(change func()) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	change()
+}
+
+// config.json names one server and install another. Whatever stops the install,
+// its next step, run as it is, adds the repo to the server that was named.
+func TestMachineCmdLoginTheStepOfInstallKeepsWhatItWasTold(t *testing.T) { // f-mk9h; f-1awc (4)
+	for name, c := range map[string]struct {
+		signedOut, byVariable, invite bool // byVariable: the store is
+		recorded                      bool // another store is, and config.json names this one
+		extra                         []string
+		stop                          func(h *hqFake) // of the server named
+		code                          int
+		has, lacks                    string // of the step
+	}{
+		"the server is down":        {stop: func(h *hqFake) { h.down = true }, code: 5, lacks: "--from-start"},
+		"the store by variable":     {byVariable: true, stop: func(h *hqFake) { h.down = true }, code: 5},
+		"from the start":            {extra: []string{"--from-start"}, stop: func(h *hqFake) { h.down = true }, code: 5, has: "--from-start"},
+		"another store is recorded": {signedOut: true, recorded: true, code: 4, invite: true},
+		"the login is refused":      {stop: func(h *hqFake) { h.devTokens = nil }, code: 4, invite: true},
+		"no login":                  {signedOut: true, code: 4, invite: true},
+		"the invite is not taken":   {signedOut: true, extra: []string{"--invite", "-", "--from-start=false"}, stop: func(h *hqFake) { h.redeemCode = 503 }, code: 5, invite: true, lacks: "--from-start"},
+		"that, and from the start":  {signedOut: true, extra: []string{"--invite", "-", "--from-start"}, stop: func(h *hqFake) { h.redeemCode = 503 }, code: 5, invite: true, has: "--from-start"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newIenv(t)
+			e.login()
+			var other *hqFake
+			if c.signedOut {
+				other = newHQ(t)
+			} else {
+				other = e.otherHQ()
+			}
+			e.saveServer(e.server)
+			if c.recorded {
+				e.editMachine(func(f *machine.File) {
+					f.Stores[other.url()] = machine.Store{Kind: "file", File: filepath.Join(e.cfgDir, "old", "creds.json")}
+				})
+				e.write(filepath.Join(e.cfgDir, "config.json"), `{"server":"`+e.server+`","store":"file","storeFile":`+jsonString(e.store)+`}`)
+			}
+			other.set(func() { // the invite is for another team than --team
+				other.teams, other.redeem[testInviteCode] = []string{"t0", "t1"}, "t0"
+				if c.stop != nil {
+					c.stop(other)
+				}
+			})
+			invite := other.url() + "#" + testInviteCode + "\n"
+			args := append([]string{"install", "--json", "--repo", e.repo, "--team", "t1", "--config", filepath.Join(e.cfgDir, "config.json")}, c.extra...)
+			if !slices.Contains(c.extra, "--invite") {
+				args = append(args, "--server", other.url())
+			}
+			if c.byVariable {
+				t.Setenv("RIGHQ_RELAY_STORE", "file")
+				t.Setenv("RIGHQ_RELAY_STORE_FILE", e.store)
+			} else {
+				args = append(args, "--store", "file", "--store-file", e.store)
+			}
+			code, out, errOut := e.run(invite, args...)
+			r := report1(t, out)
+			if code != c.code || len(r.NextAction) != 1 {
+				t.Fatalf("exit %d %s %s", code, out, errOut)
+			}
+			step := r.NextAction[0]
+			if !strings.Contains(step, c.has) || c.lacks != "" && strings.Contains(step, c.lacks) {
+				t.Errorf("step %q", step)
+			}
+			t.Setenv("RIGHQ_RELAY_STORE", "")
+			t.Setenv("RIGHQ_RELAY_STORE_FILE", "")
+			other.set(func() { other.down, other.redeemCode, other.devTokens = false, 0, map[string]bool{"tok": true} })
+			stdin := ""
+			if c.invite {
+				stdin = invite
+			}
+			if code, out, errOut := e.shown(stdin, step); code != 0 {
+				t.Fatalf("%q: %d %s %s", step, code, out, errOut)
+			}
+			if !e.hasK(other.url()) || e.record().Team != "t1" {
+				t.Errorf("%q used another store, or team %q", step, e.record().Team)
+			}
+			if len(other.calls("POST", "/v1/events")) == 0 || e.hq.paths() != "" {
+				t.Errorf("%q sent to the server named %q, to the other one %q", step, other.paths(), e.hq.paths())
+			}
+		})
+	}
+}
+
+// ruleFor says whether the machine.json that --config names has an allow rule.
+func (e *ienv) ruleFor(match string) bool {
+	return slices.ContainsFunc(e.machineFile().Rules, func(r machine.Rule) bool { return r.Action == machine.ActionAllow && r.Match == match })
+}
+
+func TestMachineCmdLoginTheAllowThatInstallShowsIsForItsConfig(t *testing.T) { // f-xd97
+	const fork = "github.com/Other/Fork"
+	for name, during := range map[string]bool{"a remote that is refused": false, "one added during the sync": true} {
+		t.Run(name, func(t *testing.T) {
+			e := newIenv(t)
+			e.login()
+			add := func() { e.gitRemote("remote", "add", "up", "git@github.com:Other/Fork.git") }
+			if during {
+				defer e.duringScan(add)()
+			} else {
+				add()
+			}
+			code, out, errOut := e.add(e.repo, "--json", "--team", "t1")
+			r := report1(t, out)
+			if code != 7 || len(r.NextAction) != 2 {
+				t.Fatalf("exit %d %s %s", code, out, errOut)
+			}
+			if code, _, errOut := e.shown("", r.NextAction[0]); code != 0 || !e.ruleFor(fork) {
+				t.Fatalf("%q: %d %s %+v", r.NextAction[0], code, errOut, e.machineFile().Rules)
+			}
+			if code, _, errOut := e.shown("", r.NextAction[1]); code != 0 || len(e.machineFile().Rules) != 3 {
+				t.Fatalf("%q: %d %s %+v", r.NextAction[1], code, errOut, e.machineFile().Rules)
+			}
+		})
+	}
+}
+
+// Each command that --scan shows acts on the files and the server of that run.
+func TestMachineCmdLoginTheCommandsOfScanAreComplete(t *testing.T) { // f-1awc (3), f-xd97
+	for name, c := range map[string]struct {
+		temporary, off bool
+		commands       int
+	}{
+		"no rule":         {commands: 2},
+		"turned off":      {off: true, commands: 2},
+		"it is temporary": {temporary: true, commands: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newIenv(t)
+			e.login()
+			other := e.otherHQ()
+			e.saveServer(e.server)
+			if !c.temporary {
+				old := repos.TempRoots
+				repos.TempRoots = nil
+				t.Cleanup(func() { repos.TempRoots = old })
+			}
+			root := t.TempDir()
+			e.repo = e.newRepo(filepath.Join(root, "in"), "Repo")
+			e.git(e.repo, "commit", "-q", "--allow-empty", "-m", "x")
+			tasks := filepath.Join(e.repo, ".git", "refs", "rig", "tasks")
+			if err := os.MkdirAll(tasks, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			e.write(filepath.Join(tasks, "t-1"), e.git(e.repo, "rev-parse", "HEAD")+"\n")
+			if c.off {
+				e.allowAt("github.com/Org/*", other.url())
+				e.offAt("https://a.example")
+			}
+			code, out, errOut := e.run("", "install", "--scan", root, "--rig", filepath.Join(e.bin, "rig"), "--server", other.url(),
+				"--config", filepath.Join(e.cfgDir, "config.json"), "--store", "file", "--store-file", e.store)
+			if code != 0 {
+				t.Fatalf("exit %d %s %s", code, out, errOut)
+			}
+			var commands []string
+			for _, l := range strings.Split(out, "\n") {
+				if _, command, ok := strings.Cut(l, "only with: "); ok {
+					commands = append(commands, command)
+				} else if command, ok := strings.CutPrefix(l, "next: "); ok {
+					commands = append(commands, command)
+				}
+			}
+			if len(commands) != c.commands {
+				t.Fatalf("commands %q in %s", commands, out)
+			}
+			for _, command := range commands {
+				if code, out, errOut := e.shown("", command); code != 0 {
+					t.Fatalf("%q: %d %s %s", command, code, out, errOut)
+				}
+				if !e.ruleFor(orgRepo) {
+					t.Fatalf("%q wrote no rule: %+v", command, e.machineFile().Rules)
+				}
+			}
+			if name == "no rule" {
+				return // allow and deny: nothing is sent
+			}
+			if !slices.ContainsFunc(e.records(), func(r machine.Repo) bool { return r.On && r.Server == other.url() }) {
+				t.Errorf("%q added no repo: %+v", commands, e.machineFile().Repos)
+			}
+			if len(other.calls("POST", "/v1/events")) == 0 || e.hq.paths() != "" {
+				t.Errorf("sent %q, to the other server %q", other.paths(), e.hq.paths())
+			}
+		})
+	}
+}
+
+func TestMachineCmdLoginTheStepToAddARepoIsComplete(t *testing.T) { // f-mk9h, its siblings
+	e := newIenv(t)
+	e.login()
+	other := e.otherHQ()
+	e.saveServer(e.server)
+	step := func(out string) string {
+		t.Helper()
+		_, command, _ := strings.Cut(out, "add one with: ")
+		command, _, _ = strings.Cut(command, "\n")
+		if !strings.Contains(command, "--repo DIR") {
+			t.Fatalf("no command: %s", out)
+		}
+		return strings.Replace(command, "DIR", shellQuote(e.repo), 1)
+	}
+	code, out, errOut := e.run("", "status", "--config", filepath.Join(e.cfgDir, "config.json"))
+	if want := multi.ConfigFlag(e.real(filepath.Join(e.cfgDir, "config.json"))); code != 0 || want == "" || !strings.HasSuffix(step(out), want) {
+		t.Fatalf("status, want %q: %d %s %s", want, code, out, errOut)
+	}
+	code, out, errOut = e.run("", "install", "--rig", filepath.Join(e.bin, "rig"), "--server", other.url(),
+		"--config", filepath.Join(e.cfgDir, "config.json"), "--store", "file", "--store-file", e.store)
+	if code != 0 {
+		t.Fatalf("exit %d %s %s", code, out, errOut)
+	}
+	if code, _, errOut := e.shown("", step(out)); code != 0 || len(other.calls("POST", "/v1/events")) == 0 || e.hq.paths() != "" {
+		t.Fatalf("%q: %d %s, sent %q, to the other server %q", step(out), code, errOut, other.paths(), e.hq.paths())
+	}
+}
+
+// With no store recorded, the install that status shows names the one it was
+// told of, where it found the login.
+func TestMachineCmdLoginStatusNamesTheStoreItWasTold(t *testing.T) { // f-mk9h, its siblings
+	e := newIenv(t)
+	e.login()
+	e.noMachineFile()
+	e.allow(orgRepo)
+	r, out := e.status()
+	if len(r.NextAction) != 1 {
+		t.Fatalf("status %s", out)
+	}
+	if code, out, errOut := e.shown("", r.NextAction[0]); code != 0 || !e.record().On {
+		t.Fatalf("%q: %d %s %s", r.NextAction[0], code, out, errOut)
+	}
+}
+
+// A server that takes no invite, and a run with no login, name the login of
+// the server and files that they were told of.
+func TestMachineCmdLoginTheLoginToRunNamesItsServer(t *testing.T) { // f-mk9h, its siblings
+	e := newIenv(t)
+	e.saveServer("https://a.example")
+	e.hq.redeemOIDC = true
+	where := []string{"--config", filepath.Join(e.cfgDir, "config.json"), "--store", "file", "--store-file", e.store}
+	code, out, errOut := e.run(e.invite("t1")+"\n", append([]string{"install", "--json", "--invite", "-", "--repo", e.repo}, where...)...)
+	r := report1(t, out)
+	if code != 4 || len(r.NextAction) != 1 {
+		t.Fatalf("install: %d %s %s", code, out, errOut)
+	}
+	_, _, runErr := e.run("", append([]string{"run", "--once", "--repo", e.repo, "--server", e.server}, where...)...)
+	_, hint, _ := strings.Cut(runErr, "--device: ")
+	hint, _, _ = strings.Cut(hint, "\n")
+	for _, command := range []string{strings.NewReplacer("--device", "--token", "--issuer URL --client-id ID ", "").Replace(r.NextAction[0]), hint + " --token"} {
+		e.write(e.store, "{}")
+		if err := os.Chmod(e.store, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if code, _, errOut := e.shown("tok\n", command); code != 0 || !e.hasK(e.server) {
+			t.Fatalf("%q in %q: %d %s", command, runErr, code, errOut)
+		}
+	}
+}
+
+// The command to run later finds the store from any folder.
+func TestMachineCmdLoginTheShownUninstallNamesAWholePath(t *testing.T) { // f-ztgz
+	e := newIenv(t)
+	e.repo = strings.TrimSuffix(e.common(e.repo), "/.git") // as it was saved
+	account := e.oldInstall(e.server, "")
+	if err := os.Rename(e.repo, e.repo+".away"); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(filepath.Dir(e.store))
+	code, _, errOut := e.run("", "uninstall", "--repo", e.repo, "--config", "config.json", "--store", "file", "--store-file", filepath.Base(e.store))
+	commands := lines(errOut, "rig-relay uninstall ")
+	if code != 1 || len(commands) != 1 {
+		t.Fatalf("exit %d %s", code, errOut)
+	}
+	if err := os.Rename(e.repo+".away", e.repo); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(t.TempDir())
+	if code, out, errOut := e.shown("", commands[0]); code != 0 || e.hasK(account) || len(e.deletes()) != 1 {
+		t.Fatalf("%q: %d, token kept %t: %s %s", commands[0], code, e.hasK(account), out, errOut)
+	}
+}
+
+// So do the two others that uninstall prints: when the server is away, and for
+// another clone whose token may be live.
+func TestMachineCmdLoginTheOtherShownUninstallsAreComplete(t *testing.T) { // f-ztgz, its siblings
+	for name, elsewhere := range map[string]bool{"the server is away": false, "no install at the folder": true} {
+		t.Run(name, func(t *testing.T) {
+			e := newIenv(t)
+			account := e.oldInstall(e.server, "")
+			repo := e.repo
+			if elsewhere {
+				repo = filepath.Join(e.real(t.TempDir()), "gone")
+			} else {
+				e.hq.down = true
+			}
+			_, _, errOut := e.run("", "uninstall", "--repo", repo, "--config", filepath.Join(e.cfgDir, "config.json"), "--store", "file", "--store-file", e.store)
+			_, command, ok := strings.Cut(errOut, ": rig-relay uninstall ")
+			if !ok {
+				t.Fatalf("no command: %s", errOut)
+			}
+			command, _, _ = strings.Cut(command, "\n")
+			e.hq.set(func() { e.hq.down = false })
+			if code, out, errOut := e.shown("", "rig-relay uninstall "+command); code != 0 || e.hasK(account) {
+				t.Fatalf("%q: %d, token kept %t: %s %s", command, code, e.hasK(account), out, errOut)
+			}
+		})
+	}
+}
+
+func TestMachineCmdLoginUninstallTakesTheKeyOfEachRecordsRemote(t *testing.T) { // f-1awc (2)
+	e := newIenv(t)
+	e.login()
+	other := e.otherHQ()
+	e.gitRemote("remote", "add", "up", "git@github.com:Org/Up.git")
+	e.allowAt("github.com/Org/*", other.url())
+	e.allow("github.com/Org/*")
+	e.added()
+	if code, out, errOut := e.installAt("", e.repo, other.url(), "--remote", "up", "--team", "t1"); code != 0 {
+		t.Fatalf("install: %d %s %s", code, out, errOut)
+	}
+	// Both were renamed since.
+	e.gitRemote("remote", "set-url", "origin", "git@github.com:Org/Repo2.git")
+	e.gitRemote("remote", "set-url", "up", "git@github.com:Org/Up2.git")
+	if code, out, errOut := e.cli("uninstall", "--repo", e.repo); code != 0 {
+		t.Fatalf("uninstall: %d %s %s", code, out, errOut)
+	}
+	got := map[string]string{}
+	for _, r := range e.records() {
+		got[r.Server] = r.Repo
+	}
+	if got[e.server] != "github.com/Org/Repo2" || got[other.url()] != "github.com/Org/Up2" {
+		t.Errorf("recorded %v", got)
 	}
 }

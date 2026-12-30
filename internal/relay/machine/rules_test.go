@@ -381,3 +381,101 @@ func TestRulesARepoTurnedOffNeedsOneExactRule(t *testing.T) { // f-gr7h (2)
 		t.Fatalf("%+v %v", d, err)
 	}
 }
+
+// A rule that install wrote for one folder sends no other folder that is off
+// everywhere; for the rest it is as any exact rule.
+func TestRulesAnInstallRuleNamesAFolderThatIsOff(t *testing.T) { // off rule, 7
+	const key, other = "github.com/me/a", "/repos/y/.git"
+	for name, c := range map[string]struct {
+		dirs    []string
+		on, off bool // records of the folder at work
+		want    Why
+	}{
+		"off, the rule lists another":  {dirs: []string{other}, off: true, want: OffElsewhere},
+		"off, the rule lists it too":   {dirs: []string{other, dir + "/"}, off: true},
+		"off, the rule has no list":    {off: true},
+		"on, the rule lists another":   {dirs: []string{other}, on: true},
+		"known nowhere, lists another": {dirs: []string{other}},
+		"on and off, lists another":    {dirs: []string{other}, on: true, off: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rule := allow(key, home, "exact")
+			rule.CommonDirs = c.dirs
+			f := File{V: Version, Rules: []Rule{allow("github.com/me/*", home, "owner"), rule}}
+			if c.on {
+				f.Repos = append(f.Repos, Repo{CommonDir: dir, Server: work, On: true})
+			}
+			if c.off {
+				f.Repos = append(f.Repos, Repo{CommonDir: dir, Server: "https://third.example"})
+			}
+			d := decide(t, f, home, rem("origin", key))
+			if d.Why != c.want || d.Allowed != (c.want == "") {
+				t.Fatalf("%+v", d)
+			}
+			if d.Allowed && d.Teams[key] != "exact" || !d.Allowed && d.Key != key || f.RuleTeam(home, key) != "exact" {
+				t.Errorf("%+v, the rules' team %q", d, f.RuleTeam(home, key))
+			}
+		})
+	}
+}
+
+func TestRulesInstallAddsItsFolderAndAllowClearsTheList(t *testing.T) { // off rule, 7
+	const key, two = "github.com/me/a", "/repos/y/.git"
+	f := File{V: Version, Repos: []Repo{{CommonDir: two, Repo: key, Server: home}}}
+	step := func(what string, err error, team string, dirs ...string) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("%s: %v", what, err)
+		}
+		want := []Rule{{Action: ActionAllow, Match: key, Server: home, Team: team, CommonDirs: dirs}}
+		if !reflect.DeepEqual(f.Rules, want) {
+			t.Fatalf("%s: %+v, want %+v", what, f.Rules, want)
+		}
+	}
+	step("install", f.AllowFolder(key, home, "T", dir+"/"), "T", dir)
+	step("again", f.AllowFolder(key, home, "T", dir), "T", dir)
+	step("another folder", f.AllowFolder(key, home, "U", two), "U", dir, two)
+	if f.Repos[0].On {
+		t.Error("install's rule turned a record on")
+	}
+	step("allow", f.Allow(key, home, "V"), "V")
+	if !f.Repos[0].On {
+		t.Error("allow did not turn the record on")
+	}
+	step("install after allow", f.AllowFolder(key, home, "W", dir), "W")
+	if err := f.AllowFolder("github.com/me/*", home, "T", dir); err == nil {
+		t.Error("install wrote an owner rule")
+	}
+}
+
+func TestRulesTheFoldersOfARuleAreKeptInTheFile(t *testing.T) { // off rule, 7
+	const key = "github.com/me/a"
+	path := scratch(t)
+	if err := Update(path, func(f *File) error {
+		f.Repos = []Repo{{CommonDir: dir, Server: work}}
+		return f.AllowFolder(key, home, "T", "/repos/y/.git")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := Update(path, func(f *File) error { return f.Deny("github.com/me/b") }); err != nil {
+		t.Fatal(err)
+	}
+	f, err := Load(path)
+	if err != nil || len(f.Rules) != 2 || !slices.Equal(f.Rules[0].CommonDirs, []string{"/repos/y/.git"}) {
+		t.Fatalf("%+v %v", f.Rules, err)
+	}
+	if d := decide(t, f, home, rem("origin", key)); d.Why != OffElsewhere {
+		t.Errorf("another folder's rule: %+v", d)
+	}
+	// As every file until now: a rule with no such field is one of allow.
+	if err := os.WriteFile(path, []byte(`{"v":1,"rules":[{"action":"allow","match":"`+key+`","server":"`+home+`","team":"T"}],
+"repos":[{"commonDir":"`+dir+`","server":"`+work+`"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if f, err = Load(path); err != nil {
+		t.Fatal(err)
+	}
+	if d := decide(t, f, home, rem("origin", key)); !d.Allowed {
+		t.Errorf("a rule without the field: %+v", d)
+	}
+}

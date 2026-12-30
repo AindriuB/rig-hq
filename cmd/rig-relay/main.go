@@ -387,20 +387,25 @@ func runCmd(ctx context.Context, args []string, getenv func(string) string, stde
 	if err != nil {
 		return fail("%v", err)
 	}
+	cfgPath, _ := configPath(c)
+	stored := machine.Store{Kind: cfg.Store}
+	if cfg.Store == "file" {
+		stored.File = cfg.StoreFile
+	}
+	signIn := "sign in with --token or --device: rig-relay login --server " + shellQuote(cfg.Server) + multi.StoreFlags(cfgPath, stored) + multi.ConfigFlag(cfgPath)
 	cred, err := readCredential(ctx, st, account)
 	switch {
 	case errors.Is(err, secret.ErrNotFound):
-		return fail("not logged in to %s; run rig-relay login", account)
+		return fail("not logged in to %s; %s", account, signIn)
 	case errors.Is(err, errUnreadableCredential):
-		return fail("stored credential for %s is unreadable; run rig-relay login", account)
+		return fail("stored credential for %s is unreadable; %s", account, signIn)
 	case err != nil:
 		return fail("read credential: %v", err)
 	}
 	tokens, flush, err := tokenSource(st, account, cred, log)
 	if err != nil {
-		return fail("stored credential for %s has unknown kind; run rig-relay login", account)
+		return fail("stored credential for %s has unknown kind; %s", account, signIn)
 	}
-	cfgPath, _ := configPath(c)
 	return runRelay(ctx, relayRun{
 		cfg: cfg, cfgPath: cfgPath, repo: absRepo, remote: *remote, tokens: tokens, flush: flush, ruled: ruled,
 		watchWorkflow: *watchWorkflow, watchHeads: *watchHeads, once: *once, fromStart: *fromStart, log: log, stderr: stderr,
