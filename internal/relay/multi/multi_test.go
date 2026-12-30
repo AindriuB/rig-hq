@@ -3491,3 +3491,55 @@ func TestServeLoginCommandNamesNoDefaultStore(t *testing.T) { // AC2
 		t.Errorf("the file of the config: %q", got)
 	}
 }
+
+// oldToken stores what an older install left for r: a repo token for the repo
+// key, which the entry does not name.
+func (h *harness) oldToken(s *hq, r *testRepo, key string) (account string) {
+	h.t.Helper()
+	account = "svc:" + h.cloneID(r, s) + "@" + s.url()
+	b, _ := json.Marshal(login.Credential{Kind: "bearer", Token: "old-token", ID: "id-0"})
+	must(h.t, secret.File(h.creds).Set(context.Background(), account, string(b)))
+	s.set(func() { s.tokens["old-token"] = key })
+	return account
+}
+
+// The contract's first join: with no record, or one that names no repo, a token
+// that names none is not used.
+func TestServeLoginFirstJoinAsksForItsOwnToken(t *testing.T) { // AC3, AC4
+	t.Parallel()
+	for _, c := range []struct {
+		name, origin, tokenFor string
+		record                 bool // one that names no repo
+	}{
+		{"the origin changed since", "new-name", "github.com/acme/app", false},
+		{"the same origin", "app", "github.com/acme/app", false},
+		{"a record that names no repo", "new-name", "github.com/acme/app", true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h, s := setup(t)
+			r := h.repo("app", origin(c.origin))
+			account := h.oldToken(s, r, c.tokenFor)
+			if c.record {
+				h.update(func(f *machine.File) error {
+					f.Repos = []machine.Repo{{CommonDir: r.commonDir, Server: s.url(), On: true, Team: "t1", Account: account, Move: "moved"}}
+					return nil
+				})
+			}
+			h.start()
+			id := r.event()
+			h.arrives(s, id, 10*time.Second)
+			s.mu.Lock()
+			repo, mints := s.repoOf[id], s.minted
+			s.mu.Unlock()
+			if repo != "github.com/acme/"+c.origin || mints != 1 {
+				t.Fatalf("under %q after %d token requests", repo, mints)
+			}
+			h.stop()
+			h.start()
+			h.arrives(s, r.event(), 10*time.Second)
+			if n := s.mints(); n != 1 {
+				t.Fatalf("a restart asked for a token: %d", n)
+			}
+		})
+	}
+}

@@ -49,6 +49,9 @@ type Request struct {
 	// NoToken forbids a repo token; NewToken asks for one although a valid one
 	// is stored.
 	NoToken, NewToken bool
+	// NamedOnly trusts a stored token only if its entry names the repo: a
+	// first join, where nothing else says which repo an unnamed one is for.
+	NamedOnly bool
 	// BeforeToken, if set, runs once the repo needs no approval, before the
 	// token step; Stored runs once a new token is stored, before the one it
 	// replaces is revoked. Their errors are returned as they are.
@@ -196,8 +199,9 @@ func Join(ctx context.Context, r Request) (Result, error) {
 	if err != nil && !errors.Is(err, secret.ErrNotFound) && !errors.Is(err, login.ErrUnreadable) {
 		return res, &StepError{"read the stored token", err}
 	}
-	// An entry that names no repo is trusted; one for another repo is replaced.
-	valid := err == nil && old.Kind == "bearer" && old.Token != "" && (old.Repo == "" || old.Repo == pinned) &&
+	// An entry that names no repo is trusted unless NamedOnly; one for another
+	// repo is replaced.
+	valid := err == nil && old.Kind == "bearer" && old.Token != "" && (old.Repo == pinned || old.Repo == "" && !r.NamedOnly) &&
 		(old.ExpiresAt.IsZero() || old.ExpiresAt.After(time.Now()))
 	if valid {
 		res.TokenPresent, res.TokenID, res.TokenExpires = true, old.ID, old.ExpiresAt

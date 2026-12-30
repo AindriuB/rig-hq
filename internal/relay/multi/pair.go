@@ -475,10 +475,12 @@ func (p *pair) attempt(ctx context.Context) (how ending) {
 	// Step 4: join.
 	account := start.rec.Account
 	renamed := start.rec.Repo != "" && start.rec.Repo != start.key
+	// No record, or one that names no repo: the first join.
+	unnamed := start.rec.Repo == ""
 	s.mu.Lock()
 	lost := s.lost[pairID{common, p.server}]
 	s.mu.Unlock()
-	if account == "" || renamed || lost {
+	if account == "" || renamed || lost || unnamed && strings.HasPrefix(account, "svc:") {
 		done, other, err := s.claimCloneID(common, cloneID, start.key)
 		if err != nil {
 			p.sawRead(ctx, err)
@@ -491,7 +493,7 @@ func (p *pair) attempt(ctx context.Context) (how ending) {
 		}
 		defer done()
 		written, err := p.join(ctx, joining{common: common, cloneID: cloneID, start: start, store: store, dir: dir,
-			gate: gate(read(start.path), start, locked), renamed: renamed, lost: lost, login: signIn})
+			gate: gate(read(start.path), start, locked), renamed: renamed, lost: lost, unnamed: unnamed, login: signIn})
 		if errors.Is(err, errChanged) {
 			return changed
 		}
@@ -499,8 +501,8 @@ func (p *pair) attempt(ctx context.Context) (how ending) {
 			return
 		}
 		start.rec, start.exists, account = written, true, written.Account
-	} else if start.rec.Repo == "" {
-		// A record with a login and no key keeps its token; the key is noted, so
+	} else if unnamed {
+		// A record with the developer login and no key: the key is noted, so
 		// that a later rename is seen.
 		written, err := p.write(common, start, func(r *machine.Repo) { r.Repo = start.key })
 		if err != nil {
@@ -659,13 +661,13 @@ func (p *pair) failed(dir *state.Dir) {
 
 // joining is what the join of one attempt uses.
 type joining struct {
-	common, cloneID string
-	login           func() string // the command that signs in
-	start           basis
-	store           secret.Store
-	dir             *state.Dir
-	gate            func(context.Context) (string, error)
-	renamed, lost   bool
+	common, cloneID        string
+	login                  func() string // the command that signs in
+	start                  basis
+	store                  secret.Store
+	dir                    *state.Dir
+	gate                   func(context.Context) (string, error)
+	renamed, lost, unnamed bool
 }
 
 // claimCloneID marks the folder common as joining the repo key, or gives the
@@ -729,7 +731,7 @@ func (p *pair) join(ctx context.Context, j joining) (machine.Repo, error) {
 		// No Account: the entry is this clone id's, not the one the record names,
 		// which may be another folder's.
 		Repo: j.start.key, CloneID: j.cloneID, Store: j.store,
-		NewToken: j.renamed || j.lost,
+		NewToken: j.renamed || j.lost, NamedOnly: j.unnamed,
 		// The team the gate compares with.
 		Team:        func(string, onboard.Me) (string, error) { return j.start.team, nil },
 		BeforeToken: func(context.Context) error { asked = true; return nil },
