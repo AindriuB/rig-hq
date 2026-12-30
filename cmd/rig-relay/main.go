@@ -457,8 +457,12 @@ func runRelay(ctx context.Context, p relayRun) int {
 	}
 	runner.Remote = p.remote
 	// The remote install recorded for this server, else one an older relay saved.
+	var unread error // why machine.json could not say
 	if runner.Remote == "" && p.cfgPath != "" {
-		if f, err := machine.Load(filepath.Join(filepath.Dir(p.cfgPath), "machine.json")); err == nil {
+		f, err := machine.Load(filepath.Join(filepath.Dir(p.cfgPath), "machine.json"))
+		if err != nil {
+			unread = err
+		} else {
 			rec, _ := recordOf(f, common, cfg.Server)
 			runner.Remote = rec.Remote
 		}
@@ -467,6 +471,10 @@ func runRelay(ctx context.Context, p relayRun) int {
 		if s, err := relayconf.ReadSaved(p.cfgPath, ""); err == nil {
 			runner.Remote = s.Clones[cloneID].Remote
 		}
+	}
+	// It may hold the chosen remote, which never falls back to another.
+	if runner.Remote == "" && unread != nil {
+		return fail("the remote chosen for this repo cannot be read: %v; repair the file or give --remote", unread)
 	}
 	repoKey, err := runner.RepoKey(ctx)
 	if err != nil {

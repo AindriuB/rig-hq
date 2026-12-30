@@ -401,3 +401,60 @@ func TestMachineCmdASetServerWins(t *testing.T) { // f-b9nv
 		})
 	}
 }
+
+// runDamaged adds the remote up, cuts machine.json short and runs once.
+func (e *ienv) runDamaged(extra ...string) (int, string) {
+	e.t.Helper()
+	path := filepath.Join(e.cfgDir, "machine.json")
+	b, err := os.ReadFile(path)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	e.write(path, string(b[:len(b)-5]))
+	code, _, errOut := e.run("", append(append([]string{"run", "--once", "--repo", e.repo, "--rig", filepath.Join(e.bin, "rig")}, e.flags()...), extra...)...)
+	return code, errOut
+}
+
+func TestMachineCmdRunStopsWhenTheChosenRemoteCannotBeRead(t *testing.T) { // f-ttqd
+	e := newIenv(t)
+	e.login()
+	e.gitRemote("remote", "add", "up", "git@github.com:Org/Up.git")
+	e.allow("github.com/Org/Repo")
+	if code, _, errOut := e.add(e.repo, "--remote", "up", "--team", "t1"); code != 0 {
+		t.Fatalf("install: %d %s", code, errOut)
+	}
+	_ = os.Remove(state.NewReader(filepath.Join(e.repo, ".git"), e.server).CursorPath())
+	before := e.hq.paths()
+	code, errOut := e.runDamaged()
+	if code != 1 || !strings.Contains(errOut, "machine.json") || e.hq.paths() != before {
+		t.Fatalf("exit %d %s: %s", code, errOut, e.hq.paths())
+	}
+}
+
+// A relay of today names its remote in config.json or in --remote.
+func TestMachineCmdRunWithANamedRemoteIgnoresADamagedFile(t *testing.T) { // f-ttqd
+	for _, from := range []string{"config.json", "flag"} {
+		t.Run(from, func(t *testing.T) {
+			e := newIenv(t)
+			e.login()
+			e.gitRemote("remote", "add", "up", "git@github.com:Org/Up.git")
+			var extra []string
+			if from == "flag" {
+				extra = []string{"--remote", "up"}
+			} else {
+				dir, err := state.Open(filepath.Join(e.repo, ".git"), e.server)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := dir.CloneID(); err != nil {
+					t.Fatal(err)
+				}
+				e.setRecord(func(r *relayconf.Clone) { r.Remote = "up" })
+			}
+			code, errOut := e.runDamaged(extra...)
+			if code != 0 || !slices.Equal(e.sent(), []string{"github.com/Org/Up"}) {
+				t.Fatalf("exit %d sent %v: %s", code, e.sent(), errOut)
+			}
+		})
+	}
+}
