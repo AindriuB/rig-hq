@@ -570,7 +570,7 @@ func TestServeARefusedPairWaitsLongerUntilLogin(t *testing.T) {
 				t.Fatalf("no last failure: %+v", p)
 			}
 			if c.code == 401 {
-				if p.State != SignInRequired || !slices.Equal(p.Commands, []string{"rig-relay login --server '" + bad.url() + "'"}) {
+				if p.State != SignInRequired || !slices.Equal(p.Commands, []string{"rig-relay login --server '" + bad.url() + "' --token" + h.storeFlags()}) {
 					t.Fatalf("pair %+v", p)
 				}
 			} else if p.State != Retrying {
@@ -599,7 +599,7 @@ func TestServeARefusedRepoTokenPointsAtInstall(t *testing.T) {
 	})
 	r.event()
 	p := h.state(r, s.url(), SignInRequired, 10*time.Second)
-	if !slices.Equal(p.Commands, []string{"rig-relay install --repo '" + r.path + "'"}) {
+	if !slices.Equal(p.Commands, []string{"rig-relay install --repo '" + r.path + "' --server '" + s.url() + "'" + h.storeFlags()}) {
 		t.Fatalf("commands %q", p.Commands)
 	}
 	if n := s.count("/v1/relay-tokens"); n != 1 {
@@ -617,7 +617,7 @@ func TestServeSignInRequiredWithoutALoginSendsNothing(t *testing.T) {
 	if n := s.count(""); n != 0 {
 		t.Fatalf("%d requests without a login", n)
 	}
-	if !slices.Equal(p.Commands, []string{"rig-relay login --server '" + s.url() + "'"}) {
+	if !slices.Equal(p.Commands, []string{"rig-relay login --server '" + s.url() + "' --token"}) {
 		t.Fatalf("commands %q", p.Commands)
 	}
 }
@@ -1190,7 +1190,7 @@ func TestServeNamesWhyALoopStopped(t *testing.T) {
 	t.Parallel()
 	h, s := setup(t)
 	refused := &refusal{machine.Decision{Why: machine.NoRemote}.Reason()}
-	command := "rig-relay login --server '" + s.url() + "'"
+	command := "rig-relay login --server '" + s.url() + "' --token"
 	for _, c := range []struct {
 		name, account, state, command, reason string
 		err                                   error
@@ -1198,7 +1198,7 @@ func TestServeNamesWhyALoopStopped(t *testing.T) {
 		{"held by the decision", "", Held, "", "no remote", &client.Error{Class: client.Held, Cause: refused}},
 		{"held for want of a read", "", Retrying, "", "git broke", &client.Error{Class: client.Held, Cause: errors.New("git broke")}},
 		{"login refused", s.url(), SignInRequired, command, "", &client.Error{Class: client.Unauthorized, Status: 401}},
-		{"repo token refused", "svc:c@" + s.url(), SignInRequired, "rig-relay install --repo '/it'\\''s here'", "", &client.Error{Class: client.Unauthorized, Status: 401}},
+		{"repo token refused", "svc:c@" + s.url(), SignInRequired, "rig-relay install --repo '/it'\\''s here' --server '" + s.url() + "'", "", &client.Error{Class: client.Unauthorized, Status: 401}},
 		{"issuer down", s.url(), Retrying, "", "unreachable", &client.Error{Class: client.Unauthorized, Cause: oidcdev.ErrIssuerUnreachable}},
 		{"access refused", "", Retrying, "", "refused access", &client.Error{Class: client.Forbidden, Status: 403}},
 		{"batch rejected", "", Retrying, "", "422", &client.Error{Class: client.Rejected, Status: 422}},
@@ -3470,5 +3470,24 @@ func TestServeKeepsTheEntryOfAnOldRelayToken(t *testing.T) {
 	h.arrives(s, app.event(), 10*time.Second)
 	if s.mints() != 0 || h.cloneID(app, s) != id || h.account(app, s) != account || h.entry(account) != string(b) {
 		t.Fatalf("%d tokens asked for, id %q then %q, entry %s", s.mints(), id, h.cloneID(app, s), h.entry(account))
+	}
+}
+
+// storeFlags is what a printed command says of the harness's login store.
+func (h *harness) storeFlags() string { return " --store file --store-file '" + h.creds + "'" }
+
+func TestServeLoginCommandNamesNoDefaultStore(t *testing.T) { // AC2
+	t.Parallel()
+	config := filepath.Join(t.TempDir(), "config.json")
+	keychain := machine.Store{Kind: "keychain"}
+	if got := StoreFlags(config, keychain); got != "" {
+		t.Errorf("the keychain with no config: %q", got)
+	}
+	write(t, config, `{"store":"file","storeFile":"/elsewhere/c.json"}`, 0o600)
+	if got := StoreFlags(config, keychain); got != " --store keychain" {
+		t.Errorf("the keychain over a file in the config: %q", got)
+	}
+	if got := StoreFlags(config, machine.Store{Kind: "file", File: "/elsewhere/c.json"}); got != "" {
+		t.Errorf("the file of the config: %q", got)
 	}
 }
