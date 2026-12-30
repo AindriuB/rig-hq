@@ -289,8 +289,9 @@ func knownServers(f machine.File) []string {
 }
 
 // loginServer fills c.server for run, login and logout when no flag, variable
-// or config file names one: the only server machine.json knows. With several it
-// says so and returns false; with none, loadConf's message stands.
+// or config file names one: the only server machine.json knows, with the login
+// store recorded for it. With several it says so and returns false; with none,
+// loadConf's message stands.
 func loginServer(c *common, getenv func(string) string, stderr io.Writer) bool {
 	if c.server != "" || getenv("RIGHQ_RELAY_SERVER") != "" {
 		return true
@@ -316,11 +317,26 @@ func loginServer(c *common, getenv func(string) string, stderr io.Writer) bool {
 	case 0:
 	case 1:
 		c.server = servers[0]
+		// The login is in the store recorded with the server, unless one is set.
+		if !namesStore(cfgPath) {
+			recorded := relayconf.Config{Server: c.server}
+			machineStore(&recorded, *c, getenv, f)
+			if recorded.Store != "" {
+				c.store, c.storeFile = recorded.Store, recorded.StoreFile
+			}
+		}
 	default:
 		fmt.Fprintf(stderr, "rig-relay: server: not set, and several are known; give --server with one of: %s\n", strings.Join(servers, ", "))
 		return false
 	}
 	return true
+}
+
+// namesStore reports whether config.json names a login store.
+func namesStore(path string) bool {
+	var f struct{ Store, StoreFile *string }
+	b, err := os.ReadFile(path)
+	return err == nil && json.Unmarshal(b, &f) == nil && (f.Store != nil || f.StoreFile != nil)
 }
 
 // machineStore uses the login store machine.json records for the server, as the
