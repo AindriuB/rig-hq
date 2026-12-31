@@ -203,32 +203,66 @@ func sameFile(a, b string) bool {
 }
 
 // sameDir says whether a and b name one directory, whether it is there or gone.
+// A path that cannot be resolved equals only one left unresolved in the same way.
 func sameDir(a, b string) bool {
-	return a != "" && b != "" && (realPath(a) == realPath(b) || sameFile(a, b))
+	if a == "" || b == "" {
+		return false
+	}
+	x, _ := realPath(a)
+	y, _ := realPath(b)
+	return x == y || sameFile(a, b)
 }
 
-// realPath is p with its links resolved, also those whose target is gone.
-func realPath(p string) string { return follow(filepath.Clean(p), 40) }
-
-// follow resolves p, taking at most links links that dangle.
-func follow(p string, links int) string {
+// realPath is p with its links resolved, also those whose target is gone, one
+// element at a time: ".." goes up from where the links before it lead. It fails
+// on a loop, on an element that cannot be read and on ".." after one that is no
+// folder; the rest of p is then left as written, as cleaning it could name
+// another folder.
+func realPath(p string) (string, bool) {
 	if r, err := filepath.EvalSymlinks(p); err == nil {
-		return r
+		return r, true
 	}
-	dir := filepath.Dir(p)
-	if dir == p {
-		return p
+	if !filepath.IsAbs(p) {
+		return p, false
 	}
-	dir = follow(dir, links)
-	p = filepath.Join(dir, filepath.Base(p))
-	to, err := os.Readlink(p)
-	if err != nil || links == 0 {
-		return p
+	sep := string(filepath.Separator)
+	vol := filepath.VolumeName(p)
+	done := vol + sep
+	rest := strings.Split(filepath.ToSlash(p[len(vol):]), "/")
+	for links := 0; len(rest) > 0; {
+		switch e := rest[0]; e {
+		case "", ".":
+		case "..":
+			if fi, err := os.Lstat(done); err != nil || !fi.IsDir() {
+				return done + sep + strings.Join(rest, sep), false
+			}
+			done = filepath.Dir(done)
+		default:
+			next := filepath.Join(done, e)
+			fi, err := os.Lstat(next)
+			if errors.Is(err, fs.ErrNotExist) || err == nil && fi.Mode()&fs.ModeSymlink == 0 {
+				done = next
+				break
+			}
+			var to string
+			if err == nil {
+				to, err = os.Readlink(next)
+			}
+			if err != nil || links == 40 {
+				return done + sep + strings.Join(rest, sep), false
+			}
+			links++
+			v := filepath.VolumeName(to)
+			to = filepath.ToSlash(to[len(v):])
+			if strings.HasPrefix(to, "/") {
+				done = cmp.Or(v, filepath.VolumeName(done)) + sep
+			}
+			rest = append(strings.Split(to, "/"), rest[1:]...)
+			continue
+		}
+		rest = rest[1:]
 	}
-	if !filepath.IsAbs(to) {
-		to = filepath.Join(dir, to)
-	}
-	return follow(to, links-1)
+	return done, true
 }
 
 // localEvents counts the events rig would still send past the cursor (from the
@@ -1515,7 +1549,11 @@ func offDir(gitDir, given string, id identity, records []machine.Repo, saved rel
 	}
 	for _, r := range saved.Clones {
 		if sameDir(r.Path, given) {
-			return filepath.Join(realPath(given), ".git")
+			dir, ok := realPath(given)
+			if !ok {
+				dir = given // Join would clean what is unresolved
+			}
+			return filepath.Join(dir, ".git")
 		}
 	}
 	return ""
@@ -2166,6 +2204,12 @@ func uninstallRepo(ctx context.Context, c common, repo string, getenv func(strin
 		secrets = append(secrets, d.Token)
 		return hqClient(s.cfg.Server, staticFn(d.Token)).RevokeServiceToken(ctx, id)
 	}
+	printed := map[string]bool{} // saved ids that are printed below
+	for cid, f := range fates {
+		if f == fatePrint {
+			printed[saved.Clones[cid].ServiceTokenID] = true
+		}
+	}
 	for i, tg := range targets {
 		if unread(i) {
 			continue
@@ -2175,7 +2219,9 @@ func uninstallRepo(ctx context.Context, c common, repo string, getenv func(strin
 		switch {
 		case e.live == liveUnknown:
 			exit = 1
-			fmt.Fprintf(stderr, "rig-relay: uninstall: the service token %s may be live, as it cannot be told whether a repo uses it; revoke it with: rig-hq admin token revoke %s\n", k.ID, k.ID)
+			if !printed[k.ID] {
+				fmt.Fprintf(stderr, "rig-relay: uninstall: the service token %s may be live, as it cannot be told whether a repo uses it; revoke it with: rig-hq admin token revoke %s\n", k.ID, k.ID)
+			}
 		default:
 			var clones []string
 			for _, cid := range slices.Sorted(maps.Keys(fates)) {

@@ -1697,3 +1697,134 @@ func TestMachineCmdLeftoverTheSavedIDUnderAnotherServer(t *testing.T) { // row 1
 	l.gone()
 	l.check(l.cid, "old-id", want{revokes: []string{"B old-id svc-old-id", "A old-id tok"}})
 }
+
+// f-91nj: w links to x/../D where x is a link, so it names other/D, which is
+// gone, and never the live repo D beside w.
+func TestMachineCmdLeftoverADanglingLinkWithDotDot(t *testing.T) { // AC6, V7
+	for name, c := range map[string]struct {
+		target   string // of w, under root
+		absolute bool
+		saved    bool // config.json has old-id at w
+	}{
+		"relative":                   {target: "x/../D"},
+		"absolute":                   {target: "x/../D", absolute: true},
+		"after a folder that is not": {target: "gone/../D", saved: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			l := newLeftover(t)
+			d, account := l.repo, l.entry(l.a, l.cid, "d-id")
+			l.own(l.a, account)
+			root := filepath.Dir(d)
+			if err := os.MkdirAll(filepath.Join(root, "other", "place"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(filepath.Join("other", "place"), filepath.Join(root, "x")); err != nil {
+				t.Fatal(err)
+			}
+			target := strings.Replace(c.target, "D", filepath.Base(d), 1)
+			if c.absolute {
+				target = root + "/" + target // Join would take the ".." out
+			}
+			l.repo = filepath.Join(root, "w")
+			if err := os.Symlink(target, l.repo); err != nil {
+				t.Fatal(err)
+			}
+			records := func() []machine.Repo {
+				return slices.DeleteFunc(l.machineFile().Repos, func(r machine.Repo) bool { return r.Path != d })
+			}
+			before := records()
+			var want []string
+			if c.saved {
+				l.old(l.a, "cid-w", l.repo, "old-id")
+				want = []string{"A old-id tok"} // that of w itself
+			}
+			_, all := l.uninstall()
+			if got := l.revokes(); !slices.Equal(got, want) || !l.hasK(account) {
+				t.Errorf("revokes %q, want %q, login of D kept %t: %s", got, want, l.hasK(account), all)
+			}
+			if got := records(); len(before) != 1 || !slices.Equal(got, before) {
+				t.Errorf("records of D %+v, were %+v: %s", got, before, all)
+			}
+		})
+	}
+}
+
+func TestMachineCmdLeftoverResolvingAPath(t *testing.T) { // AC6, V7
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := func(p string) string { return root + "/" + p } // uncleaned
+	for _, dir := range []string{"d/sub", "d/t", "D", "other/place", "other/there", "b", "locked/in"} {
+		if err := os.MkdirAll(at(dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(at("file"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for link, to := range map[string]string{
+		"s": "d/sub", "l": "s/../t", "c1": "c2", "c2": "d",
+		"c3": "c4", "c4": "nowhere/n", "end": "other/nothing",
+		"x": "other/place", "there": "x/../there",
+		"w": "x/../D", "wabs": at("x/../D"), "gx": "c3/../D", "dead": "nowhere/../D", "viafile": "file/../D",
+		"loop": "loop", "p": "q", "q": "p", "a": "b",
+	} {
+		if err := os.Symlink(to, at(link)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	shut(t, at("locked"))
+
+	for _, p := range []string{"d", "d/sub", "l", "c1", "c1/sub", "s/..", "x/..", "x/../there", "there", "a", "file"} {
+		want, err := filepath.EvalSymlinks(at(p))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, ok := realPath(at(p)); !ok || got != want {
+			t.Errorf("%s: %q, %t, want %q", p, got, ok, want)
+		}
+	}
+	for p, want := range map[string]string{
+		"gone": "gone", "gone/more": "gone/more", "s/gone": "d/sub/gone", "l/gone": "d/t/gone", "c1/gone": "d/gone",
+		"end": "other/nothing", "c3": "nowhere/n", "x/../gone": "other/gone",
+		"w": "other/D", "wabs": "other/D", "w/.git": "other/D/.git",
+		"a/W": "b/W", "a/W/.git": "b/W/.git", // V7
+	} {
+		if got, ok := realPath(at(p)); !ok || got != at(want) {
+			t.Errorf("%s: %q, %t, want %q", p, got, ok, at(want))
+		}
+	}
+	for _, p := range []string{"loop", "loop/y", "p", "locked/in", "locked/gone", "dead", "gx", "viafile", "gone/../D", "file/../D"} {
+		if got, ok := realPath(at(p)); ok {
+			t.Errorf("%s: resolved as %q", p, got)
+		}
+		for _, other := range []string{"D", "other/D", "d"} {
+			if sameDir(at(p), at(other)) {
+				t.Errorf("%s is taken for %s", p, other)
+			}
+		}
+		if !sameDir(at(p), at(p)) {
+			t.Errorf("%s does not name itself", p)
+		}
+	}
+	// A relative path is not taken for one at the root.
+	if got, ok := realPath("gone/x"); ok || got != "gone/x" || sameDir("gone/x", "/gone/x") {
+		t.Errorf("relative: %q, %t", got, ok)
+	}
+}
+
+// f-05qr: a saved id held by an entry of unknown liveness is printed once.
+func TestMachineCmdLeftoverAnUnknownTokenIsPrintedOnce(t *testing.T) { // AC6
+	l := newLeftover(t)
+	account := l.entry(l.a, l.cid, "old-id")
+	l.own(l.a, account)
+	z := l.newRepo(t.TempDir(), "Repo")
+	l.record(filepath.Join(z, ".git"), z, l.a, account)
+	l.old(l.a, l.cid, l.repo, "old-id")
+	shut(t, z)
+	all := l.none(1)
+	if n := strings.Count(all, "rig-hq admin token revoke old-id"); n != 1 {
+		t.Errorf("printed %d times: %s", n, all)
+	}
+}
