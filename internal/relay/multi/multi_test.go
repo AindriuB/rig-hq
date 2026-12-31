@@ -570,7 +570,7 @@ func TestServeARefusedPairWaitsLongerUntilLogin(t *testing.T) {
 				t.Fatalf("no last failure: %+v", p)
 			}
 			if c.code == 401 {
-				if p.State != SignInRequired || !slices.Equal(p.Commands, []string{"rig-relay login --server '" + bad.url() + "'"}) {
+				if p.State != SignInRequired || !slices.Equal(p.Commands, []string{"rig-relay login --server '" + bad.url() + "' --token" + h.storeFlags()}) {
 					t.Fatalf("pair %+v", p)
 				}
 			} else if p.State != Retrying {
@@ -599,7 +599,7 @@ func TestServeARefusedRepoTokenPointsAtInstall(t *testing.T) {
 	})
 	r.event()
 	p := h.state(r, s.url(), SignInRequired, 10*time.Second)
-	if !slices.Equal(p.Commands, []string{"rig-relay install --repo '" + r.path + "'"}) {
+	if !slices.Equal(p.Commands, []string{"rig-relay install --repo '" + r.path + "' --server '" + s.url() + "'" + h.storeFlags()}) {
 		t.Fatalf("commands %q", p.Commands)
 	}
 	if n := s.count("/v1/relay-tokens"); n != 1 {
@@ -617,7 +617,7 @@ func TestServeSignInRequiredWithoutALoginSendsNothing(t *testing.T) {
 	if n := s.count(""); n != 0 {
 		t.Fatalf("%d requests without a login", n)
 	}
-	if !slices.Equal(p.Commands, []string{"rig-relay login --server '" + s.url() + "'"}) {
+	if !slices.Equal(p.Commands, []string{"rig-relay login --server '" + s.url() + "' --token"}) {
 		t.Fatalf("commands %q", p.Commands)
 	}
 }
@@ -1190,7 +1190,7 @@ func TestServeNamesWhyALoopStopped(t *testing.T) {
 	t.Parallel()
 	h, s := setup(t)
 	refused := &refusal{machine.Decision{Why: machine.NoRemote}.Reason()}
-	command := "rig-relay login --server '" + s.url() + "'"
+	command := "rig-relay login --server '" + s.url() + "' --token"
 	for _, c := range []struct {
 		name, account, state, command, reason string
 		err                                   error
@@ -1198,7 +1198,7 @@ func TestServeNamesWhyALoopStopped(t *testing.T) {
 		{"held by the decision", "", Held, "", "no remote", &client.Error{Class: client.Held, Cause: refused}},
 		{"held for want of a read", "", Retrying, "", "git broke", &client.Error{Class: client.Held, Cause: errors.New("git broke")}},
 		{"login refused", s.url(), SignInRequired, command, "", &client.Error{Class: client.Unauthorized, Status: 401}},
-		{"repo token refused", "svc:c@" + s.url(), SignInRequired, "rig-relay install --repo '/it'\\''s here'", "", &client.Error{Class: client.Unauthorized, Status: 401}},
+		{"repo token refused", "svc:c@" + s.url(), SignInRequired, "rig-relay install --repo '/it'\\''s here' --server '" + s.url() + "'", "", &client.Error{Class: client.Unauthorized, Status: 401}},
 		{"issuer down", s.url(), Retrying, "", "unreachable", &client.Error{Class: client.Unauthorized, Cause: oidcdev.ErrIssuerUnreachable}},
 		{"access refused", "", Retrying, "", "refused access", &client.Error{Class: client.Forbidden, Status: 403}},
 		{"batch rejected", "", Retrying, "", "422", &client.Error{Class: client.Rejected, Status: 422}},
@@ -3470,5 +3470,231 @@ func TestServeKeepsTheEntryOfAnOldRelayToken(t *testing.T) {
 	h.arrives(s, app.event(), 10*time.Second)
 	if s.mints() != 0 || h.cloneID(app, s) != id || h.account(app, s) != account || h.entry(account) != string(b) {
 		t.Fatalf("%d tokens asked for, id %q then %q, entry %s", s.mints(), id, h.cloneID(app, s), h.entry(account))
+	}
+}
+
+// storeFlags is what a printed command says of the harness's login store.
+func (h *harness) storeFlags() string { return " --store file --store-file '" + h.creds + "'" }
+
+func TestServeLoginCommandNamesNoDefaultStore(t *testing.T) { // AC2
+	t.Parallel()
+	config := filepath.Join(t.TempDir(), "config.json")
+	keychain := machine.Store{Kind: "keychain"}
+	if got := StoreFlags(config, keychain); got != "" {
+		t.Errorf("the keychain with no config: %q", got)
+	}
+	write(t, config, `{"store":"file","storeFile":"/elsewhere/c.json"}`, 0o600)
+	if got := StoreFlags(config, keychain); got != " --store keychain" {
+		t.Errorf("the keychain over a file in the config: %q", got)
+	}
+	if got := StoreFlags(config, machine.Store{Kind: "file", File: "/elsewhere/c.json"}); got != "" {
+		t.Errorf("the file of the config: %q", got)
+	}
+}
+
+// oldToken stores what an older install left for r: a repo token for the repo
+// key, which the entry does not name.
+func (h *harness) oldToken(s *hq, r *testRepo, key string) (account string) {
+	h.t.Helper()
+	account = "svc:" + h.cloneID(r, s) + "@" + s.url()
+	b, _ := json.Marshal(login.Credential{Kind: "bearer", Token: "old-token", ID: "id-0"})
+	must(h.t, secret.File(h.creds).Set(context.Background(), account, string(b)))
+	s.set(func() { s.tokens["old-token"] = key })
+	return account
+}
+
+// The contract's first join: with no record, or one that names no repo, a token
+// that names none is not used.
+func TestServeLoginFirstJoinAsksForItsOwnToken(t *testing.T) { // AC3, AC4
+	t.Parallel()
+	for _, c := range []struct {
+		name, origin, tokenFor string
+		record                 bool // one that names no repo
+	}{
+		{"the origin changed since", "new-name", "github.com/acme/app", false},
+		{"the same origin", "app", "github.com/acme/app", false},
+		{"a record that names no repo", "new-name", "github.com/acme/app", true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h, s := setup(t)
+			r := h.repo("app", origin(c.origin))
+			account := h.oldToken(s, r, c.tokenFor)
+			if c.record {
+				h.update(func(f *machine.File) error {
+					f.Repos = []machine.Repo{{CommonDir: r.commonDir, Server: s.url(), On: true, Team: "t1", Account: account, Move: "moved"}}
+					return nil
+				})
+			}
+			h.start()
+			id := r.event()
+			h.arrives(s, id, 10*time.Second)
+			s.mu.Lock()
+			repo, mints := s.repoOf[id], s.minted
+			s.mu.Unlock()
+			if repo != "github.com/acme/"+c.origin || mints != 1 {
+				t.Fatalf("under %q after %d token requests", repo, mints)
+			}
+			h.stop()
+			h.start()
+			h.arrives(s, r.event(), 10*time.Second)
+			if n := s.mints(); n != 1 {
+				t.Fatalf("a restart asked for a token: %d", n)
+			}
+		})
+	}
+}
+
+func TestServeLoginAJoinIsRecordedOnceTheFileIsMended(t *testing.T) { // AC6, f-5cwg
+	t.Parallel()
+	h, s := setup(t)
+	s.mode = "oidc"
+	s.registered["github.com/acme/app"] = "t1"
+	h.cfg.After = (&delays{hold: true}).after
+	r := h.repo("app", origin("app"))
+	var damaged sync.Once
+	var whole []byte
+	mend := make(chan struct{})
+	s.hook = func(_ http.ResponseWriter, req *http.Request, _ []byte) bool {
+		if req.URL.Path == "/v1/me" {
+			damaged.Do(func() {
+				whole, _ = os.ReadFile(h.machine)
+				_ = os.WriteFile(h.machine, []byte("{"), 0o600)
+				close(mend)
+			})
+		}
+		return false
+	}
+	h.start()
+	id := r.event()
+	<-mend
+	time.Sleep(2 * time.Second)
+	write(t, h.machine, string(whole), 0o600)
+	h.arrives(s, id, 5*time.Second)
+}
+
+func TestServeLoginAPairStaysInTheStatusWhileGitFails(t *testing.T) { // AC7, f-mfxk
+	h, s := setup(t)
+	h.shimGit()
+	h.shortRetry()
+	other := newHQ(t)
+	other.set(func() {
+		other.hook = func(w http.ResponseWriter, _ *http.Request, _ []byte) bool {
+			w.WriteHeader(503)
+			return true
+		}
+	})
+	h.login(other, "dev-token")
+	h.allow(owner+"/*", other, "t1")
+	r := h.repo("app", origin("app"))
+	h.start()
+	h.arrives(s, r.event(), 10*time.Second)
+	h.state(r, other.url(), Retrying, 10*time.Second)
+	both := func(when string) {
+		t.Helper()
+		for _, server := range []string{s.url(), other.url()} {
+			if _, ok := h.pair(r, server); !ok {
+				t.Fatalf("%s: no pair for %s; status %s", when, server, h.dump())
+			}
+		}
+	}
+	broken := func() {
+		t.Helper()
+		eventually(t, 10*time.Second, "git is seen to fail", func() bool {
+			p, _ := h.pair(r, s.url())
+			return p.State == Retrying
+		})
+		time.Sleep(time.Second)
+	}
+	h.breakGit("fail", r, " remote")
+	h.update(func(f *machine.File) error { return f.Deny("github.com/elsewhere/x") })
+	broken()
+	both("running")
+	h.stop()
+	h.start()
+	time.Sleep(2 * time.Second)
+	both("after a restart")
+}
+
+func TestServeLoginAFailedCheckDoesNotStayShown(t *testing.T) { // AC8, f-3bsp
+	t.Parallel()
+	h, s := setup(t)
+	// The loops run on a clock 15 times as fast: a minute is 4 s.
+	const speed = 15
+	base := time.Now()
+	h.cfg.Tune = func(l *relay.Loop) {
+		l.Clock = func() (time.Time, time.Duration) {
+			d := time.Since(base) * speed
+			return base.Add(d).Round(0), d
+		}
+	}
+	r := h.repo("app", origin("app"))
+	failed := make(chan struct{})
+	var once sync.Once
+	s.hook = func(w http.ResponseWriter, _ *http.Request, body []byte) (refused bool) {
+		if strings.Contains(string(body), "workflowChecks") {
+			once.Do(func() {
+				// From here the repo has no open check and no new event.
+				write(t, filepath.Join(r.commonDir, "fake", "next"), `{"items":[]}`, 0o644)
+				write(t, filepath.Join(r.commonDir, "refs", "rig", "tasks", "done"), "x", 0o644)
+				w.WriteHeader(500)
+				refused = true
+				close(failed)
+			})
+		}
+		return refused
+	}
+	h.start()
+	<-failed
+	h.state(r, s.url(), Retrying, 10*time.Second)
+	p := h.state(r, s.url(), Delivering, 60*time.Second/speed)
+	if p.LastFailure.IsZero() {
+		t.Error("the failure is forgotten")
+	}
+}
+
+// The gate reads its own repo only: what the record of another names cannot
+// hold it up.
+func TestServeLoginAnOtherReposFolderIsNotRead(t *testing.T) { // off rule, gate
+	t.Parallel()
+	h, s := setup(t)
+	s.mode = "oidc"
+	odd := t.TempDir()
+	if out, err := exec.Command("mkfifo", filepath.Join(odd, ".git")).CombinedOutput(); err != nil {
+		t.Skipf("mkfifo: %v %s", err, out)
+	}
+	// Lets a reader that hangs go, so that the test ends.
+	t.Cleanup(func() {
+		if f, err := os.OpenFile(filepath.Join(odd, ".git"), os.O_RDWR, 0); err == nil {
+			time.Sleep(100 * time.Millisecond)
+			_ = f.Close()
+		}
+	})
+	h.update(func(f *machine.File) error {
+		f.Repos = []machine.Repo{{CommonDir: filepath.Join(odd, "gone.git"), Path: odd, Repo: "github.com/acme/odd", Server: s.url(), Move: "moved"}}
+		return nil
+	})
+	r := h.repo("app", origin("app"))
+	h.start()
+	h.arrives(s, r.event(), 5*time.Second)
+}
+
+func TestServeLoginADeviceLoginIsShownAfterALogout(t *testing.T) { // f-amqx (3)
+	t.Parallel()
+	h, s := setup(t)
+	s.mode = "oidc" // the developer login sends
+	b, err := json.Marshal(login.Credential{Kind: "oidc", Issuer: "https://issuer.invalid", ClientID: "relay",
+		Access: "access-1", Refresh: "refresh-1", Expiry: time.Now().Add(time.Hour)})
+	must(t, err)
+	must(t, secret.File(h.creds).Set(context.Background(), s.url(), string(b)))
+	r := h.repo("app", origin("app"))
+	h.start()
+	h.arrives(s, r.event(), 10*time.Second)
+	h.state(r, s.url(), Delivering, 5*time.Second)
+	must(t, secret.File(h.creds).Delete(context.Background(), s.url()))
+	s.set(func() { s.refuse["access-1"] = true })
+	r.event()
+	p := h.state(r, s.url(), SignInRequired, 10*time.Second)
+	if len(p.Commands) != 1 || !strings.Contains(p.Commands[0], "--device --issuer 'https://issuer.invalid' --client-id 'relay'") {
+		t.Fatalf("commands %q", p.Commands)
 	}
 }

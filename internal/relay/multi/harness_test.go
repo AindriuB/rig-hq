@@ -57,7 +57,7 @@ events)
   total=$(wc -l < "$D/events")
   tail -n +$((skip+1)) "$D/events"
   echo $((total)) > "$CF" || exit 2;;
-next) echo '{"items":[{"task":"t-1","state":"implementing","action":"review","who":"agent","transitions":[]}]}';;
+next) if [ -f "$D/next" ]; then cat "$D/next"; else echo '{"items":[{"task":"t-1","state":"implementing","action":"review","who":"agent","transitions":[]}]}'; fi;;
 task) if [ -f "$D/tasks" ]; then cat "$D/tasks"; else echo '[]'; fi;;
 esac
 exit 0

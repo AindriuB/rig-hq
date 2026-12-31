@@ -2,6 +2,7 @@ package multi
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -23,6 +24,7 @@ import (
 	"github.com/AindriuB/rig-hq/internal/relay/machine"
 	"github.com/AindriuB/rig-hq/internal/relay/oidcdev"
 	"github.com/AindriuB/rig-hq/internal/relay/onboard"
+	"github.com/AindriuB/rig-hq/internal/relay/relayconf"
 	"github.com/AindriuB/rig-hq/internal/relay/secret"
 	"github.com/AindriuB/rig-hq/internal/relay/source"
 	"github.com/AindriuB/rig-hq/internal/relay/state"
@@ -54,6 +56,10 @@ type pair struct {
 	copied  bool // held as a copy, and new-id would not refuse
 	retried bool // woken for that since the last clean cycle
 
+	// store is the recorded store the attempt started with. Only the pair's
+	// goroutine uses it.
+	store machine.Store
+
 	// lockFree tries the lock of the last attempt that found it taken. Only
 	// the pair's goroutine uses it.
 	lockFree func() bool
@@ -63,7 +69,7 @@ type pair struct {
 // held the pair, and asks the worker to read too.
 func (p *pair) sawRead(ctx context.Context, err error) {
 	var held *refusal
-	if err == nil || ctx.Err() != nil || errors.As(err, &held) || errors.Is(err, errOld) {
+	if err == nil || ctx.Err() != nil || errors.As(err, &held) || errors.Is(err, errOld) || errors.Is(err, errChanged) {
 		return
 	}
 	p.mu.Lock()
@@ -144,6 +150,110 @@ var urlLogin = regexp.MustCompile(`://[^\s'"/]*@`)
 func clean(s string) string { return urlLogin.ReplaceAllString(s, "://") }
 
 func quote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
+
+// ConfigFlag is what a printed command needs to read the files that the config
+// file at path stands for: nothing for the default one, or none.
+func ConfigFlag(path string) string {
+	if path == "" {
+		return ""
+	}
+	if d, err := relayconf.DefaultPath(); err == nil && samePath(path, d, filepath.Dir) {
+		return ""
+	}
+	return " --config " + quote(path)
+}
+
+// samePath says whether a and b name one file; of gives the part that has to
+// exist for that to be seen.
+func samePath(a, b string, of func(string) string) bool {
+	return a == b || filepath.Base(a) == filepath.Base(b) && sameDir(of(a), of(b))
+}
+
+// StoreFlags names the store recorded for a server, unless a command with no
+// store flag takes it anyway.
+func StoreFlags(configPath string, store machine.Store) string {
+	if store == (machine.Store{}) || isDefaultStore(configPath, store) {
+		return ""
+	}
+	out := " --store " + store.Kind
+	if store.Kind == "file" {
+		out += " --store-file " + quote(store.File)
+	}
+	return out
+}
+
+// isDefaultStore reads what the config file says of the store, as a command
+// with no flag and no variable does.
+func isDefaultStore(configPath string, store machine.Store) bool {
+	def, err := relayconf.DefaultPath()
+	if configPath == "" {
+		configPath = def
+	}
+	var f struct{ Store, StoreFile string }
+	if b, rerr := os.ReadFile(configPath); rerr == nil {
+		_ = json.Unmarshal(b, &f) // a bad file fails the command with its own words
+	}
+	if f.Store != "file" {
+		return store.Kind == "keychain"
+	}
+	if f.StoreFile == "" && err == nil {
+		f.StoreFile = filepath.Join(filepath.Dir(def), "credentials.json")
+	}
+	return store.Kind == "file" && samePath(store.File, f.StoreFile, filepath.Dir)
+}
+
+// InstallCommand adds the repo at path for server, or gets it a new token.
+// config.json may name another server, or none. Add ConfigFlag to it.
+func InstallCommand(configPath, path, server string, store machine.Store) string {
+	return "rig-relay install --repo " + quote(path) + " --server " + quote(server) + StoreFlags(configPath, store)
+}
+
+// command is cmd, to act on the files this service reads.
+func (s *server) command(cmd string) string { return cmd + ConfigFlag(s.cfg.ConfigPath) }
+
+// deviceKey names what is remembered of one server's device login.
+type deviceKey struct {
+	s      *server
+	server string
+}
+
+// deviceLogins holds the issuer, client id and scopes of the last device login
+// read for a server, which a removed login no longer tells. No token is kept.
+var deviceLogins sync.Map // deviceKey -> login.Credential
+
+// deviceLogin reads how server's developer login was made, or was when last
+// read.
+func (s *server) deviceLogin(ctx context.Context, server string, store machine.Store) (login.Credential, bool) {
+	key := deviceKey{s, server}
+	if store != (machine.Store{}) {
+		if st, err := login.OpenStore(store); err == nil {
+			switch c, err := login.Read(ctx, st, server); {
+			case err != nil:
+			case c.Kind == "oidc" && c.Issuer != "" && c.ClientID != "":
+				deviceLogins.Store(key, login.Credential{Issuer: c.Issuer, ClientID: c.ClientID, Scopes: c.Scopes})
+			default:
+				deviceLogins.Delete(key)
+			}
+		}
+	}
+	v, ok := deviceLogins.Load(key)
+	c, _ := v.(login.Credential)
+	return c, ok
+}
+
+// loginCommand signs in to the pair's server, by the device flow where its
+// login is one, into the store recorded for it.
+func (p *pair) loginCommand(ctx context.Context) string {
+	s := p.w.s
+	how := " --token"
+	if c, ok := s.deviceLogin(ctx, p.server, p.store); ok {
+		how = " --device --issuer " + quote(c.Issuer) + " --client-id " + quote(c.ClientID)
+		for _, scope := range c.Scopes {
+			how += " --scope " + quote(scope)
+		}
+	}
+	return s.command("rig-relay login --server " + quote(p.server) + how + StoreFlags(s.cfg.ConfigPath, p.store))
+}
 
 // ending is how an attempt ended.
 type ending int
@@ -349,7 +459,8 @@ func (p *pair) attempt(ctx context.Context) (how ending) {
 		fail(err)
 		return
 	}
-	signIn := func() string { return "rig-relay login --server " + quote(p.server) }
+	p.store = start.store
+	signIn := func() string { return p.loginCommand(ctx) }
 	if start.store == (machine.Store{}) {
 		p.set(SignInRequired, "not logged in to "+p.server, signIn())
 		return
@@ -363,10 +474,16 @@ func (p *pair) attempt(ctx context.Context) (how ending) {
 	// Step 4: join.
 	account := start.rec.Account
 	renamed := start.rec.Repo != "" && start.rec.Repo != start.key
+	// No record, or one that names no repo: the first join.
+	unnamed := start.rec.Repo == ""
 	s.mu.Lock()
 	lost := s.lost[pairID{common, p.server}]
 	s.mu.Unlock()
-	if account == "" || renamed || lost {
+	// A record with a key and no team is one uninstall renamed: the repo is not
+	// registered under the key, and a stored token may be for the old one. So may
+	// one that no record names: uninstall gives a first record a key and a team.
+	retargeted := !unnamed && (start.rec.Team == "" || account == "")
+	if account == "" || renamed || lost || retargeted || unnamed && strings.HasPrefix(account, "svc:") {
 		done, other, err := s.claimCloneID(common, cloneID, start.key)
 		if err != nil {
 			p.sawRead(ctx, err)
@@ -379,7 +496,7 @@ func (p *pair) attempt(ctx context.Context) (how ending) {
 		}
 		defer done()
 		written, err := p.join(ctx, joining{common: common, cloneID: cloneID, start: start, store: store, dir: dir,
-			gate: gate(read(start.path), start, locked), renamed: renamed, lost: lost, login: signIn()})
+			gate: gate(read(start.path), start, locked), renamed: renamed, lost: lost, unnamed: unnamed || retargeted, login: signIn})
 		if errors.Is(err, errChanged) {
 			return changed
 		}
@@ -387,11 +504,12 @@ func (p *pair) attempt(ctx context.Context) (how ending) {
 			return
 		}
 		start.rec, start.exists, account = written, true, written.Account
-	} else if start.rec.Repo == "" {
-		// A record with a login and no key keeps its token; the key is noted, so
+	} else if unnamed {
+		// A record with the developer login and no key: the key is noted, so
 		// that a later rename is seen.
 		written, err := p.write(common, start, func(r *machine.Repo) { r.Repo = start.key })
 		if err != nil {
+			p.sawRead(ctx, err)
 			return p.stopped(ctx, err, account, start.path)
 		}
 		start.rec = written
@@ -401,6 +519,8 @@ func (p *pair) attempt(ctx context.Context) (how ending) {
 	// read. The developer login is shared and stays.
 	if account != p.server {
 		s.drop(ctx, p.server, account)
+	} else {
+		s.deviceLogin(ctx, p.server, p.store) // for a login command after a logout
 	}
 
 	// Step 5: the loop.
@@ -420,7 +540,7 @@ func (p *pair) attempt(ctx context.Context) (how ending) {
 		return
 	}
 	loop.Shared = p.w.shared
-	watch := &observed{p: p, dir: dir}
+	watch := &observed{p: p, dir: dir, every: max(s.cfg.CheckEvery, checkResend)}
 	lctx, stop := context.WithCancel(ctx)
 	defer stop()
 	watch.stop = stop
@@ -447,6 +567,7 @@ func (p *pair) attempt(ctx context.Context) (how ending) {
 	if s.cfg.Tune != nil {
 		s.cfg.Tune(loop)
 	}
+	watch.clock = clockOf(loop)
 	p.setRunning(true)
 	code := loop.Run(lctx)
 	p.setRunning(false)
@@ -505,11 +626,11 @@ func (p *pair) stopped(ctx context.Context, err error, account, path string) end
 			p.set(Retrying, text)
 			break
 		}
-		command := "rig-relay login --server " + quote(p.server)
 		if strings.HasPrefix(account, "svc:") {
-			command = "rig-relay install --repo " + quote(path)
+			p.set(SignInRequired, text, p.w.s.command(InstallCommand(p.w.s.cfg.ConfigPath, path, p.server, p.store)))
+			break
 		}
-		p.set(SignInRequired, text, command)
+		p.set(SignInRequired, text, p.loginCommand(ctx))
 	case ce.Class == client.Forbidden:
 		p.set(Retrying, "the server refused access to this repo: "+text)
 	default:
@@ -545,12 +666,13 @@ func (p *pair) failed(dir *state.Dir) {
 
 // joining is what the join of one attempt uses.
 type joining struct {
-	common, cloneID, login string
+	common, cloneID        string
+	login                  func() string // the command that signs in
 	start                  basis
 	store                  secret.Store
 	dir                    *state.Dir
 	gate                   func(context.Context) (string, error)
-	renamed, lost          bool
+	renamed, lost, unnamed bool
 }
 
 // claimCloneID marks the folder common as joining the repo key, or gives the
@@ -594,7 +716,7 @@ func (p *pair) holdCopy(ctx context.Context, common, path, id, other string) {
 		p.set(Held, reason+refusedText+why)
 		return
 	}
-	p.set(Held, reason, "rig-relay new-id --repo "+quote(path))
+	p.set(Held, reason, s.command("rig-relay new-id --repo "+quote(path)))
 }
 
 const refusedText = "; rig-relay new-id would refuse: "
@@ -614,7 +736,7 @@ func (p *pair) join(ctx context.Context, j joining) (machine.Repo, error) {
 		// No Account: the entry is this clone id's, not the one the record names,
 		// which may be another folder's.
 		Repo: j.start.key, CloneID: j.cloneID, Store: j.store,
-		NewToken: j.renamed || j.lost,
+		NewToken: j.renamed || j.lost, NamedOnly: j.unnamed,
 		// The team the gate compares with.
 		Team:        func(string, onboard.Me) (string, error) { return j.start.team, nil },
 		BeforeToken: func(context.Context) error { asked = true; return nil },
@@ -646,7 +768,7 @@ func (p *pair) join(ctx context.Context, j joining) (machine.Repo, error) {
 	case res.Status == join.SignIn:
 		s.drop(ctx, p.server, p.server)
 		p.failed(j.dir)
-		p.set(SignInRequired, "the server needs a new sign-in", j.login)
+		p.set(SignInRequired, "the server needs a new sign-in", j.login())
 	case res.Status == join.NoAccess:
 		p.failed(j.dir)
 		p.set(Retrying, "the server gives this login no access to the repo")
@@ -660,6 +782,7 @@ func (p *pair) join(ctx context.Context, j joining) (machine.Repo, error) {
 			r.Repo, r.Path, r.Team, r.Account = j.start.key, j.start.path, res.Team, res.Account
 		})
 		if err != nil {
+			p.sawRead(ctx, err) // a repair of machine.json then starts the pair
 			p.set(Retrying, err.Error())
 			return machine.Repo{}, err
 		}
@@ -719,11 +842,33 @@ type observed struct {
 
 	committed, postFailed, posted bool
 	refused                       error
+
+	// A failed check or head send is sent again within every, unless there is
+	// nothing left to send. failedAt is when the last one failed, by clock; 0
+	// after a batch, which is tried until it is taken.
+	every, failedAt time.Duration
+	clock           func() time.Duration
+}
+
+// checkResend is how often the loop sends a kept check or head again.
+const checkResend = 30 * time.Second
+
+// clockOf is the time as the loop counts it, from an arbitrary start.
+func clockOf(l *relay.Loop) func() time.Duration {
+	if l.Clock != nil {
+		return func() time.Duration { _, mono := l.Clock(); return mono }
+	}
+	start := time.Now()
+	return func() time.Duration { return time.Since(start) }
 }
 
 // waiting is called between cycles: after one with no failure, the pair is
 // delivering.
 func (o *observed) waiting() {
+	// Past the time it would have been sent again, with some to spare.
+	if o.failedAt != 0 && o.clock()-o.failedAt > o.every+o.every/3 {
+		o.postFailed, o.failedAt = false, 0
+	}
 	if !o.committed || o.postFailed {
 		return
 	}
@@ -763,7 +908,10 @@ type observedPoster struct {
 
 func (s observedPoster) Post(ctx context.Context, src client.Source, items []client.Item) (client.Result, error) {
 	res, err := s.Poster.Post(ctx, src, items)
-	s.o.postFailed = err != nil
+	s.o.postFailed, s.o.failedAt = err != nil, 0
+	if err != nil && len(items) == 0 && s.o.clock != nil {
+		s.o.failedAt = max(s.o.clock(), 1)
+	}
 	if err == nil {
 		s.o.posted = true
 		return res, nil

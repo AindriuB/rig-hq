@@ -22,6 +22,9 @@ type Rule struct {
 	Match  string `json:"match"`
 	Server string `json:"server,omitempty"`
 	Team   string `json:"team,omitempty"`
+	// CommonDirs are the git directories that install wrote an exact rule for: it
+	// sends no other folder that is off everywhere. A rule of allow has none.
+	CommonDirs []string `json:"commonDirs,omitempty"`
 }
 
 // Remote is one git remote: the keys of its URLs, and whether any URL has none.
@@ -40,6 +43,9 @@ const (
 	Unusable  Why = "unusable remote"
 	TurnedOff Why = "turned off"
 	NoRule    Why = "no rule"
+	// OffElsewhere holds a repo that was turned off from a server that only a
+	// rule for its owner, or one install wrote for another folder, gives it.
+	OffElsewhere Why = "turned off elsewhere"
 )
 
 // Decision says whether a repo may be sent to one server.
@@ -67,6 +73,8 @@ func (d Decision) Reason() string {
 		return "the repo is turned off for this server"
 	case NoRule:
 		return fmt.Sprintf("remote %q: no allow rule for %q", d.Remote, d.Key)
+	case OffElsewhere:
+		return fmt.Sprintf("the repo was turned off, so a rule for an owner or for another clone does not send %q here; rig-relay allow for exactly this repo, or install --repo, does", d.Key)
 	}
 	return ""
 }
@@ -77,7 +85,8 @@ type Allowance struct {
 	Teams  map[string]string
 }
 
-// Pattern is a parsed rule match: host/owner/…/name or host/owner/…/*.
+// Pattern is a parsed rule match: host/name, host/owner/…/name or
+// host/owner/…/*.
 type Pattern struct {
 	host  string
 	path  []string
@@ -93,8 +102,8 @@ func ParsePattern(s string) (Pattern, error) {
 		return bad("it holds a control character")
 	}
 	parts := strings.Split(s, "/")
-	if len(parts) < 3 {
-		return bad("want host/owner/name or host/owner/*")
+	if len(parts) < 2 || len(parts) == 2 && parts[1] == "*" {
+		return bad("want host/owner/name, host/name or host/owner/*")
 	}
 	if strings.ContainsAny(parts[0], "*:@ ") {
 		return bad("the first part must be a host name")
@@ -171,6 +180,7 @@ func (f File) Decide(commonDir, server string, remotes []Remote) (Decision, erro
 	}
 	var allows, denies []Pattern
 	var ruleTeams []string // of allows
+	var ruleDirs [][]string
 	for _, r := range f.Rules {
 		p, err := ParsePattern(r.Match)
 		if err != nil {
@@ -180,7 +190,7 @@ func (f File) Decide(commonDir, server string, remotes []Remote) (Decision, erro
 		case r.Action == ActionDeny:
 			denies = append(denies, p)
 		case r.Server == server:
-			allows, ruleTeams = append(allows, p), append(ruleTeams, r.Team)
+			allows, ruleTeams, ruleDirs = append(allows, p), append(ruleTeams, r.Team), append(ruleDirs, r.CommonDirs)
 		}
 	}
 	for _, r := range remotes {
@@ -197,7 +207,7 @@ func (f File) Decide(commonDir, server string, remotes []Remote) (Decision, erro
 	}
 	recordTeam := ""
 	for _, rec := range f.Repos {
-		if rec.Server != server || filepath.Clean(rec.CommonDir) != filepath.Clean(commonDir) {
+		if filepath.Clean(rec.CommonDir) != filepath.Clean(commonDir) || rec.Server != server {
 			continue
 		}
 		if !rec.On {
@@ -205,10 +215,14 @@ func (f File) Decide(commonDir, server string, remotes []Remote) (Decision, erro
 		}
 		recordTeam = rec.Team
 	}
+	// A repo that is off everywhere goes to a new server only when a rule names
+	// it: for each key that a rule can name, and for one at least. A rule that
+	// install wrote names only its folders.
+	named, exactly := f.Off(commonDir), false
 	teams := map[string]string{}
 	for _, r := range remotes {
 		for _, key := range r.Keys {
-			covered, exact, owner := false, "", "" // the first rule of each kind
+			covered, isExact, exact, owner := false, false, "", "" // the first rule of each kind
 			for i, p := range allows {
 				if !p.allows(key) {
 					continue
@@ -217,16 +231,53 @@ func (f File) Decide(commonDir, server string, remotes []Remote) (Decision, erro
 				if p.owner {
 					owner = cmp.Or(owner, ruleTeams[i])
 				} else {
+					isExact = isExact || len(ruleDirs[i]) == 0 || hasDir(ruleDirs[i], commonDir)
 					exact = cmp.Or(exact, ruleTeams[i])
 				}
 			}
 			if !covered {
 				return Decision{Why: NoRule, Remote: r.Name, Key: key}, nil
 			}
+			exactly = exactly || isExact
+			if named && !isExact && Commands(key, "", "") != nil {
+				return Decision{Why: OffElsewhere, Remote: r.Name, Key: key}, nil
+			}
 			teams[key] = cmp.Or(recordTeam, exact, owner)
 		}
 	}
+	if named && !exactly {
+		return Decision{Why: OffElsewhere, Remote: remotes[0].Name, Key: remotes[0].Keys[0]}, nil
+	}
 	return Decision{Allowed: true, Teams: teams}, nil
+}
+
+func hasDir(dirs []string, dir string) bool {
+	return slices.ContainsFunc(dirs, func(d string) bool { return filepath.Clean(d) == filepath.Clean(dir) })
+}
+
+// Off says whether the folder has an off record and none that is on.
+func (f File) Off(commonDir string) bool {
+	off := false
+	for _, rec := range f.Repos {
+		if filepath.Clean(rec.CommonDir) != filepath.Clean(commonDir) {
+			continue
+		}
+		if rec.On {
+			return false
+		}
+		off = true
+	}
+	return off
+}
+
+// RuleTeam is the team that the rules alone give key at server, or "".
+func (f File) RuleTeam(server, key string) string {
+	f.Repos = nil
+	d, err := f.Decide("", server, []Remote{{Keys: []string{key}}})
+	if err != nil {
+		return ""
+	}
+	return d.Teams[key]
 }
 
 // Servers lists every server that allows the repo, in the order of the rules.
@@ -253,20 +304,14 @@ func (f File) Servers(commonDir string, remotes []Remote) ([]Allowance, error) {
 }
 
 // Allow adds the rule once; adding it again sets its team. A rule for exactly
-// one repo also turns that repo on again for the server.
+// one repo also turns that repo on again for the server, and then counts for
+// every folder of the repo.
 func (f *File) Allow(match, server, team string) error {
-	p, err := ParsePattern(match)
+	p, i, err := f.allowRule(match, server, team)
 	if err != nil {
 		return err
 	}
-	if server == "" || team == "" {
-		return errors.New("an allow rule needs a server and a team")
-	}
-	if i := f.find(ActionAllow, p, server); i >= 0 {
-		f.Rules[i].Team = team
-	} else {
-		f.Rules = append(f.Rules, Rule{Action: ActionAllow, Match: p.String(), Server: server, Team: team})
-	}
+	f.Rules[i].CommonDirs = nil
 	if p.owner {
 		return nil
 	}
@@ -276,6 +321,42 @@ func (f *File) Allow(match, server, team string) error {
 		}
 	}
 	return nil
+}
+
+// AllowFolder adds the rule for exactly one repo as install does, for the folder
+// commonDir. It changes no record, and does not narrow a rule that Allow wrote.
+func (f *File) AllowFolder(match, server, team, commonDir string) error {
+	if p, err := ParsePattern(match); err == nil && p.owner {
+		return fmt.Errorf("%q is not one repo", match)
+	}
+	n := len(f.Rules)
+	_, i, err := f.allowRule(match, server, team)
+	if err != nil {
+		return err
+	}
+	r := &f.Rules[i]
+	if added := i == n; added || len(r.CommonDirs) > 0 && !hasDir(r.CommonDirs, commonDir) {
+		r.CommonDirs = append(r.CommonDirs, filepath.Clean(commonDir))
+	}
+	return nil
+}
+
+// allowRule finds or adds the allow rule, sets its team and gives its index.
+func (f *File) allowRule(match, server, team string) (Pattern, int, error) {
+	p, err := ParsePattern(match)
+	if err != nil {
+		return p, 0, err
+	}
+	if server == "" || team == "" {
+		return p, 0, errors.New("an allow rule needs a server and a team")
+	}
+	i := f.find(ActionAllow, p, server)
+	if i < 0 {
+		i = len(f.Rules)
+		f.Rules = append(f.Rules, Rule{Action: ActionAllow, Match: p.String(), Server: server})
+	}
+	f.Rules[i].Team = team
+	return p, i, nil
 }
 
 // Deny adds a deny rule once.

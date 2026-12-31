@@ -1,6 +1,7 @@
 package multi
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -93,14 +94,6 @@ func (w *worker) servers(own string) []string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return append(slices.Collect(maps.Keys(w.pairs)), own)
-}
-
-func (w *worker) kickPairs() {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	for _, p := range w.pairs {
-		p.wake()
-	}
 }
 
 func (w *worker) run(ctx context.Context) {
@@ -286,6 +279,20 @@ func (w *worker) evaluate(ctx context.Context) {
 				servers = append(servers, a.Server)
 			}
 		}
+		// A server that a repo turned off would go to is shown as held.
+		for _, r := range v.file.Rules {
+			if r.Action != machine.ActionAllow || slices.Contains(servers, r.Server) {
+				continue
+			}
+			d, err := v.file.Decide(v.common, r.Server, v.remotes)
+			if err != nil {
+				w.unreadable(ctx, v, records, err)
+				return
+			}
+			if d.Why == machine.OffElsewhere {
+				servers = append(servers, r.Server)
+			}
+		}
 	}
 	var static []Pair
 	run := map[string]string{} // server -> what a change of restarts the loop
@@ -297,16 +304,27 @@ func (w *worker) evaluate(ctx context.Context) {
 			return
 		}
 		entry := Pair{CommonDir: v.common, Path: v.path, Repo: rec.Repo, Server: server, Team: rec.Team}
+		install := func() string {
+			return InstallCommand(w.s.cfg.ConfigPath, v.path, server, v.file.Stores[server])
+		}
 		switch {
 		case has && rec.Move == "old":
 			entry.State, entry.Reason = Old, "its old service still sends it"
 		case d.Why == machine.TurnedOff:
 			entry.State, entry.Reason = Off, d.Reason()
-			if c := machine.Commands(rec.Repo, server, rec.Team); c != nil {
+			// Without a key or a team, install finds both.
+			team := cmp.Or(rec.Team, v.file.RuleTeam(server, rec.Repo))
+			// allow turns on a record of the key of now only.
+			if c := machine.Commands(rec.Repo, server, team); c != nil && team != "" && rec.Repo == keyNow(rec, v.remotes) {
 				entry.Commands = c[:1]
+			} else {
+				entry.Commands = []string{install()}
 			}
 		case !d.Allowed:
 			held(&entry, v.file, d)
+			if d.Why == machine.OffElsewhere {
+				entry.Commands = append(entry.Commands, install())
+			}
 		default:
 			run[server] = signature(basisOf(w.s.cfg.MachinePath, v.file, v.common, server, v.path, v.remotes, temporary))
 			continue
@@ -334,12 +352,37 @@ func (w *worker) evaluate(ctx context.Context) {
 		held(&entry, v.file, d)
 		static = append(static, entry)
 	}
+	for _, p := range static {
+		for i := range p.Commands {
+			p.Commands[i] = w.s.command(p.Commands[i])
+		}
+	}
 	w.apply(ctx, v, static, run)
+}
+
+// keyNow is the key the repo is sent under, by the remote basisOf takes.
+func keyNow(rec machine.Repo, remotes []machine.Remote) string {
+	name := cmp.Or(redacted(rec.Remote), "origin")
+	i := slices.IndexFunc(remotes, func(r machine.Remote) bool { return r.Name == name })
+	if i < 0 && rec.Remote == "" && len(remotes) == 1 {
+		i = 0
+	}
+	if i < 0 || len(remotes[i].Keys) == 0 {
+		return ""
+	}
+	return remotes[i].Keys[0]
 }
 
 // held fills the entry of a held repo, with the commands that would settle it.
 func held(entry *Pair, f machine.File, d machine.Decision) {
 	entry.State, entry.Reason = Held, clean(d.Reason())
+	if d.Why == machine.OffElsewhere {
+		entry.Repo, entry.Team = d.Key, f.RuleTeam(entry.Server, d.Key)
+		if c := machine.Commands(d.Key, entry.Server, entry.Team); c != nil {
+			entry.Commands = c[:1] // not deny, which would turn it off everywhere
+		}
+		return
+	}
 	if d.Why != machine.NoRule {
 		return
 	}
@@ -372,23 +415,47 @@ func (w *worker) idle() bool {
 	return len(w.pairs) == 0
 }
 
-// unreadable keeps the pairs there are: each asks its gate before it sends.
-// Repos with records get a pair, which reports what is wrong.
+// unreadable keeps the pairs there are, running or not: each asks its gate
+// before it sends. Repos with records get a pair, which reports what is wrong.
 func (w *worker) unreadable(ctx context.Context, v view, records []string, err error) {
 	w.failed = true
-	none := w.idle()
-	if len(records) > 0 {
-		run := map[string]string{}
-		for _, server := range records {
-			run[server] = ""
+	run := map[string]string{}
+	for _, server := range records {
+		run[server] = ""
+	}
+	w.mu.Lock()
+	for server := range w.pairs {
+		run[server] = ""
+	}
+	was, evaluated := slices.Clone(w.static), w.evaluated
+	w.mu.Unlock()
+	// Just started: the run before knew of pairs that have no record.
+	if !evaluated {
+		was = w.lastSeen(v.common, clean(reasonOf(err)))
+	}
+	static := slices.DeleteFunc(was, func(p Pair) bool {
+		_, runs := run[p.Server]
+		return p.Server == "" || runs
+	})
+	if len(run)+len(static) == 0 {
+		static = []Pair{{CommonDir: v.common, Path: v.path, State: Retrying, Reason: clean(reasonOf(err))}}
+	}
+	w.apply(ctx, v, static, run)
+}
+
+// lastSeen is the pairs the last status file has for common, not yet read again.
+func (w *worker) lastSeen(common, reason string) (out []Pair) {
+	last, err := ReadStatus(StatusPath(w.s.cfg.MachinePath))
+	if err != nil {
+		return nil // the supervisor reports it
+	}
+	for _, p := range last.Pairs {
+		if p.CommonDir == common {
+			p.State, p.Reason, p.Commands = Retrying, reason, nil
+			out = append(out, p)
 		}
-		w.apply(ctx, v, nil, run)
-		return
 	}
-	if !none {
-		return
-	}
-	w.apply(ctx, v, []Pair{{CommonDir: v.common, Path: v.path, State: Retrying, Reason: clean(reasonOf(err))}}, nil)
+	return out
 }
 
 func reasonOf(err error) string {
