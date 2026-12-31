@@ -671,9 +671,9 @@ func TestMachineCmdLeftoverACopyOfTheSavedClone(t *testing.T) { // rows 29, 29b
 		held   string
 		w      want
 	}{
-		"z off, the entry holds it":                {true, "old-id", want{revokes: []string{"A old-id svc-old-id"}}},
-		"z off, the entry holds it, no server":     {false, "old-id", want{revokes: []string{"A old-id svc-old-id"}}},
-		"z off, the entry holds another":           {true, "b-id", want{revokes: []string{"A b-id svc-b-id"}, printed: true, kept: true}},
+		"z off, the entry holds it":                 {true, "old-id", want{revokes: []string{"A old-id svc-old-id"}}},
+		"z off, the entry holds it, no server":      {false, "old-id", want{revokes: []string{"A old-id svc-old-id"}}},
+		"z off, the entry holds another":            {true, "b-id", want{revokes: []string{"A b-id svc-b-id"}, printed: true, kept: true}},
 		"z off, the entry holds another, no server": {false, "b-id", want{revokes: []string{"A b-id svc-b-id"}, printed: true, kept: true}},
 	} {
 		t.Run(name, func(t *testing.T) {
