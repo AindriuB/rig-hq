@@ -338,7 +338,12 @@ func TestMachineCmdTypedPathLetterCaseTellsApart(t *testing.T) { // AC2, rows 10
 	rows := map[string]bool{"row 10, a disk that tells apart": false}
 	// Row 11 has one name gone and the other there, which only such a disk holds.
 	// internal/relay/install covers its rule on every disk.
-	if install.DiskCase(t.TempDir()) == install.CaseKept {
+	probe := t.TempDir()
+	// The disk can be told apart only by an entry with a letter in it.
+	if err := os.WriteFile(filepath.Join(probe, "a"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if install.DiskCase(probe) == install.CaseKept {
 		rows["row 11, the other is there"] = true
 	}
 	for name, there := range rows {
