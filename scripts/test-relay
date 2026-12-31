@@ -54,7 +54,8 @@ dir=$(go list -f '{{.Dir}}' "$pkg") || die 'listing failed'
 	cat "$tmp/list.out"
 	die 'listing failed'
 }
-grep -E '^Test[^ ]*$' "$tmp/list.out" >"$tmp/list"
+# By name: in source order one group is much slower than the others.
+grep -E '^Test[^ ]*$' "$tmp/list.out" | LC_ALL=C sort >"$tmp/list"
 [ -s "$tmp/list" ] || die "no tests in $pkg"
 
 awk -v tmp="$tmp" '{ g = (NR - 1) % 4 + 1; f = tmp "/names." g; print >f }' "$tmp/list"
