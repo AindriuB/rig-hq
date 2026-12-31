@@ -1756,7 +1756,10 @@ func uninstallRepo(ctx context.Context, c common, repo string, getenv func(strin
 	aimed := func(account string) bool {
 		return slices.ContainsFunc(targets, func(t target) bool { return t.account == account })
 	}
-	aim := func(server, cid, account string) {
+	aim := func(server, account string) {
+		// The entry's own clone id, which a record may keep after the folder has
+		// another.
+		cid, _, _ := strings.Cut(strings.TrimPrefix(account, "svc:"), "@")
 		// A copy that is there goes on using it.
 		if !aimed(account) && !stillNamed(account, own) {
 			targets = append(targets, target{server, cid, account})
@@ -1779,14 +1782,14 @@ func uninstallRepo(ctx context.Context, c common, repo string, getenv func(strin
 					account = r.Account
 				}
 			}
-			aim(server, id.cloneID, account)
+			aim(server, account)
 		}
 	}
 	for _, r := range slices.Concat(records, gone) {
 		if a := tokenAccount(r); a != "" && !moved(r) {
 			cid, _, _ := strings.Cut(strings.TrimPrefix(a, "svc:"), "@")
 			cids = append(cids, cid)
-			aim(r.Server, cid, a)
+			aim(r.Server, a)
 		}
 	}
 	for cid, r := range saved.Clones {
@@ -1796,11 +1799,18 @@ func uninstallRepo(ctx context.Context, c common, repo string, getenv func(strin
 	}
 	slices.Sort(cids)
 	cids = slices.Compact(cids)
+	// theirs are the clones saved at a path where another clone, still there,
+	// has that id, as the original of a copy: the saved id is that folder's.
+	theirs := map[string]bool{}
+	for _, cid := range cids {
+		z := identify(ctx, saved.Clones[cid].Path)
+		theirs[cid] = z.cloneID == cid && z.common != gitDir
+	}
 	// mine says whether the saved clone cid is of this folder. One that a record
 	// names and config.json has elsewhere is another folder's.
 	mine := func(cid string) bool {
 		r := saved.Clones[cid]
-		return cid == id.cloneID || r.Path == "" || atRepo(r)
+		return !theirs[cid] && (cid == id.cloneID || r.Path == "" || atRepo(r))
 	}
 	// pending are the saved ids still to be dealt with, by clone. A live repo's
 	// login is never asked for, printed or cleared.
@@ -1808,8 +1818,8 @@ func uninstallRepo(ctx context.Context, c common, repo string, getenv func(strin
 	for _, cid := range cids {
 		r := saved.Clones[cid]
 		if atRepo(r) || r.ServiceTokenID != "" && mine(cid) {
-			aim(home, cid, svcAccount(home, cid))
-			aim(primary, cid, svcAccount(primary, cid))
+			aim(home, svcAccount(home, cid))
+			aim(primary, svcAccount(primary, cid))
 		}
 		if r.ServiceTokenID != "" && !held(cid, r) {
 			pending[cid] = r.ServiceTokenID
@@ -1910,9 +1920,11 @@ func uninstallRepo(ctx context.Context, c common, repo string, getenv func(strin
 		default:
 			present[account] = true
 			// This entry deals with the saved id if it holds it. With a saved
-			// server, the entry at home replaced it, whatever it holds.
+			// server, the entry at home replaced it, whatever it holds, unless
+			// the id is another folder's.
 			cid := ""
-			if rec := pending[tg.cid]; rec != "" && (saved.Server == "" && k.ID == rec || saved.Server != "" && account == svcAccount(home, tg.cid)) {
+			if rec := pending[tg.cid]; rec != "" && (saved.Server == "" && k.ID == rec ||
+				saved.Server != "" && account == svcAccount(home, tg.cid) && (k.ID == rec || !theirs[tg.cid])) {
 				cid = tg.cid
 				delete(pending, cid)
 			}
@@ -1937,7 +1949,7 @@ func uninstallRepo(ctx context.Context, c common, repo string, getenv func(strin
 	for _, cid := range slices.Sorted(maps.Keys(pending)) {
 		rec, account := pending[cid], svcAccount(home, cid)
 		switch {
-		case !mine(cid) && !aimed(account): // another folder's, as information
+		case theirs[cid] || !mine(cid) && !aimed(account): // another folder's, as information
 			fmt.Fprintf(stderr, "a service token %s may still be live (clone %s); revoke it with: %s\n", rec, cid, again(saved.Clones[cid].Path))
 		case !aimed(account): // home is a live repo's login, which holds another
 			fmt.Fprintf(stderr, "the service token %s may be live; revoke it with: rig-hq admin token revoke %s\n", rec, rec)
