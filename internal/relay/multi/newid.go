@@ -1,13 +1,15 @@
 package multi
 
-// A copied folder (cp -R) has the clone id of its original, and the server ends
-// the token of the same repo and clone id at each new one. Such a folder is held
-// until NewID gives it an id of its own; serve never changes one.
+// A copied or moved folder has the clone id of its original, and the server
+// ends the token of the same repo and clone id at each new one. state.Rule holds
+// such a folder until NewID gives it an id of its own.
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -21,44 +23,6 @@ import (
 )
 
 const lockHeld = "a relay holds a lock of this folder; stop it first"
-
-// clashWith is the folder, not common, whose clone id or login entry common
-// would join key with, or "". joining are the folders that join now.
-func clashWith(f machine.File, joining []string, common, id, key string) string {
-	mine, err := os.Stat(common)
-	if err != nil {
-		return ""
-	}
-	another := func(other string) (there, is bool) {
-		theirs, err := os.Stat(other)
-		if errors.Is(err, os.ErrNotExist) {
-			return false, filepath.Clean(other) != filepath.Clean(common)
-		}
-		return err == nil, err != nil || !os.SameFile(mine, theirs)
-	}
-	has := func(other string) bool {
-		got, err := state.NewReader(other, "").CloneID()
-		return err == nil && got == id
-	}
-	for _, other := range joining {
-		if there, is := another(other); there && is && has(other) {
-			return other
-		}
-	}
-	for _, r := range f.Repos {
-		there, is := another(r.CommonDir)
-		if !is {
-			continue
-		}
-		named := r.Account == "svc:"+id+"@"+r.Server
-		// A folder that is gone, whose record has this key, is where common
-		// was before a move.
-		if there && has(r.CommonDir) || named && (there || r.Repo != key) {
-			return r.CommonDir
-		}
-	}
-	return ""
-}
 
 // folderOf is the folder a person knows the git directory by.
 func folderOf(common string) string {
@@ -87,39 +51,14 @@ func movedByHand(f machine.File, common string) string {
 	return ""
 }
 
-// chosenByOldRelay says why an old relay may still use id in common, or "": it
-// finds the remote it was told to send in config.json by the clone id.
-func chosenByOldRelay(ctx context.Context, configPath, common, id string) (string, error) {
-	if configPath == "" {
-		return "", nil
-	}
-	saved, err := relayconf.ReadSaved(configPath, "")
-	if err != nil {
-		return "", err
-	}
-	entry := saved.Clones[id]
-	if entry.Remote == "" || entry.Path == "" {
-		return "", nil
-	}
-	if _, err := os.Stat(entry.Path); errors.Is(err, os.ErrNotExist) {
-		return "", nil
-	}
-	theirs, err := source.Runner{Repo: entry.Path}.CommonDir(ctx)
-	if err != nil {
-		return "", fmt.Errorf("read %s, which %s names: %w", entry.Path, configPath, err)
-	}
-	if !sameDir(theirs, common) {
-		return "", nil
-	}
-	return fmt.Sprintf("%s names remote %q for this id, which an old relay of this folder may still use; remove it once no old relay does",
-		configPath, redacted(entry.Remote)), nil
-}
-
 // lockServers takes the lock of every server directory in common that is not
 // skipped. A nil release means another process holds one.
 func lockServers(common string, skip []string) (release func(), err error) {
 	root := filepath.Join(common, "rig-relay")
 	entries, err := os.ReadDir(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return func() {}, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -158,9 +97,9 @@ func lockServers(common string, skip []string) (release func(), err error) {
 	return release, nil
 }
 
-// refused says why NewID would refuse a folder that clashes, or "". skip are
+// refused says why NewID would refuse a folder that is held, or "". skip are
 // the servers whose pairs run here.
-func refused(ctx context.Context, f machine.File, configPath, common, id string, skip []string) string {
+func refused(f machine.File, common string, skip []string) string {
 	if why := movedByHand(f, common); why != "" {
 		return why
 	}
@@ -172,21 +111,53 @@ func refused(ctx context.Context, f machine.File, configPath, common, id string,
 		return lockHeld
 	}
 	release()
-	why, err := chosenByOldRelay(ctx, configPath, common, id)
-	if err != nil {
-		return err.Error()
-	}
-	return why
+	return ""
 }
 
-// NewID gives the clone at repo an id of its own, if it clashes with another
-// folder and nothing may still use the id it has. It makes no request, keeps
-// the cursors and writes no login entry, machine.json or config.json. It
-// returns the folder.
-func NewID(ctx context.Context, machinePath, configPath, repo string) (NewIDResult, error) {
-	folder, err := newID(ctx, machinePath, configPath, repo)
-	return NewIDResult{Folder: folder}, err
+const refusedText = "; rig-relay new-id would refuse: "
+
+// claimedFolder is how the holder of an id is named beside the folder at path.
+func claimedFolder(holder, path string) string {
+	if folder := folderOf(holder); !samePath(folder, path, filepath.Dir) {
+		return folder
+	}
+	return holder
 }
+
+// HeldClone says why the folder at path, with the git directory common, is held
+// by v, and the command that ends it: "" if new-id would refuse.
+func HeldClone(machinePath, configPath, path, common string, v state.Verdict, skip []string) (reason, command string) {
+	switch {
+	case v.Holder != "":
+		reason = fmt.Sprintf("%s has the relay clone id or the login entry of %s, as a copied or moved folder does", path, claimedFolder(v.Holder, path))
+	default:
+		reason = fmt.Sprintf("%s has a relay claim that is damaged, or that a rig-relay new-id did not finish", path)
+	}
+	f, err := machine.Load(machinePath)
+	why := ""
+	if err != nil {
+		why = err.Error()
+	} else {
+		why = refused(f, common, skip)
+	}
+	if why != "" {
+		return reason + refusedText + why, ""
+	}
+	return reason, "rig-relay new-id --repo " + quote(path) + ConfigFlag(configPath)
+}
+
+// Places is where the folders are listed that the clone rule looks at.
+func Places(home, machinePath, configPath string, skipped func(dir string, err error)) state.Places {
+	return state.Places{
+		Home: home, MachinePath: machinePath, ConfigPath: configPath, Skipped: skipped,
+		CommonDir: func(ctx context.Context, path string) (string, error) {
+			return source.Runner{Repo: path}.CommonDir(ctx)
+		},
+	}
+}
+
+// afterNewIDWrite stands for a kill after the nth write of NewID; tests set it.
+var afterNewIDWrite = func(int) error { return nil }
 
 // NewIDResult is what NewID did.
 type NewIDResult struct {
@@ -194,52 +165,196 @@ type NewIDResult struct {
 	Notes      []string // what it carried, and what to run next
 }
 
-func newID(ctx context.Context, machinePath, configPath, repo string) (string, error) {
+// carried is what the new id takes over from the claimed folder.
+type carried struct {
+	remote string
+	found  bool                    // a record of the original
+	off    map[string]machine.Repo // by server, the original's record
+	on     []string                // servers that get a record for the remote
+}
+
+func carry(ctx context.Context, f machine.File, saved relayconf.Saved, p state.Places, common, id, holder string) carried {
+	c := carried{off: map[string]machine.Repo{}}
+	old := map[string]machine.Repo{} // the last record of each server counts
+	for _, r := range f.Repos {
+		if holder != "" && !state.SameDir(r.CommonDir, common) && state.SameDir(r.CommonDir, holder) {
+			old[r.Server] = r
+		}
+	}
+	c.found = len(old) > 0
+	servers := slices.Sorted(maps.Keys(old))
+	if entry := saved.Clones[id]; entry.Remote != "" && entry.Path != "" {
+		if dir, err := p.CommonDir(ctx, entry.Path); err == nil && state.SameDir(dir, common) {
+			c.remote = entry.Remote
+		}
+	}
+	for _, s := range servers {
+		c.remote = cmp.Or(c.remote, old[s].Remote)
+		if !old[s].On {
+			c.off[s] = old[s]
+		}
+	}
+	c.remote = cmp.Or(c.remote, saved.Clones[id].Remote)
+	offHere := slices.ContainsFunc(f.Repos, func(r machine.Repo) bool { return !r.On && state.SameDir(r.CommonDir, common) })
+	if c.remote == "" {
+		// An off record holds the folder from each server with no record of its
+		// own, so those the original is on at get one.
+		if len(c.off) > 0 && !offHere {
+			c.on = slices.DeleteFunc(servers, func(s string) bool { return !old[s].On })
+		}
+		return c
+	}
+	for _, r := range f.Rules {
+		if r.Action == machine.ActionAllow && !slices.Contains(servers, r.Server) {
+			servers = append(servers, r.Server)
+		}
+	}
+	// Off at one server with a chosen remote is off at all of them.
+	if len(c.off) > 0 {
+		for _, s := range servers {
+			if _, ok := c.off[s]; !ok {
+				c.off[s] = old[s]
+			}
+		}
+		return c
+	}
+	if !offHere {
+		c.on = servers
+	}
+	return c
+}
+
+// apply writes c into the records of common, which then name no login.
+func (c carried) apply(f *machine.File, common, folder string) {
+	has := map[string]bool{}
+	for i := range f.Repos {
+		r := &f.Repos[i]
+		if !state.SameDir(r.CommonDir, common) {
+			continue
+		}
+		has[r.Server] = true
+		r.Account, r.Remote = "", cmp.Or(c.remote, r.Remote)
+		if _, off := c.off[r.Server]; off {
+			r.On = false
+		}
+	}
+	add := func(server string, on bool, key string) {
+		if !has[server] {
+			has[server] = true
+			f.Repos = append(f.Repos, machine.Repo{CommonDir: common, Server: server, Repo: key, On: on,
+				Path: folder, Remote: c.remote, Move: "moved"})
+		}
+	}
+	for _, s := range slices.Sorted(maps.Keys(c.off)) {
+		add(s, false, c.off[s].Repo)
+	}
+	for _, s := range c.on {
+		add(s, true, "")
+	}
+}
+
+// NewID gives the clone at repo an id of its own, if it is held. It makes no
+// request and keeps the cursors. It writes config.json, the record, the id and
+// the claim, in that order.
+func NewID(ctx context.Context, machinePath, configPath, repo string) (NewIDResult, error) {
+	var none NewIDResult
 	common, err := source.Runner{Repo: repo}.CommonDir(ctx)
 	if err != nil {
-		return "", err
+		return none, err
 	}
 	f, err := machine.Load(machinePath)
 	if err != nil {
-		return "", err
+		return none, err
 	}
 	if why := movedByHand(f, common); why != "" {
-		return "", errors.New(why)
+		return none, errors.New(why)
 	}
-	id, err := state.NewReader(common, "").CloneID()
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return "", err
-	}
-	server, err := clashingServer(ctx, machinePath, f, common, id)
+	home, err := os.UserHomeDir()
 	if err != nil {
-		return "", err
+		return none, err
 	}
-	if server == "" {
-		return "", fmt.Errorf("no other folder has the clone id or login entry of %s; nothing to do", folderOf(common))
+	places := Places(home, machinePath, configPath, nil)
+	v := state.Look(ctx, places, common)
+	if v.Standing == state.Unknown {
+		return none, v.Err
+	}
+	// An owner whose login another record names is held too.
+	holder := cmp.Or(v.Holder, state.NamedElsewhere(f, common, v.ID, ""))
+	if v.Standing == state.Owner && holder == "" {
+		return none, fmt.Errorf("no other folder has the clone id or login entry of %s; nothing to do", folderOf(common))
+	}
+	var saved relayconf.Saved
+	if configPath != "" {
+		if saved, err = relayconf.ReadSaved(configPath, ""); err != nil {
+			return none, err
+		}
 	}
 	release, err := lockBriefly(ctx, common)
 	if err != nil {
-		return "", err
+		return none, err
 	}
 	defer release()
-	why, err := chosenByOldRelay(ctx, configPath, common, id)
+
+	id, err := state.NewCloneID()
 	if err != nil {
-		return "", err
+		return none, err
 	}
-	if why != "" {
-		return "", errors.New(why)
-	}
-	dir, err := state.Open(common, server)
+	folder, err := repos.PathFor(ctx, common, "")
 	if err != nil {
-		return "", err
+		return none, err
 	}
-	if err := os.Remove(filepath.Join(common, "rig-relay", "clone-id")); err != nil {
-		return "", err
+	if sameDir(folder, common) {
+		folder = folderOf(common)
 	}
-	if _, err := dir.CloneID(); err != nil {
-		return "", err
+	c := carry(ctx, f, saved, places, common, v.ID, holder)
+	step := 0
+	for _, write := range []func() error{
+		func() error {
+			if configPath == "" {
+				return nil
+			}
+			return relayconf.UpdateSaved(configPath, "", func(s *relayconf.Saved) error {
+				s.Clones[id] = relayconf.Clone{Path: folder, Remote: c.remote}
+				return nil
+			})
+		},
+		func() error {
+			return machine.Update(machinePath, func(f *machine.File) error {
+				c.apply(f, common, folder)
+				return nil
+			})
+		},
+		func() error { return state.WriteCloneID(common, id) },
+		func() error { return state.WriteClaim(common, state.Claim{ID: id, Path: common}) },
+	} {
+		if err := write(); err != nil {
+			return none, err
+		}
+		step++
+		if err := afterNewIDWrite(step); err != nil {
+			return none, err
+		}
 	}
-	return folderOf(common), nil
+
+	out := NewIDResult{Folder: folder, ID: id}
+	note := func(format string, a ...any) { out.Notes = append(out.Notes, fmt.Sprintf(format, a...)) }
+	if c.remote != "" {
+		note("the chosen remote %q is kept", redacted(c.remote))
+	}
+	for _, s := range slices.Sorted(maps.Keys(c.off)) {
+		note("off at %s, as the original is; turn it on with:\n%s", s,
+			InstallCommand(configPath, folder, s, c.off[s].Environment, f.Stores[s])+ConfigFlag(configPath))
+	}
+	if !c.found {
+		note("no record of the original was found, so it goes on as not off")
+	}
+	if holder != "" {
+		if _, err := os.Stat(holder); errors.Is(err, os.ErrNotExist) {
+			gone := claimedFolder(holder, folder)
+			note("%s is gone; if it is gone for good, end its login with:\nrig-relay uninstall --repo %s", gone, quote(gone)+ConfigFlag(configPath))
+		}
+	}
+	return out, nil
 }
 
 // lockBriefly takes every lock, waiting out a serve that holds one while it
@@ -260,54 +375,3 @@ func lockBriefly(ctx context.Context, common string) (func(), error) {
 		}
 	}
 }
-
-// clashingServer is a server whose join by common would clash, or "".
-func clashingServer(ctx context.Context, machinePath string, f machine.File, common, id string) (string, error) {
-	if id == "" {
-		return "", nil
-	}
-	old := ""
-	var servers []string
-	for _, r := range f.Repos {
-		if !sameDir(r.CommonDir, common) {
-			continue
-		}
-		servers = append(servers, r.Server)
-		if r.Path != "" {
-			old = r.Path
-		}
-	}
-	path, err := repos.PathFor(ctx, common, old)
-	if err != nil {
-		return "", err
-	}
-	found, err := source.Runner{Repo: path}.Remotes(ctx)
-	if err != nil {
-		return "", err
-	}
-	remotes := machineRemotes(found)
-	allowed, err := f.Servers(common, remotes)
-	if err != nil {
-		return "", err
-	}
-	for _, a := range allowed {
-		servers = append(servers, a.Server)
-	}
-	for _, server := range servers {
-		b, err := basisOf(machinePath, f, common, server, path, remotes, false)
-		var held *refusal
-		if errors.As(err, &held) || errors.Is(err, errOld) {
-			continue // no join for this server
-		}
-		if err != nil {
-			return "", err
-		}
-		if clashWith(f, nil, common, id, b.key) != "" {
-			return server, nil
-		}
-	}
-	return "", nil
-}
-
-// afterNewIDWrite stands for a kill after the nth write of NewID; tests set it.
-var afterNewIDWrite = func(int) error { return nil }

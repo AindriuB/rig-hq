@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"math/rand/v2"
 	"net/http"
 	"os"
@@ -431,6 +430,21 @@ func (p *pair) attempt(ctx context.Context) (how ending) {
 	p.sig = signature(start, nil)
 	p.mu.Unlock()
 	p.describe(func(st *Pair) { st.Repo, st.Team = start.key, start.team })
+	// An off record that names this folder by another path counts too.
+	if offByAnotherPath(s.cfg.MachinePath, common, p.server) {
+		p.set(Off, "it was turned off")
+		return
+	}
+	// Whose the clone id is, before the folder's state or a login is used.
+	v := state.Settle(ctx, s.places(), common)
+	switch v.Standing {
+	case state.Unknown:
+		fail(v.Err)
+		return
+	case state.Held:
+		p.holdCopy(common, start.path, v)
+		return
+	}
 
 	// Step 3: the lock, before the first request.
 	dir, err := state.Open(common, p.server)
@@ -506,19 +520,19 @@ func (p *pair) attempt(ctx context.Context) (how ending) {
 	// one that no record names: uninstall gives a first record a key and a team.
 	retargeted := !unnamed && (start.rec.Team == "" || account == "")
 	if account == "" || renamed || lost || retargeted || unnamed && strings.HasPrefix(account, "svc:") {
-		done, other, err := s.claimCloneID(common, cloneID, start.key)
+		f, err := machine.Load(s.cfg.MachinePath)
 		if err != nil {
 			p.sawRead(ctx, err)
 			fail(err)
 			return
 		}
-		if other != "" {
-			p.holdCopy(ctx, common, start.path, cloneID, other)
+		// A join would write into the entry that another folder's record names.
+		if other := state.NamedElsewhere(f, common, cloneID, p.server); other != "" {
+			p.holdCopy(common, start.path, state.Verdict{Standing: state.Held, ID: cloneID, Holder: other})
 			return
 		}
-		defer done()
 		written, err := p.join(ctx, joining{common: common, cloneID: cloneID, start: start, store: store, dir: dir,
-			gate: gate(read(start.path), start, locked), renamed: renamed, lost: lost, unnamed: unnamed || retargeted, signIn: signIn})
+			gate: p.mine(gate(read(start.path), start, locked), common, cloneID), renamed: renamed, lost: lost, unnamed: unnamed || retargeted, signIn: signIn})
 		if errors.Is(err, errChanged) {
 			return changed
 		}
@@ -536,7 +550,7 @@ func (p *pair) attempt(ctx context.Context) (how ending) {
 		}
 		start.rec = written
 	}
-	ask := gate(read(start.path), start, locked)
+	ask := p.mine(gate(read(start.path), start, locked), common, cloneID)
 	// A repo token is this pair's alone: a new one, of a join or an install, is
 	// read. The developer login is shared and stays.
 	if account != p.server {
@@ -697,51 +711,48 @@ type joining struct {
 	renamed, lost, unnamed bool
 }
 
-// claimCloneID marks the folder common as joining the repo key, or gives the
-// folder it clashes with. Call done once the join is recorded or given up.
-func (s *server) claimCloneID(common, id, key string) (done func(), other string, err error) {
-	s.idMu.Lock()
-	defer s.idMu.Unlock()
-	f, err := machine.Load(s.cfg.MachinePath)
-	if err != nil {
-		return nil, "", err
-	}
-	if other = clashWith(f, slices.Collect(maps.Keys(s.joining)), common, id, key); other != "" {
-		return nil, other, nil
-	}
-	s.joining[common]++
-	return func() {
-		s.idMu.Lock()
-		defer s.idMu.Unlock()
-		if s.joining[common]--; s.joining[common] == 0 {
-			delete(s.joining, common)
-		}
-	}, "", nil
-}
-
-// holdCopy holds a folder that clashes with other, and names the command that
-// ends it, or why that command would refuse.
-func (p *pair) holdCopy(ctx context.Context, common, path, id, other string) {
+// holdCopy holds a folder whose clone id is another's, and names the command
+// that ends it, or why that command would refuse.
+func (p *pair) holdCopy(common, path string, v state.Verdict) {
 	s := p.w.s
-	reason := fmt.Sprintf("%s has the relay clone id or the login entry of %s, as a copied folder does", path, folderOf(other))
-	f, err := machine.Load(s.cfg.MachinePath)
-	why := ""
-	if err != nil {
-		why = err.Error()
-	} else {
-		why = refused(ctx, f, s.cfg.ConfigPath, common, id, p.w.servers(p.server))
-	}
+	reason, command := HeldClone(s.cfg.MachinePath, s.cfg.ConfigPath, path, common, v, p.w.servers(p.server))
 	p.mu.Lock()
-	p.copied = why == ""
+	p.copied = command != ""
 	p.mu.Unlock()
-	if why != "" {
-		p.set(Held, reason+refusedText+why)
+	if command == "" {
+		p.set(Held, reason)
 		return
 	}
-	p.set(Held, reason, s.command("rig-relay new-id --repo "+quote(path)))
+	p.set(Held, reason, command)
 }
 
-const refusedText = "; rig-relay new-id would refuse: "
+// mine asks gate, then reads the claim again: it runs no process.
+func (p *pair) mine(gate func(context.Context) (string, error), common, cloneID string) func(context.Context) (string, error) {
+	return func(ctx context.Context) (string, error) {
+		key, err := gate(ctx)
+		if err != nil {
+			return "", err
+		}
+		err = state.Still(common, cloneID)
+		if errors.Is(err, state.ErrNotOwner) || offByAnotherPath(p.w.s.cfg.MachinePath, common, p.server) {
+			return "", errChanged
+		}
+		if err != nil {
+			return "", err
+		}
+		return key, nil
+	}
+}
+
+// offByAnotherPath says whether a record that names common by another path
+// turned it off for server.
+func offByAnotherPath(machinePath, common, server string) bool {
+	f, err := machine.Load(machinePath)
+	if err != nil {
+		return false // the basis fails on it
+	}
+	return slices.ContainsFunc(state.CountOff(f, common).Repos[len(f.Repos):], func(r machine.Repo) bool { return r.Server == server })
+}
 
 // errNotJoined says the status tells why the pair waits.
 var errNotJoined = errors.New("not joined")

@@ -1153,7 +1153,7 @@ func (h *harness) attemptWith(s *hq, r *testRepo, tune func(*relay.Loop, func())
 	cfg.Log = slog.New(slog.DiscardHandler)
 	cfg.After = time.After
 	srv := &server{cfg: cfg, home: h.home, slots: source.NewSlots(1), dirty: make(chan struct{}, 1),
-		logins: map[[2]string]machine.Store{}, lost: map[pairID]bool{}, joining: map[string]int{},
+		logins: map[[2]string]machine.Store{}, lost: map[pairID]bool{},
 		sources: &login.Sources{Store: login.MachineStores(h.machine), Options: login.Options{LockWait: h.lockWait}}}
 	p := &pair{w: &worker{s: srv}, server: s.url(), common: r.commonDir, kick: make(chan struct{}, 1)}
 	// The deadline only ends a hang; an attempt that reaches its loop is ended there.

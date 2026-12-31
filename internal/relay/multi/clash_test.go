@@ -344,6 +344,7 @@ func TestServeCloneMovedRepoIsHeldUntilNewID(t *testing.T) { // AC3
 			first := app.event()
 			h.arrives(s, first, 30*time.Second)
 			h.arrives(other, first, 30*time.Second)
+			time.Sleep(time.Second) // the cursors are committed
 			h.stop()
 			id := h.idOf(app.commonDir)
 			var moved *testRepo
@@ -353,6 +354,7 @@ func TestServeCloneMovedRepoIsHeldUntilNewID(t *testing.T) { // AC3
 			} else {
 				git := filepath.Join(filepath.Dir(app.path), "apart.git")
 				app.git("init", "-q", "--separate-git-dir="+git)
+				app.git("config", "core.worktree", app.path) // so that serve finds the folder
 				moved = &testRepo{t: t, name: "app", path: app.path, commonDir: git, n: 100}
 				was = filepath.Join(app.path, ".git")
 			}
@@ -553,7 +555,7 @@ func TestServeCloneNamedLoginHoldsTheOwner(t *testing.T) { // AC10, point 1
 			f.Repos[i].Account = ""
 		}
 		f.Repos = append(f.Repos, machine.Repo{CommonDir: gone, Server: s.url(), Repo: "github.com/acme/app",
-			Team: "t1", Account: account, Move: "moved"})
+			Team: "t1", Account: account, On: true, Move: "moved"})
 		return nil
 	})
 	asked, queued := s.count(""), app.event()
