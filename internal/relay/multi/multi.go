@@ -85,6 +85,9 @@ type server struct {
 	// logins holds, by server and account, the store of every token source used.
 	logins map[[2]string]machine.Store
 	lost   map[pairID]bool // the last token request got no usable answer
+	// devices holds, by server, the issuer, client id and scopes of the last
+	// device login read, or none of them for a pasted token. No token is kept.
+	devices map[string]login.Credential
 
 	idMu    sync.Mutex     // held to check for a clash and join, over no request
 	joining map[string]int // the folders joining now
