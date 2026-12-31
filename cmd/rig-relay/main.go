@@ -20,6 +20,7 @@ import (
 
 	"github.com/AindriuB/rig-hq/internal/relay"
 	"github.com/AindriuB/rig-hq/internal/relay/client"
+	"github.com/AindriuB/rig-hq/internal/relay/install"
 	"github.com/AindriuB/rig-hq/internal/relay/login"
 	"github.com/AindriuB/rig-hq/internal/relay/machine"
 	"github.com/AindriuB/rig-hq/internal/relay/multi"
@@ -347,7 +348,7 @@ func runCmd(ctx context.Context, args []string, getenv func(string) string, stde
 		fmt.Fprintln(stderr, "rig-relay: run: unexpected argument")
 		return 2
 	}
-	absRepo, err := filepath.Abs(*repo)
+	absRepo, err := install.Abs(*repo)
 	if err != nil {
 		fmt.Fprintf(stderr, "rig-relay: %v\n", err)
 		return 1
