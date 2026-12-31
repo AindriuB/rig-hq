@@ -208,30 +208,31 @@ func sameDir(a, b string) bool {
 	if a == "" || b == "" {
 		return false
 	}
-	x, okx := install.Resolve(a)
-	y, oky := install.Resolve(b)
-	return x == y || sameFile(a, b) || okx && oky && install.SameGone(x, y) == install.CaseIgnored
+	x, _ := install.Resolve(a)
+	y, _ := install.Resolve(b)
+	return x == y || sameFile(a, b)
 }
 
 // asRecorded is given in the spelling of a record of it, for a gone folder typed
-// in another letter case, and the recorded folders that cannot be told from it.
-func asRecorded(given string, f machine.File, saved relayconf.Saved) (string, []string) {
+// in another letter case, and the recorded folders that may be it, by the reason
+// none is taken for it. A record of the typed spelling wins over any other.
+func asRecorded(given string, f machine.File, saved relayconf.Saved) (string, map[string]string) {
 	var paths []string
 	for _, r := range f.Repos {
 		dir := filepath.Clean(r.CommonDir)
 		if filepath.Base(dir) == ".git" {
 			dir = filepath.Dir(dir)
 		}
-		paths = append(paths, r.Path, dir)
+		paths = append(paths, r.Path, dir, filepath.Clean(r.CommonDir))
 	}
 	for _, r := range saved.Clones {
 		paths = append(paths, r.Path)
 	}
-	slices.Sort(paths)
 	x, ok := install.Resolve(given)
-	as, exact := "", false
-	var unsure []string
-	for _, p := range slices.Compact(paths) {
+	exact := false
+	var matches []string
+	unsure := map[string]string{}
+	for _, p := range paths {
 		y, yok := install.Resolve(p)
 		switch {
 		case p == "" || !ok || !yok:
@@ -240,17 +241,24 @@ func asRecorded(given string, f machine.File, saved relayconf.Saved) (string, []
 		default:
 			switch install.SameGone(x, y) {
 			case install.CaseIgnored:
-				as = y
+				matches = append(matches, y)
 			case install.CaseUnknown:
-				unsure = append(unsure, y)
+				unsure[y] = "it is not known whether the disk ignores letter case"
 			}
 		}
 	}
-	if exact || as == "" {
-		as = given
+	slices.Sort(matches)
+	matches = slices.Compact(matches)
+	switch {
+	case exact:
+	case len(matches) == 1:
+		return matches[0], unsure
+	default:
+		for _, y := range matches {
+			unsure[y] = "more than one recorded folder differs from it in letter case only"
+		}
 	}
-	slices.Sort(unsure)
-	return as, slices.Compact(unsure)
+	return given, unsure
 }
 
 // localEvents counts the events rig would still send past the cursor (from the
@@ -1663,8 +1671,8 @@ func uninstallRepo(ctx context.Context, c common, repo string, getenv func(strin
 	}
 	absRepo, unsure := asRecorded(absRepo, mf, saved)
 	given = absRepo
-	for _, p := range unsure {
-		fmt.Fprintf(stderr, "rig-relay: uninstall: it cannot be told whether %s is the recorded folder %s, as it is not known whether the disk ignores letter case; nothing of %s was changed. If it is that folder, run:\n%s\n", given, p, p, again(p))
+	for _, p := range slices.Sorted(maps.Keys(unsure)) {
+		fmt.Fprintf(stderr, "rig-relay: uninstall: it cannot be told whether %s is the recorded folder %s, as %s; nothing of %s was changed. If it is that folder, run:\n%s\n", given, p, unsure[p], p, again(p))
 		exit = 1
 	}
 	// ownDir says whether r is of the folder's git directory, by any path.

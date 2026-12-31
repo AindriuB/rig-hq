@@ -258,15 +258,19 @@ func (e *typedEnv) goneRepo(record bool) (repo, account string) {
 }
 
 func TestMachineCmdTypedPathLetterCase(t *testing.T) { // AC2, rows 6 and 7
-	for name, c := range map[string]struct{ link, live bool }{
+	for name, c := range map[string]struct{ link, live, both bool }{
 		"row 6":                  {},
 		"row 6, a dangling link": {link: true},
 		"row 7, a live login":    {live: true},
+		"row 6, in both files":   {both: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			e := newTyped(t)
 			diskAnswers(t, install.CaseIgnored)
 			repo, account := e.goneRepo(true)
+			if c.both { // one spelling, so one match
+				e.old(e.a, "c-w", repo, "w-id")
+			}
 			typed := filepath.Join(e.root, "REPO")
 			if c.link {
 				typed = filepath.Join(e.root, "to")
@@ -368,6 +372,53 @@ func TestMachineCmdTypedPathLetterCaseBesideItsOwnRecord(t *testing.T) { // AC2,
 	all := e.wantRun(typed, 1, "A r-id svc-r-id")
 	contain(t, all, "turned off: "+typed+"\n", "cannot be told", "rig-relay uninstall --repo "+shellQuote(repo))
 	e.wantOff(filepath.Join(typed, ".git"))
+	if now := e.recordsAt(repo); !slices.Equal(now, before) || !e.hasK(account) {
+		t.Errorf("records %+v, were %+v", now, before)
+	}
+}
+
+// twoSpellings records root/REPO (r-id) and root/Repo (w-id), both gone and on,
+// on a disk that ignores case.
+func (e *typedEnv) twoSpellings() (upper, repo, account string) {
+	e.t.Helper()
+	diskAnswers(e.t, install.CaseIgnored)
+	repo, account = e.goneRepo(true)
+	upper = filepath.Join(e.root, "REPO")
+	e.record(filepath.Join(upper, ".git"), upper, e.a, e.entry(e.a, "c-r", "r-id"))
+	return upper, repo, account
+}
+
+func TestMachineCmdTypedPathLetterCaseExactSpellingWins(t *testing.T) { // row 13
+	e := newTyped(t)
+	upper, repo, account := e.twoSpellings()
+	before := e.recordsAt(repo)
+	all := e.wantRun(upper, 0, "A r-id svc-r-id")
+	contain(t, all, "turned off: "+upper+"\n")
+	e.wantOff(filepath.Join(upper, ".git"))
+	if now := e.recordsAt(repo); !slices.Equal(now, before) || !e.hasK(account) {
+		t.Errorf("records %+v, were %+v: %s", now, before, all)
+	}
+}
+
+func TestMachineCmdTypedPathLetterCaseTwoSpellings(t *testing.T) { // row 14
+	e := newTyped(t)
+	upper, repo, account := e.twoSpellings()
+	beforeUpper, before := e.recordsAt(upper), e.recordsAt(repo)
+	all := e.wantRun(filepath.Join(e.root, "rEPO"), 1)
+	contain(t, all, "rig-relay uninstall --repo "+shellQuote(upper), "rig-relay uninstall --repo "+shellQuote(repo))
+	if !slices.Equal(e.recordsAt(upper), beforeUpper) || !slices.Equal(e.recordsAt(repo), before) || !e.hasK(account) {
+		t.Errorf("records %+v: %s", e.machineFile().Repos, all)
+	}
+}
+
+func TestMachineCmdTypedPathLetterCaseUnderAnotherFolder(t *testing.T) {
+	e := newTyped(t)
+	diskAnswers(t, install.CaseIgnored)
+	repo, account := e.goneRepo(true)
+	before := e.recordsAt(repo)
+	typed := filepath.Join(e.root, "other", "REPO")
+	all := e.wantRun(typed, 0)
+	contain(t, all, "no install found at "+typed)
 	if now := e.recordsAt(repo); !slices.Equal(now, before) || !e.hasK(account) {
 		t.Errorf("records %+v, were %+v", now, before)
 	}
