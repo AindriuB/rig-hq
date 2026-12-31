@@ -56,9 +56,10 @@ type pair struct {
 	copied  bool // held as a copy, and new-id would not refuse
 	retried bool // woken for that since the last clean cycle
 
-	// store is the recorded store the attempt started with. Only the pair's
-	// goroutine uses it.
+	// store is the recorded store the attempt started with, and label the
+	// record's --environment. Only the pair's goroutine uses them.
 	store machine.Store
+	label string
 
 	// lockFree tries the lock of the last attempt that found it taken. Only
 	// the pair's goroutine uses it.
@@ -203,56 +204,77 @@ func isDefaultStore(configPath string, store machine.Store) bool {
 }
 
 // InstallCommand adds the repo at path for server, or gets it a new token.
-// config.json may name another server, or none. Add ConfigFlag to it.
-func InstallCommand(configPath, path, server string, store machine.Store) string {
-	return "rig-relay install --repo " + quote(path) + " --server " + quote(server) + StoreFlags(configPath, store)
+// config.json may name another server, or none. environment is the record's
+// label. Add ConfigFlag to it.
+func InstallCommand(configPath, path, server, environment string, store machine.Store) string {
+	return "rig-relay install --repo " + quote(path) + " --server " + quote(server) + StoreFlags(configPath, store) +
+		EnvironmentFlag(environment)
+}
+
+// EnvironmentFlag keeps a recorded label, which install drops without it.
+func EnvironmentFlag(label string) string {
+	if label == "" {
+		return ""
+	}
+	return " --environment " + quote(label)
 }
 
 // command is cmd, to act on the files this service reads.
 func (s *server) command(cmd string) string { return cmd + ConfigFlag(s.cfg.ConfigPath) }
 
-// deviceKey names what is remembered of one server's device login.
-type deviceKey struct {
-	s      *server
-	server string
-}
-
-// deviceLogins holds the issuer, client id and scopes of the last device login
-// read for a server, which a removed login no longer tells. No token is kept.
-var deviceLogins sync.Map // deviceKey -> login.Credential
-
 // deviceLogin reads how server's developer login was made, or was when last
-// read.
-func (s *server) deviceLogin(ctx context.Context, server string, store machine.Store) (login.Credential, bool) {
-	key := deviceKey{s, server}
+// read, which a removed login no longer tells. known is false if neither says;
+// the Issuer is "" for a pasted token.
+func (s *server) deviceLogin(ctx context.Context, server string, store machine.Store) (c login.Credential, known bool) {
+	var read login.Credential
+	err := secret.ErrNotFound // with no store there is no login
 	if store != (machine.Store{}) {
-		if st, err := login.OpenStore(store); err == nil {
-			switch c, err := login.Read(ctx, st, server); {
-			case err != nil:
-			case c.Kind == "oidc" && c.Issuer != "" && c.ClientID != "":
-				deviceLogins.Store(key, login.Credential{Issuer: c.Issuer, ClientID: c.ClientID, Scopes: c.Scopes})
-			default:
-				deviceLogins.Delete(key)
-			}
+		var st secret.Store
+		if st, err = login.OpenStore(store); err == nil {
+			read, err = login.Read(ctx, st, server)
 		}
 	}
-	v, ok := deviceLogins.Load(key)
-	c, _ := v.(login.Credential)
-	return c, ok
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err == nil {
+		switch {
+		case read.Kind == "oidc" && read.Issuer != "" && read.ClientID != "":
+			s.remember(server, login.Credential{Issuer: read.Issuer, ClientID: read.ClientID, Scopes: read.Scopes})
+		case read.Kind == "bearer":
+			s.remember(server, login.Credential{})
+		default:
+			delete(s.devices, server)
+		}
+	}
+	c, known = s.devices[server]
+	return c, known
 }
 
-// loginCommand signs in to the pair's server, by the device flow where its
-// login is one, into the store recorded for it.
-func (p *pair) loginCommand(ctx context.Context) string {
+// remember is called with mu held.
+func (s *server) remember(server string, c login.Credential) {
+	if s.devices == nil {
+		s.devices = map[string]login.Credential{}
+	}
+	s.devices[server] = c
+}
+
+// signInRequired shows reason with the command that signs in to the pair's
+// server, by the device flow where its login is one, into the store recorded
+// for it. With nothing known of the login, the reason names both ways.
+func (p *pair) signInRequired(ctx context.Context, reason string) {
 	s := p.w.s
+	c, known := s.deviceLogin(ctx, p.server, p.store)
 	how := " --token"
-	if c, ok := s.deviceLogin(ctx, p.server, p.store); ok {
+	if c.Issuer != "" {
 		how = " --device --issuer " + quote(c.Issuer) + " --client-id " + quote(c.ClientID)
 		for _, scope := range c.Scopes {
 			how += " --scope " + quote(scope)
 		}
 	}
-	return s.command("rig-relay login --server " + quote(p.server) + how + StoreFlags(s.cfg.ConfigPath, p.store))
+	if !known {
+		reason += "; sign in with --token or --device"
+	}
+	p.set(SignInRequired, reason, s.command("rig-relay login --server "+quote(p.server)+how+StoreFlags(s.cfg.ConfigPath, p.store)))
 }
 
 // ending is how an attempt ended.
@@ -459,10 +481,10 @@ func (p *pair) attempt(ctx context.Context) (how ending) {
 		fail(err)
 		return
 	}
-	p.store = start.store
-	signIn := func() string { return p.loginCommand(ctx) }
+	p.store, p.label = start.store, start.rec.Environment
+	signIn := func(reason string) { p.signInRequired(ctx, reason) }
 	if start.store == (machine.Store{}) {
-		p.set(SignInRequired, "not logged in to "+p.server, signIn())
+		signIn("not logged in to " + p.server)
 		return
 	}
 	store, err := login.OpenStore(start.store)
@@ -496,7 +518,7 @@ func (p *pair) attempt(ctx context.Context) (how ending) {
 		}
 		defer done()
 		written, err := p.join(ctx, joining{common: common, cloneID: cloneID, start: start, store: store, dir: dir,
-			gate: gate(read(start.path), start, locked), renamed: renamed, lost: lost, unnamed: unnamed || retargeted, login: signIn})
+			gate: gate(read(start.path), start, locked), renamed: renamed, lost: lost, unnamed: unnamed || retargeted, signIn: signIn})
 		if errors.Is(err, errChanged) {
 			return changed
 		}
@@ -627,10 +649,10 @@ func (p *pair) stopped(ctx context.Context, err error, account, path string) end
 			break
 		}
 		if strings.HasPrefix(account, "svc:") {
-			p.set(SignInRequired, text, p.w.s.command(InstallCommand(p.w.s.cfg.ConfigPath, path, p.server, p.store)))
+			p.set(SignInRequired, text, p.w.s.command(InstallCommand(p.w.s.cfg.ConfigPath, path, p.server, p.label, p.store)))
 			break
 		}
-		p.set(SignInRequired, text, p.loginCommand(ctx))
+		p.signInRequired(ctx, text)
 	case ce.Class == client.Forbidden:
 		p.set(Retrying, "the server refused access to this repo: "+text)
 	default:
@@ -667,7 +689,7 @@ func (p *pair) failed(dir *state.Dir) {
 // joining is what the join of one attempt uses.
 type joining struct {
 	common, cloneID        string
-	login                  func() string // the command that signs in
+	signIn                 func(reason string) // shows that only a sign-in helps
 	start                  basis
 	store                  secret.Store
 	dir                    *state.Dir
@@ -768,7 +790,7 @@ func (p *pair) join(ctx context.Context, j joining) (machine.Repo, error) {
 	case res.Status == join.SignIn:
 		s.drop(ctx, p.server, p.server)
 		p.failed(j.dir)
-		p.set(SignInRequired, "the server needs a new sign-in", j.login())
+		j.signIn("the server needs a new sign-in")
 	case res.Status == join.NoAccess:
 		p.failed(j.dir)
 		p.set(Retrying, "the server gives this login no access to the repo")

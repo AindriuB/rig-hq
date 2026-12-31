@@ -125,14 +125,13 @@ func statusCmd(ctx context.Context, args []string, getenv func(string) string, s
 	cloneID, _ := ps.CloneID()
 	rec, hasRec := recordOf(mf, gitDir, cfg.Server)
 	// What an older relay saved for this clone is still read.
-	var legacy relayconf.Clone
+	var saved relayconf.Saved
 	if cfgPath != "" && cloneID != "" {
-		saved, err := relayconf.ReadSaved(cfgPath, "")
-		if err != nil {
+		if saved, err = relayconf.ReadSaved(cfgPath, ""); err != nil {
 			return fail("%v", err)
 		}
-		legacy = saved.Clones[cloneID]
 	}
+	legacy := saved.Clones[cloneID]
 	remote, err := source.ResolveRemote(ctx, absRepo, cmp.Or(rec.Remote, legacy.Remote))
 	if err != nil {
 		return exit(2, "%v", err)
@@ -145,7 +144,7 @@ func statusCmd(ctx context.Context, args []string, getenv func(string) string, s
 
 	now := time.Now()
 	// After a rename the rules say, as for install and serve.
-	team := cmp.Or(savedTeam(rec, legacy, repoKey), mf.RuleTeam(cfg.Server, repoKey))
+	team := cmp.Or(savedTeam(rec, oldTeam(saved, cloneID, cfg.Server), repoKey), mf.RuleTeam(cfg.Server, repoKey))
 	f := onboard.Facts{Command: onboard.CmdStatus, Now: now, Server: cfg.Server, Repo: repoKey, Dir: absRepo, Team: team}
 	ack, hasAck := ps.LastAck()
 	failed, hasFail := ps.LastFail()
@@ -172,7 +171,7 @@ func statusCmd(ctx context.Context, args []string, getenv func(string) string, s
 			store.File = cfg.StoreFile
 		}
 	}
-	install := multi.InstallCommand(cfgPath, absRepo, cfg.Server, store)
+	install := multi.InstallCommand(cfgPath, absRepo, cfg.Server, rec.Environment, store)
 	if !d.Allowed {
 		var commands []string
 		switch d.Why {
@@ -222,7 +221,8 @@ func statusCmd(ctx context.Context, args []string, getenv func(string) string, s
 		next := onboard.Derive(f).NextAction
 		for i, c := range next {
 			if strings.HasPrefix(c, "rig relay install") {
-				next[i] = c + " --server " + shellQuote(cfg.Server) + multi.StoreFlags(cfgPath, store) + multi.ConfigFlag(cfgPath)
+				next[i] = c + " --server " + shellQuote(cfg.Server) + multi.StoreFlags(cfgPath, store) +
+					multi.EnvironmentFlag(rec.Environment) + multi.ConfigFlag(cfgPath)
 			}
 		}
 		return report(f, errMsg, next, *asJSON, stdout)
