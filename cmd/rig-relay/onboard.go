@@ -377,12 +377,22 @@ func setRecord(f *machine.File, gitDir, server string, change func(*machine.Repo
 	change(&f.Repos[i])
 }
 
+// oldTeam is the team an older relay saved for the clone. It had one server, so
+// the team counts only at the one that config.json names.
+func oldTeam(saved relayconf.Saved, cloneID, server string) string {
+	if s, err := relayconf.NormaliseServer(saved.Server); err != nil || s != server {
+		return ""
+	}
+	return saved.Clones[cloneID].Team
+}
+
 // savedTeam is the team known for key: the record's own if it is for that key.
-// An older relay's names no key, so it counts only where the record names none.
-func savedTeam(rec machine.Repo, legacy relayconf.Clone, key string) string {
+// old, an older relay's, names no key, so it counts only where the record names
+// none.
+func savedTeam(rec machine.Repo, old, key string) string {
 	switch rec.Repo {
 	case "":
-		return cmp.Or(rec.Team, legacy.Team)
+		return cmp.Or(rec.Team, old)
 	case key:
 		return rec.Team
 	}
@@ -864,6 +874,7 @@ func (in *installer) addRepo(ctx context.Context, common string, fl repoFlags) i
 	prior, _ := recordOf(mf, common, server)
 	// What an older relay saved for this clone is still read.
 	cloneID, _ := state.NewReader(common, server).CloneID()
+	oldID := cloneID // before one is made
 	legacy := saved.Clones[cloneID]
 	runner := source.Runner{Repo: absRepo, Stderr: in.stderr}
 	explicit := cmp.Or(fl.remote, prior.Remote, legacy.Remote)
@@ -1002,7 +1013,7 @@ func (in *installer) addRepo(ctx context.Context, common string, fl repoFlags) i
 	}
 	// The team: the flag, the record, the invite, the rules, the saved default,
 	// else the only one.
-	team := cmp.Or(fl.team, savedTeam(prior, legacy, repoKey), inviteTeam)
+	team := cmp.Or(fl.team, savedTeam(prior, oldTeam(saved, oldID, server), repoKey), inviteTeam)
 	if team == "" {
 		team = mf.RuleTeam(server, repoKey)
 	}
@@ -1550,7 +1561,7 @@ func uninstallRepo(ctx context.Context, c common, repo string, getenv func(strin
 		exit = 1
 	} else if off := offDir(gitDir, given, id, records, saved); off != "" || len(records) > 0 {
 		guess := guessed(gitDir, given, id, records, saved)
-		if n, was, err := turnOff(ctx, mpath, off, absRepo, saved.Clones[id.cloneID], records, named, saved.Server); err != nil {
+		if n, was, err := turnOff(ctx, mpath, off, absRepo, saved, id.cloneID, records, named, saved.Server); err != nil {
 			fmt.Fprintf(stderr, "rig-relay: uninstall: the repo could not be turned off: %v\n", err)
 			exit = 1
 		} else if n == 0 {
@@ -1933,9 +1944,10 @@ func keysNow(ctx context.Context, absRepo, chosen string, records []machine.Repo
 
 // turnOff records the clone as off for the server of each of its records, of
 // each allow rule, of each login store and of each of named, and says how many records are off. For
-// a clone that is away, was is each record that was on until now. legacy is what
-// an older relay saved for the clone.
-func turnOff(ctx context.Context, mpath, gitDir, absRepo string, legacy relayconf.Clone, records []machine.Repo, named ...string) (n int, was []machine.Repo, err error) {
+// a clone that is away, was is each record that was on until now. saved is what
+// an older relay saved, cloneID's clone among it.
+func turnOff(ctx context.Context, mpath, gitDir, absRepo string, saved relayconf.Saved, cloneID string, records []machine.Repo, named ...string) (n int, was []machine.Repo, err error) {
+	legacy := saved.Clones[cloneID]
 	// The key lets the repo's own allow rule turn it on again. It is the one of
 	// now, by the remote each record has chosen.
 	keys, path := map[string]string{}, absRepo
@@ -2014,7 +2026,7 @@ func turnOff(ctx context.Context, mpath, gitDir, absRepo string, legacy relaycon
 						r.Team = ""
 					} else if !renamed {
 						// It counts only while the record names no repo.
-						r.Team = cmp.Or(r.Team, legacy.Team)
+						r.Team = cmp.Or(r.Team, oldTeam(saved, cloneID, server))
 					}
 					r.Repo = key
 				}
