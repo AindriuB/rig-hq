@@ -1956,9 +1956,10 @@ func keysNow(ctx context.Context, absRepo, chosen string, records []machine.Repo
 }
 
 // turnOff records the clone as off for the server of each of its records, of
-// each allow rule, of each login store and of each of named, and says how many records are off. For
-// a clone that is away, was is each record that was on until now. saved is what
-// an older relay saved, cloneID's clone among it.
+// each allow rule and of each of named, or with none of those of each login
+// store, and says how many records are off. For a clone that is away, was is
+// each record that was on until now. saved is what an older relay saved,
+// cloneID's clone among it.
 func turnOff(ctx context.Context, mpath, gitDir, absRepo string, saved relayconf.Saved, cloneID string, records []machine.Repo, named ...string) (n int, was []machine.Repo, err error) {
 	legacy := saved.Clones[cloneID]
 	// The key lets the repo's own allow rule turn it on again. It is the one of
@@ -1991,11 +1992,14 @@ func turnOff(ctx context.Context, mpath, gitDir, absRepo string, saved relayconf
 				servers = append(servers, r.Server)
 			}
 		}
-		// A login store makes a server known, as for the other commands.
-		for _, s := range slices.AppendSeq(slices.Clone(named), maps.Keys(f.Stores)) {
+		for _, s := range named {
 			if s != "" {
 				servers = append(servers, s)
 			}
+		}
+		// The login stores count only when no other server is known.
+		if len(servers) == 0 {
+			servers = slices.Collect(maps.Keys(f.Stores))
 		}
 		slices.Sort(servers)
 		servers = slices.Compact(servers)

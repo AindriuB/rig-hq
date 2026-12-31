@@ -22,21 +22,42 @@ func (e *ienv) recordAt(server string) (machine.Repo, bool) {
 }
 
 func TestMachineCmdFaultUninstallTurnsOffAServerOfALoginStore(t *testing.T) { // AC1
-	e := newIenv(t)
-	e.login()
-	other := e.otherHQ() // known from its login store alone
-	e.listed(e.repo)
-	if code, out, errOut := e.cli("uninstall", "--repo", e.repo); code != 0 {
-		t.Fatalf("uninstall: %d %s %s", code, out, errOut)
-	}
-	if r, ok := e.recordAt(other.url()); !ok || r.On {
-		t.Fatalf("not off at the other server: %+v", e.machineFile().Repos)
-	}
-	e.allowAt("github.com/Org/*", other.url())
-	e.service()
-	e.waitPair(e.repo, other.url(), "off")
-	if got := other.calls("POST", "/v1/events"); len(got) != 0 {
-		t.Fatalf("sent %+v", got)
+	// Two servers known from their login stores; uninstall --repo, then an owner
+	// rule at the second. With flags, --server names the first.
+	for name, c := range map[string]struct {
+		skip []string
+		off  bool // recorded at the second server
+		want string
+	}{
+		"no other server known": {skip: []string{"--server"}, off: true, want: multi.Off},
+		"another server known":  {want: multi.Held},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newIenv(t)
+			e.login()
+			other := e.otherHQ() // known from its login store alone
+			if saved := e.saved().Server; saved != "" {
+				t.Fatalf("config.json names %s", saved)
+			}
+			e.listed(e.repo)
+			args := append([]string{"uninstall", "--repo", e.repo}, e.bareFlags(c.skip...)...)
+			if code, out, errOut := e.run("", args...); code != 0 {
+				t.Fatalf("uninstall: %d %s %s", code, out, errOut)
+			}
+			r, ok := e.recordAt(other.url())
+			if ok != c.off || r.On {
+				t.Fatalf("records %+v", e.machineFile().Repos)
+			}
+			if r, ok := e.recordAt(e.server); !ok || r.On {
+				t.Fatalf("not off at the first server: %+v", e.machineFile().Repos)
+			}
+			e.allowAt("github.com/Org/*", other.url())
+			e.service()
+			e.waitPair(e.repo, other.url(), c.want)
+			if got := other.calls("POST", "/v1/events"); len(got) != 0 {
+				t.Fatalf("sent %+v", got)
+			}
+		})
 	}
 }
 
