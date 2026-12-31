@@ -337,6 +337,19 @@ func TestMachineCmdFaultAShownInstallKeepsTheEnvironmentLabel(t *testing.T) { //
 		keeps(t, p.Commands[0])
 		runKeeps(e, p.Commands[0])
 	})
+	// status --repo's other next step: the repo is on and the service is gone.
+	t.Run("status --repo with no service", func(t *testing.T) {
+		e := labelled(t, "")
+		if code, out, errOut := e.cli("uninstall"); code != 0 {
+			t.Fatalf("uninstall: %d %s %s", code, out, errOut)
+		}
+		next := e.statusNext()
+		if len(next) != 1 {
+			t.Fatalf("next %q", next)
+		}
+		keeps(t, next[0])
+		runKeeps(e, next[0])
+	})
 	for _, from := range []string{"status --repo", "status.json"} {
 		t.Run("renamed, "+from, func(t *testing.T) {
 			e := labelled(t, "")
