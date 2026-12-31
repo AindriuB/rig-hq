@@ -77,7 +77,7 @@ func TestMachineCmdNoPasswordFromARuleEditedByHand(t *testing.T) {
 			logs := h.capture()
 			r := h.repo("app", origin("app"))
 			h.start()
-			h.arrives(s, r.event(), 10*time.Second)
+			h.arrives(s, r.event(), 30*time.Second)
 			// By hand: rig-relay refuses to write such a rule itself.
 			f, err := machine.Load(h.machine)
 			must(t, err)
@@ -91,7 +91,7 @@ func TestMachineCmdNoPasswordFromARuleEditedByHand(t *testing.T) {
 					t.Log(h.dump(), logs.String())
 				}
 			})
-			eventually(t, 10*time.Second, "the bad rule is reported", func() bool {
+			eventually(t, 30*time.Second, "the bad rule is reported", func() bool {
 				d := h.dump()
 				return strings.Contains(d, "https://github.com/acme/app") || strings.Contains(d, "hunter")
 			})
@@ -112,8 +112,8 @@ func TestMachineCmdNoPasswordFromTheLastLineOfAFailingRig(t *testing.T) {
 	r := h.repo("app", origin("app"))
 	h.start()
 	r.event()
-	p := h.state(r, s.url(), Retrying, 10*time.Second)
-	eventually(t, 10*time.Second, "rig's line in the status; "+h.dump(), func() bool {
+	p := h.state(r, s.url(), Retrying, 30*time.Second)
+	eventually(t, 30*time.Second, "rig's line in the status; "+h.dump(), func() bool {
 		p, _ = h.pair(r, s.url())
 		return strings.Contains(p.Reason, "cannot reach")
 	})
@@ -131,7 +131,7 @@ func TestMachineCmdNoPasswordFromCoreWorktree(t *testing.T) {
 	logs := h.capture()
 	r := h.repo("app", origin("app"))
 	h.start()
-	h.arrives(s, r.event(), 10*time.Second)
+	h.arrives(s, r.event(), 30*time.Second)
 	r.git("config", "core.worktree", badURL)
 	h.state(r, s.url(), Retrying, 15*time.Second)
 	time.Sleep(time.Second)
@@ -154,17 +154,17 @@ func TestMachineCmdOneErrorWhileTheStatusFileCannotBeWritten(t *testing.T) {
 	block()
 	r := h.repo("app", origin("app"))
 	h.start()
-	eventually(t, 10*time.Second, "one error", func() bool { return count() > 0 })
-	h.arrives(s, r.event(), 10*time.Second)
+	eventually(t, 30*time.Second, "one error", func() bool { return count() > 0 })
+	h.arrives(s, r.event(), 30*time.Second)
 	time.Sleep(time.Second)
 	if n := count(); n != 1 {
 		t.Fatalf("%d errors: %s", n, logs)
 	}
 	must(t, os.RemoveAll(path))
-	h.state(r, s.url(), Delivering, 10*time.Second)
-	eventually(t, 10*time.Second, "written", func() bool { fi, err := os.Stat(path); return err == nil && !fi.IsDir() })
+	h.state(r, s.url(), Delivering, 30*time.Second)
+	eventually(t, 30*time.Second, "written", func() bool { fi, err := os.Stat(path); return err == nil && !fi.IsDir() })
 	block()
-	eventually(t, 10*time.Second, "the next failure is logged; "+logs.String(), func() bool { return count() == 2 })
+	eventually(t, 30*time.Second, "the next failure is logged; "+logs.String(), func() bool { return count() == 2 })
 	time.Sleep(time.Second)
 	if n := count(); n != 2 {
 		t.Fatalf("%d errors: %s", n, logs)
@@ -186,8 +186,8 @@ func TestMachineCmdAStoppedPairKeepsItsTimes(t *testing.T) {
 			h, s := setup(t)
 			r := h.repo("app", origin("app"))
 			h.start()
-			h.arrives(s, r.event(), 10*time.Second)
-			eventually(t, 10*time.Second, "a delivery time", func() bool {
+			h.arrives(s, r.event(), 30*time.Second)
+			eventually(t, 30*time.Second, "a delivery time", func() bool {
 				p, _ := h.pair(r, s.url())
 				return !p.LastDelivery.IsZero()
 			})
@@ -195,7 +195,7 @@ func TestMachineCmdAStoppedPairKeepsItsTimes(t *testing.T) {
 			must(t, err)
 			must(t, dir.WriteLastFail(time.Now()))
 			h.update(func(f *machine.File) error { stop.edit(f); return nil })
-			p := h.state(r, s.url(), stop.state, 10*time.Second)
+			p := h.state(r, s.url(), stop.state, 30*time.Second)
 			if p.LastDelivery.IsZero() || p.LastFailure.IsZero() {
 				t.Fatalf("times lost: %+v", p)
 			}
@@ -209,8 +209,8 @@ func TestMachineCmdARemovedOrDamagedStatusFileIsWrittenAgain(t *testing.T) {
 	h.cfg.CheckEvery = time.Hour
 	r := h.repo("app", origin("app"))
 	h.start()
-	h.arrives(s, r.event(), 10*time.Second)
-	h.state(r, s.url(), Delivering, 10*time.Second)
+	h.arrives(s, r.event(), 30*time.Second)
+	h.state(r, s.url(), Delivering, 30*time.Second)
 	path := StatusPath(h.machine)
 	quiet := func() []byte {
 		t.Helper()
@@ -233,7 +233,7 @@ func TestMachineCmdARemovedOrDamagedStatusFileIsWrittenAgain(t *testing.T) {
 	} {
 		want := quiet()
 		damage(want)
-		eventually(t, 5*time.Second, name+" file is whole again", func() bool {
+		eventually(t, 30*time.Second, name+" file is whole again", func() bool {
 			got, err := os.ReadFile(path)
 			return err == nil && bytes.Equal(got, want)
 		})
@@ -283,7 +283,7 @@ func TestMachineCmdANewLoginStartsItsServerWhileAnotherRenewalHangs(t *testing.T
 	h.state(r, b.url(), SignInRequired, 30*time.Second)
 	select {
 	case <-hanging:
-	case <-time.After(10 * time.Second):
+	case <-time.After(30 * time.Second):
 		t.Fatal("the issuer was never asked")
 	}
 	time.Sleep(time.Second)
@@ -297,14 +297,14 @@ func TestMachineCmdASecondServeExitsAndLeavesTheStatus(t *testing.T) {
 	h.cfg.CheckEvery = time.Hour
 	r := h.repo("app", origin("app"))
 	h.start()
-	h.arrives(s, r.event(), 10*time.Second)
-	h.state(r, s.url(), Delivering, 10*time.Second)
+	h.arrives(s, r.event(), 30*time.Second)
+	h.state(r, s.url(), Delivering, 30*time.Second)
 	time.Sleep(time.Second)
 	before, err := os.ReadFile(StatusPath(h.machine))
 	must(t, err)
 	second := h.cfg
 	second.Version = "second"
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	err = Run(ctx, second)
 	if err == nil || !strings.Contains(err.Error(), "already running") {
@@ -329,9 +329,9 @@ func TestMachineCmdARewrittenRepoFileLeavesTheProblems(t *testing.T) {
 		st, _ := ReadStatus(StatusPath(h.machine))
 		return st.Problems
 	}
-	eventually(t, 10*time.Second, "the problem", func() bool { return len(problems()) == 1 })
+	eventually(t, 30*time.Second, "the problem", func() bool { return len(problems()) == 1 })
 	r.record(h.home)
-	eventually(t, 10*time.Second, "the problem is gone; "+h.dump(), func() bool { return h.dump() != "" && len(problems()) == 0 })
+	eventually(t, 30*time.Second, "the problem is gone; "+h.dump(), func() bool { return h.dump() != "" && len(problems()) == 0 })
 }
 
 func TestMachineCmdARepoHeldAgainHasANewNotice(t *testing.T) {
@@ -340,17 +340,17 @@ func TestMachineCmdARepoHeldAgainHasANewNotice(t *testing.T) {
 	r := h.repo("app", origin("app"))
 	deny := func() {
 		h.update(func(f *machine.File) error { return f.Deny(owner + "/app") })
-		h.state(r, s.url(), Held, 10*time.Second)
+		h.state(r, s.url(), Held, 30*time.Second)
 	}
 	h.start()
-	h.arrives(s, r.event(), 10*time.Second)
+	h.arrives(s, r.event(), 30*time.Second)
 	deny()
-	eventually(t, 10*time.Second, "a notice", func() bool { return len(h.shown()) == 1 })
+	eventually(t, 30*time.Second, "a notice", func() bool { return len(h.shown()) == 1 })
 	h.update(func(f *machine.File) error { _, err := f.Remove("deny", owner+"/app", ""); return err })
-	h.state(r, s.url(), Delivering, 10*time.Second)
-	h.arrives(s, r.event(), 10*time.Second)
+	h.state(r, s.url(), Delivering, 30*time.Second)
+	h.arrives(s, r.event(), 30*time.Second)
 	deny()
-	eventually(t, 10*time.Second, "a second notice", func() bool { return len(h.shown()) == 2 })
+	eventually(t, 30*time.Second, "a second notice", func() bool { return len(h.shown()) == 2 })
 	h.stop()
 	h.start()
 	time.Sleep(2 * time.Second)

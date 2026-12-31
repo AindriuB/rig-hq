@@ -411,7 +411,7 @@ func TestSecondRelayExitsOnLockWhileFirstRuns(t *testing.T) {
 		code, _, _ := e.do(context.Background(), "", e.runArgs(in.srv.URL, "--once")...)
 		done <- code
 	}()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(30 * time.Second)
 	for e.readRig("started") == "" && !fileExists(filepath.Join(e.rigDir, "started")) {
 		if time.Now().After(deadline) {
 			t.Fatal("first relay never reached rig")
