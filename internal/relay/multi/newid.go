@@ -310,7 +310,8 @@ func NewID(ctx context.Context, machinePath, configPath, repo string) (NewIDResu
 	step := 0
 	for _, write := range []func() error{
 		func() error {
-			if configPath == "" {
+			// An entry is only for the remote: uninstall lists each one.
+			if configPath == "" || c.remote == "" {
 				return nil
 			}
 			return relayconf.UpdateSaved(configPath, "", func(s *relayconf.Saved) error {

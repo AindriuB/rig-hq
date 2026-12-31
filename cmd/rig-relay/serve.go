@@ -53,7 +53,7 @@ func serveCmd(ctx context.Context, args []string, getenv func(string) string, st
 	return 0
 }
 
-// newIDCmd gives a copied clone, which serve holds, an id of its own.
+// newIDCmd gives a moved or copied clone, which serve holds, an id of its own.
 func newIDCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := newFlags("new-id", stderr)
 	var c common
@@ -82,7 +82,10 @@ func newIDCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	}
 	// A running serve then looks at its held pairs at once.
 	loginChanged(c, stderr, nil)
-	fmt.Fprintf(stdout, "%s has an id of its own now\n", done.Folder)
+	fmt.Fprintf(stdout, "%s has an id of its own now: %s\n", done.Folder, done.ID)
+	for _, note := range done.Notes {
+		fmt.Fprintln(stdout, note)
+	}
 	return 0
 }
 

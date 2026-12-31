@@ -155,7 +155,7 @@ func statusCmd(ctx context.Context, args []string, getenv func(string) string, s
 	if err != nil {
 		return fail("%v", err)
 	}
-	d, err := mf.Decide(gitDir, cfg.Server, machineRemotes(found))
+	d, err := state.CountOff(mf, gitDir).Decide(gitDir, cfg.Server, machineRemotes(found))
 	if err != nil {
 		return fail("%v", err)
 	}
@@ -194,6 +194,22 @@ func statusCmd(ctx context.Context, args []string, getenv func(string) string, s
 			commands[i] += multi.ConfigFlag(cfgPath)
 		}
 		return heldReport(f, d.Reason(), commands, *asJSON, stdout)
+	}
+
+	// Whose the clone id is. It writes no claim.
+	if rec.Move != "old" {
+		v := state.Look(ctx, places(mpath, cfgPath, stderr), gitDir)
+		if v.Standing == state.Unknown {
+			return fail("%v", v.Err)
+		}
+		// A join would write into the entry that another folder's record names.
+		if rec.Account == "" {
+			v = heldByName(mf, gitDir, cfg.Server, v)
+		}
+		if v.Standing == state.Held {
+			reason, commands := heldClone(mpath, cfgPath, absRepo, gitDir, v)
+			return heldReport(f, reason, commands, *asJSON, stdout)
+		}
 	}
 
 	added := hasRec && rec.On

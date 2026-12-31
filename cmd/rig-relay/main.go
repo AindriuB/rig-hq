@@ -42,7 +42,7 @@ commands:
   serve [--rig PATH] [--interval D] [--config FILE]
                          forward every repo the allow rules cover, each to its server
   new-id [--repo DIR] [--config FILE]
-                         give a copied clone, which serve holds, a relay id of its own
+                         give a moved or copied clone, which serve holds, a relay id of its own
   login [--server URL] (--token | --device --issuer URL --client-id ID [--scope S]...)
       [--config FILE] [--store keychain|file] [--store-file PATH]
                          store a credential; --token reads one line from stdin

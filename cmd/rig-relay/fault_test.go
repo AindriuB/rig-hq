@@ -198,9 +198,8 @@ func uninstallBesideAMovedRepo(t *testing.T, at func(e *ienv, w string) (exit in
 	if err := os.Rename(x, x2); err != nil {
 		t.Fatal(err)
 	}
-	if code, out, errOut := e.add(x2); code != 0 {
-		t.Fatalf("install x2: %d %s %s", code, out, errOut)
-	}
+	e.addWithOwnID(x2)
+	e.nameEntryOf(x, x2)
 	var account string
 	for _, r := range e.machineFile().Repos {
 		if account != "" && r.Account != account {
@@ -318,6 +317,44 @@ func TestMachineCmdFaultUninstallOfAGoneFolderKeepsAMovedReposLogin(t *testing.T
 	}
 }
 
+// addWithOwnID adds a moved or copied clone, which is refused until new-id.
+func (e *ienv) addWithOwnID(dir string) {
+	e.t.Helper()
+	if code, out, errOut := e.newID(dir); code != 0 {
+		e.t.Fatalf("new-id %s: %d %s %s", dir, code, out, errOut)
+	}
+	if code, out, errOut := e.add(dir); code != 0 {
+		e.t.Fatalf("install %s: %d %s %s", dir, code, out, errOut)
+	}
+}
+
+// nameEntryOf has the record of the git directory old name the login entry that
+// the record of from names.
+func (e *ienv) nameEntryOf(old, from string) {
+	e.t.Helper()
+	r, ok := recordOf(e.machineFile(), from, e.server)
+	if !ok || r.Account == "" {
+		e.t.Fatalf("no login of %s: %+v", from, e.machineFile().Repos)
+	}
+	e.editMachine(func(f *machine.File) {
+		for i := range f.Repos {
+			if f.Repos[i].CommonDir == old {
+				f.Repos[i].Account = r.Account
+			}
+		}
+	})
+}
+
+// recordCopy writes the record of the copy at dir, as an install before the
+// claim rule left it.
+func (e *ienv) recordCopy(dir, key, account string) {
+	e.t.Helper()
+	e.editMachine(func(f *machine.File) {
+		f.Repos = append(f.Repos, machine.Repo{CommonDir: e.common(dir), Repo: key, Server: e.server,
+			On: true, Path: dir, Team: "t1", Account: account, Move: "moved"})
+	})
+}
+
 // goneWorktreeWithACopy adds the bare repo x by a worktree at w, removes the
 // worktree, copies x to x3 and adds that. account is the login entry both name.
 func goneWorktreeWithACopy(t *testing.T) (e *ienv, x, x3, w, account string) {
@@ -339,9 +376,8 @@ func goneWorktreeWithACopy(t *testing.T) (e *ienv, x, x3, w, account string) {
 	if out, err := exec.Command("/bin/cp", "-R", x, x3).CombinedOutput(); err != nil {
 		t.Fatalf("cp: %v %s", err, out)
 	}
-	if code, out, errOut := e.add(x3); code != 0 {
-		t.Fatalf("install x3: %d %s %s", code, out, errOut)
-	}
+	e.addWithOwnID(x3)
+	e.nameEntryOf(x, x3)
 	before, _ := recordOf(e.machineFile(), x3, e.server)
 	if old, _ := recordOf(e.machineFile(), x, e.server); old.Path != w || !strings.HasPrefix(before.Account, "svc:") || old.Account != before.Account {
 		t.Fatalf("records %+v", e.machineFile().Repos)
@@ -426,7 +462,11 @@ func TestMachineCmdFaultUninstallDoesNotNameTheOldGitDirectoryOfAMovedRepo(t *te
 			if err := os.Rename(x, x2); err != nil {
 				t.Fatal(err)
 			}
+			if code, out, errOut := e.newID(x2); code != 0 {
+				t.Fatalf("new-id: %d %s %s", code, out, errOut)
+			}
 			add(x2)
+			e.nameEntryOf(x, x2)
 			r := e.machineFile().Repos
 			if len(r) != 2 || r[0].Account != r[1].Account || r[0].Path != w || r[1].Path != w {
 				t.Fatalf("records %+v", r)
@@ -682,6 +722,9 @@ func TestMachineCmdFaultUninstallRevokesOnceForAGitDirectoryMovedApart(t *testin
 	if _, err := os.Stat(g1); !errors.Is(err, fs.ErrNotExist) || len(e.records()) != 1 {
 		t.Fatalf("G1 %v, records %+v", err, e.records())
 	}
+	if code, out, errOut := e.newID(e.repo); code != 0 {
+		t.Fatalf("new-id: %d %s %s", code, out, errOut)
+	}
 	deletes := len(e.deletes())
 	code, out, errOut := e.cli("uninstall", "--repo", e.repo)
 	if n := len(e.deletes()) - deletes; code != 0 || n != 1 || strings.Count(out, "service token revoked") != 1 {
@@ -821,12 +864,7 @@ func TestMachineCmdFaultUninstallOfACopiedAwayCloneRecordsItOff(t *testing.T) { 
 		t.Fatalf("cp: %v %s", err, out)
 	}
 	e.git(c, "remote", "set-url", "origin", "git@github.com:Org/C.git") // tells its events from w's
-	if code, out, errOut := e.add(c); code != 0 {
-		t.Fatalf("install c: %d %s %s", code, out, errOut)
-	}
-	if r, _ := recordOf(e.machineFile(), e.common(c), e.server); r.Account != account {
-		t.Fatalf("c names %q, not %q", r.Account, account)
-	}
+	e.recordCopy(c, "github.com/Org/C", account)
 	if err := os.Rename(w, w+".away"); err != nil {
 		t.Fatal(err)
 	}
@@ -981,13 +1019,13 @@ func TestMachineCmdFaultUninstallTurnsOffTheFoldersOwnRecord(t *testing.T) { // 
 	if code, out, errOut := e.add(w); code != 0 {
 		t.Fatalf("install: %d %s %s", code, out, errOut)
 	}
-	account := e.record().Account
 	if err := os.Rename(w, w2); err != nil {
 		t.Fatal(err)
 	}
-	if code, out, errOut := e.add(w2); code != 0 {
-		t.Fatalf("install moved: %d %s %s", code, out, errOut)
-	}
+	e.addWithOwnID(w2)
+	e.nameEntryOf(filepath.Join(w, ".git"), filepath.Join(w2, ".git"))
+	moved, _ := recordOf(e.machineFile(), filepath.Join(w2, ".git"), e.server)
+	account := moved.Account
 	k, err := e.cred(account)
 	if err != nil {
 		t.Fatal(err)

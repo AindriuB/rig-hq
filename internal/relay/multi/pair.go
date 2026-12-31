@@ -490,11 +490,7 @@ func (p *pair) attempt(ctx context.Context) (how ending) {
 	if p.status().State == WaitingForLock {
 		p.set(Retrying, "starting")
 	}
-	cloneID, err := dir.CloneID()
-	if err != nil {
-		fail(err)
-		return
-	}
+	cloneID := v.ID
 	p.store, p.label = start.store, start.rec.Environment
 	signIn := func(reason string) { p.signInRequired(ctx, reason) }
 	if start.store == (machine.Store{}) {

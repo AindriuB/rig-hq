@@ -109,12 +109,14 @@ func (p Places) facts(ctx context.Context, common string, f machine.File, merr e
 		dirs = append(dirs, filepath.Clean(r.CommonDir))
 	}
 	for _, c := range saved.Clones {
-		if c.Path == "" || p.CommonDir == nil {
+		if c.Path == "" || p.CommonDir == nil || bad[c.Path] {
 			continue
 		}
 		lctx, cancel := context.WithTimeout(ctx, lookLimit)
 		if dir, err := p.CommonDir(lctx, c.Path); err == nil {
 			dirs = append(dirs, dir)
+		} else {
+			bad[c.Path] = true // it is not asked a second time
 		}
 		cancel()
 	}
@@ -169,16 +171,17 @@ func (p Places) other(ctx context.Context, dir, common, named, id string, f mach
 			return
 		}
 		own := readOwn(dir)
-		if err := errors.Join(own.IDErr, own.ClaimErr, own.ClaimedErr); err != nil || own.Damaged {
+		if err := errors.Join(own.IDErr, own.ClaimErr); err != nil || own.Damaged {
 			done <- answer{err: errors.Join(err, errDamaged)}
 			return
 		}
 		o := Other{Common: dir, ID: own.ID, Claim: own.Claim, On: isOn(f, dir),
 			Fits: namesLogin(f, dir, id) || p.isAt(ctx, named, dir)}
 		if own.Claim != nil {
-			o.Leads, err = leads(own.Claim.Path, common)
+			// A claimed path that cannot be read still holds the id.
+			o.Leads, _ = leads(own.Claim.Path, common)
 		}
-		done <- answer{o, info, err}
+		done <- answer{o: o, info: info}
 	}()
 	select {
 	case a := <-done:

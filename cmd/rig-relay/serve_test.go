@@ -218,29 +218,21 @@ func TestServeNewIDKeepsTheIDOfAnOldRelaysRemote(t *testing.T) {
 	e.write(e.config, string(b), 0o600)
 
 	stop = e.serve()
-	within(t, 30*time.Second, "the copy is held with the refusal", func() bool {
+	within(t, 30*time.Second, "the copy is held", func() bool {
 		st, err := multi.ReadStatus(status)
 		return err == nil && slices.ContainsFunc(st.Pairs, func(p multi.Pair) bool {
-			return p.State == multi.Held && len(p.Commands) == 0 && strings.Contains(p.Reason, `names remote "upstream"`)
+			return p.State == multi.Held && len(p.Commands) == 1
 		})
 	})
 	stop()
 	newID := []string{"new-id", "--repo", two, "--config", e.config}
-	if code, _, errOut := e.do(context.Background(), "", newID...); code != 1 || !strings.Contains(errOut, `names remote "upstream"`) {
-		t.Fatalf("exit %d: %s", code, errOut)
+	if code, out, errOut := e.do(context.Background(), "", newID...); code != 0 || !strings.Contains(out, "an id of its own") {
+		t.Fatalf("exit %d: %s%s", code, out, errOut)
 	}
 	before := len(h.calls("POST", "/v1/events"))
 	e.cli("", "run", "--once", "--from-start", "--repo", two, "--rig", e.rig, "--config", e.config)
 	sent := h.calls("POST", "/v1/events")[before:]
-	if cloneID() != id || len(sent) == 0 || !strings.Contains(sent[0].Body, "github.com/Org/Up") {
+	if cloneID() == id || len(sent) == 0 || !strings.Contains(sent[0].Body, "github.com/Org/Up") {
 		t.Fatalf("id %q then %q, sent %v", id, cloneID(), sent)
-	}
-
-	e.write(e.config, `{"interval":"300ms"}`, 0o600)
-	if code, out, errOut := e.do(context.Background(), "", newID...); code != 0 || !strings.Contains(out, "an id of its own") {
-		t.Fatalf("exit %d: %s%s", code, out, errOut)
-	}
-	if cloneID() == id {
-		t.Fatal("the id is unchanged")
 	}
 }

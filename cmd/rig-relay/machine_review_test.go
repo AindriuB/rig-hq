@@ -1347,6 +1347,9 @@ func TestMachineCmdLoginTwoOffRecordsOfOneCloneDoNotStopInstall(t *testing.T) { 
 	second := e.newRepo(t.TempDir(), "Repo")
 	e.added()
 	e.git(z, "init", "-q", "--separate-git-dir="+filepath.Join(t.TempDir(), "apart.git"))
+	if code, out, errOut := e.newID(z); code != 0 {
+		t.Fatalf("new-id: %d %s %s", code, out, errOut)
+	}
 	e.added()
 	if err := os.Rename(z, z+".away"); err != nil {
 		t.Fatal(err)

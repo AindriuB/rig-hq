@@ -112,7 +112,7 @@ func TestMachineCmdCloneCopyNeverInstalledIsRefused(t *testing.T) { // AC8
 	}
 	asked := e.asked()
 	code, out, errOut := e.add(x2)
-	if code != 7 || e.asked() != asked || !strings.Contains(out+errOut, "new-id --repo "+x2) {
+	if code != 7 || e.asked() != asked || !strings.Contains(out+errOut, "new-id --repo '"+x2+"'") {
 		t.Errorf("install of the copy: exit %d, %d requests: %s %s", code, e.asked()-asked, out, errOut)
 	}
 	uninstall()
@@ -124,7 +124,8 @@ func TestMachineCmdCloneCopyNeverInstalledIsRefused(t *testing.T) { // AC8
 	}
 	ran := false
 	during = func() { ran = true; uninstall() }
-	if code, out, errOut := e.add(x2); code != 0 {
+	// From the start: the copy has the original's cursor, with nothing new.
+	if code, out, errOut := e.add(x2, "--from-start"); code != 0 {
 		t.Fatalf("install of the copy: %d %s %s", code, out, errOut)
 	}
 	copied, _ := recordOf(e.machineFile(), e.common(x2), e.server)
@@ -147,7 +148,7 @@ func TestMachineCmdCloneInstall(t *testing.T) { // AC2
 		if code != 7 || e.asked() != asked || e.read("machine.json") != before {
 			t.Fatalf("exit %d, %d requests: %s %s", code, e.asked()-asked, out, errOut)
 		}
-		if all := out + errOut; !strings.Contains(all, moved) || !strings.Contains(all, x) || !strings.Contains(all, "new-id --repo "+moved) {
+		if all := out + errOut; !strings.Contains(all, moved) || !strings.Contains(all, x) || !strings.Contains(all, "new-id --repo '"+moved+"'") {
 			t.Fatalf("says %s", all)
 		}
 	})

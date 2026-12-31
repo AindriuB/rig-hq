@@ -557,6 +557,38 @@ func heldReport(f onboard.Facts, reason string, commands []string, asJSON bool, 
 	return onboard.ExitNotInstalled
 }
 
+// places is where the clone rule looks for folders.
+func places(mpath, cfgPath string, stderr io.Writer) state.Places {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		home = "" // no folder that rig lists is looked at
+	}
+	return multi.Places(home, mpath, cfgPath, func(dir string, err error) {
+		fmt.Fprintf(stderr, "rig-relay: %s cannot be read, so its clone id does not count for another: %v\n", dir, err)
+	})
+}
+
+// heldByName is v, held if a record of another folder names the login of its id
+// at server.
+func heldByName(f machine.File, gitDir, server string, v state.Verdict) state.Verdict {
+	if v.Standing == state.Owner {
+		if other := state.NamedElsewhere(f, gitDir, v.ID, server); other != "" {
+			v.Standing, v.Holder = state.Held, other
+		}
+	}
+	return v
+}
+
+// heldClone is what is said of a held folder: why, and the command if there is
+// one.
+func heldClone(mpath, cfgPath, path, gitDir string, v state.Verdict) (string, []string) {
+	reason, command := multi.HeldClone(mpath, cfgPath, path, gitDir, v, nil)
+	if command == "" {
+		return reason, nil
+	}
+	return reason, []string{command}
+}
+
 // lockPair takes the lock of the pair, waiting for a running service that has
 // been told to let go.
 func lockPair(ctx context.Context, dir *state.Dir) (func() error, error) {
@@ -971,6 +1003,12 @@ func (in *installer) addRepo(ctx context.Context, common string, fl repoFlags) i
 		return in.fail("install: %v", err)
 	}
 	prior, _ := recordOf(mf, common, server)
+	// Whose the clone id is, before anything is asked or recorded. An owner's
+	// claim is written.
+	v := state.Settle(ctx, places(in.machine, in.cfgPath, in.stderr), common)
+	if v.Standing == state.Unknown {
+		return in.fail("install: %v", v.Err)
+	}
 	// What an older relay saved for this clone is still read.
 	cloneID, _ := state.NewReader(common, server).CloneID()
 	oldID := cloneID // before one is made
@@ -1027,6 +1065,26 @@ func (in *installer) addRepo(ctx context.Context, common string, fl repoFlags) i
 			return heldReport(f, fmt.Sprintf("remote %q: %q cannot have an allow rule: rules need host/owner/name or host/name", name, key), nil, in.asJSON, in.stdout)
 		}
 		return heldReport(f, deniedReason(mf, d, in.machine), nil, in.asJSON, in.stdout)
+	}
+
+	// With no entry of its own yet, the join would write into the one that
+	// another folder's record names.
+	if prior.Account == "" {
+		v = heldByName(mf, common, server, v)
+	}
+	if v.Standing == state.Held {
+		d, err := unrecorded(mf, common, server).Decide(common, server, remotes)
+		if err != nil {
+			return in.fail("install: %v", err)
+		}
+		switch d.Why { // what the rules hold shows as ever
+		case machine.Denied:
+			return heldReport(f, deniedReason(mf, d, in.machine), nil, in.asJSON, in.stdout)
+		case machine.Unusable:
+			return heldReport(f, d.Reason(), nil, in.asJSON, in.stdout)
+		}
+		reason, commands := heldClone(in.machine, in.cfgPath, absRepo, common, v)
+		return heldReport(f, reason, commands, in.asJSON, in.stdout)
 	}
 
 	// Step 1: sign in.
@@ -1298,7 +1356,11 @@ func (in *installer) addRepo(ctx context.Context, common string, fl repoFlags) i
 			}
 			return "", errors.New(d.Reason())
 		}
-		return runner.RepoKey(ctx)
+		key, err := runner.RepoKey(ctx)
+		if err != nil {
+			return "", err
+		}
+		return key, state.Still(common, cloneID)
 	}
 	res, err := join.Join(ctx, join.Request{
 		Client: &onboard.Client{Server: server, HTTP: &http.Client{Timeout: 30 * time.Second}, Token: tokens.Token, Gate: gate},
@@ -1671,6 +1733,18 @@ func uninstallRepo(ctx context.Context, c common, repo string, getenv func(strin
 	}
 	absRepo, unsure := asRecorded(absRepo, mf, saved)
 	given = absRepo
+	// Whose the clone id of the folder is. No claim is written. A login ends only
+	// for an owner; a folder that is gone has no id.
+	var v state.Verdict
+	switch {
+	case gitDir == "":
+		v.Standing = state.Owner
+	case merr != nil:
+		v.Err = merr
+	default:
+		v = state.Look(ctx, places(mpath, cfgPath, stderr), gitDir)
+		id.cloneID = cmp.Or(id.cloneID, v.ID) // also with no id file
+	}
 	for _, p := range slices.Sorted(maps.Keys(unsure)) {
 		fmt.Fprintf(stderr, "rig-relay: uninstall: it cannot be told whether %s is the recorded folder %s, as %s; nothing of %s was changed. If it is that folder, run:\n%s\n", given, p, unsure[p], p, again(p))
 		exit = 1
@@ -1896,6 +1970,8 @@ func uninstallRepo(ctx context.Context, c common, repo string, getenv func(strin
 	whose := func(cid string) bool {
 		path := saved.Clones[cid].Path
 		switch {
+		case v.Standing == state.Held && cid == id.cloneID:
+			return false
 		case atRepo(saved.Clones[cid]):
 			return true
 		case path == "":
@@ -1944,7 +2020,8 @@ func uninstallRepo(ctx context.Context, c common, repo string, getenv func(strin
 		if aimed(account) || uses(account) == liveYes {
 			return
 		}
-		if t := (target{server, cid, account}); recorded[account] || ours(cid) {
+		another := v.Standing == state.Held && cid == id.cloneID
+		if t := (target{server, cid, account}); !another && (recorded[account] || ours(cid)) {
 			targets = append(targets, t)
 		} else {
 			strays = append(strays, t)
@@ -2124,16 +2201,24 @@ func uninstallRepo(ctx context.Context, c common, repo string, getenv func(strin
 	}
 
 	switch {
-	case id.cause != nil: // not known: no DELETE
-		fmt.Fprintf(stderr, "rig-relay: uninstall: could not tell whether this clone has a service token: %v; a token may still be live\n", id.cause)
+	case id.cause != nil || v.Standing == state.Unknown: // not known: no DELETE
+		cause := id.cause
+		if cause == nil {
+			cause = v.Err
+		}
+		fmt.Fprintf(stderr, "rig-relay: uninstall: could not tell whether this clone has a service token: %v; a token may still be live\n", cause)
 		if recordsErr != nil {
 			fmt.Fprintf(stderr, "rig-relay: uninstall: the records could not be read: %v\n", recordsErr)
+		}
+		if id.cause != nil || v.Own {
+			exit = 1
 		}
 		printed := map[string]bool{}
 		for i := range targets {
 			if !unread(i) {
 				printed[entries[i].k.ID] = true
 				mayBeLive(entries[i].k.ID)
+				exit = 1
 			}
 		}
 		listStrays()
@@ -2143,9 +2228,55 @@ func uninstallRepo(ctx context.Context, c common, repo string, getenv func(strin
 				listed(cid, rec)
 			case fates[cid] != fateSilent && !printed[rec]:
 				mayBeLive(rec)
+				exit = 1
 			}
 		}
-		return 1
+		return exit
+	case v.Standing == state.Held: // the id is another folder's: no DELETE
+		claimed := ""
+		if v.Holder != "" {
+			claimed = v.Holder
+			if filepath.Base(claimed) == ".git" && !sameDir(filepath.Dir(claimed), given) {
+				claimed = filepath.Dir(claimed)
+			}
+		}
+		printed := map[string]bool{}
+		tell := func(cid, tokenID string) {
+			path := saved.Clones[cid].Path
+			if cid == id.cloneID {
+				path = claimed
+			}
+			what := "a service token of clone " + cid + " may still be live"
+			if tokenID != "" {
+				printed[tokenID] = true
+				what = "a service token " + tokenID + " may still be live (clone " + cid + ")"
+			}
+			switch {
+			case path != "":
+				fmt.Fprintf(stderr, "%s; revoke it with: %s\n", what, again(path))
+			case tokenID != "":
+				fmt.Fprintf(stderr, "%s; revoke it with: rig-hq admin token revoke %s\n", what, tokenID)
+			default:
+				fmt.Fprintln(stderr, what)
+			}
+		}
+		// None of these is one that a live repo uses.
+		for _, tg := range slices.Concat(targets, strays) {
+			k, _, err := look(tg.server, tg.account)
+			if !errors.Is(err, secret.ErrNotFound) && (k.ID == "" || !printed[k.ID]) {
+				tell(tg.cid, k.ID)
+			}
+		}
+		for _, cid := range slices.Sorted(maps.Keys(fates)) {
+			if rec := saved.Clones[cid].ServiceTokenID; fates[cid] != fateSilent && !printed[rec] {
+				tell(cid, rec)
+			}
+		}
+		if recordsErr != nil {
+			fmt.Fprintf(stderr, "rig-relay: uninstall: the records could not be read: %v\n", recordsErr)
+			exit = 1
+		}
+		return exit
 	case id.cloneID != "":
 		if recordsErr != nil {
 			if serr != nil {

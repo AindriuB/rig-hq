@@ -1009,8 +1009,17 @@ func TestOnboardMovedCloneStatusUninstall(t *testing.T) { // AC15
 	if err := json.Unmarshal([]byte(out), &r); err != nil || r.Repo == "" {
 		t.Fatalf("status at the moved clone: exit %d %q %s", code, out, errOut)
 	}
-	if code, _, errOut := e.at(moved, "uninstall"); code != 0 {
+	code, _, errOut = e.at(moved, "uninstall")
+	if code != 0 || e.hq.revoked["tok-id-1"] {
 		t.Fatalf("uninstall: %d %s", code, errOut)
+	}
+	_, command, ok := strings.Cut(errOut, "revoke it with: ")
+	command, _, _ = strings.Cut(command, "\n")
+	if !ok {
+		t.Fatalf("no command: %s", errOut)
+	}
+	if code, out, errOut := e.shown("", command); code != 0 {
+		t.Fatalf("%q: %d %s %s", command, code, out, errOut)
 	}
 	if !e.hq.revoked["tok-id-1"] {
 		t.Errorf("token not revoked: %s", e.hq.paths())
