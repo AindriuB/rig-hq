@@ -1,6 +1,9 @@
 package main
 
 import (
+	"errors"
+	"io/fs"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -8,6 +11,8 @@ import (
 
 	"github.com/AindriuB/rig-hq/internal/relay/machine"
 	"github.com/AindriuB/rig-hq/internal/relay/multi"
+	"github.com/AindriuB/rig-hq/internal/relay/relayconf"
+	"github.com/AindriuB/rig-hq/internal/relay/state"
 )
 
 // recordAt is the record of e.repo for server.
@@ -142,4 +147,105 @@ func TestMachineCmdFaultTheOldRelaysTeamCountsOnlyAtItsServer(t *testing.T) { //
 			}
 		})
 	}
+}
+
+// uninstallBesideAMovedRepo makes a bare repo with a worktree at w, moves it
+// after the worktree is removed and adds it again, so that two records name one
+// login entry and one of them is not found. at makes what is then at w, before
+// uninstall --repo w. The moved repo must keep its login, unnamed.
+func uninstallBesideAMovedRepo(t *testing.T, at func(e *ienv, w string)) {
+	t.Helper()
+	e := newIenv(t)
+	e.login()
+	root := e.real(t.TempDir())
+	src, x, x2, w := filepath.Join(root, "src"), filepath.Join(root, "x.git"), filepath.Join(root, "x2.git"), filepath.Join(root, "w")
+	e.git(root, "init", "-q", "-b", "main", src)
+	e.git(src, "commit", "-q", "--allow-empty", "-m", "a")
+	e.git(root, "clone", "-q", "--bare", src, x)
+	e.git(x, "worktree", "add", "-q", w, "main")
+	e.git(x, "remote", "set-url", "origin", "git@github.com:Org/X.git")
+	if code, out, errOut := e.add(w); code != 0 {
+		t.Fatalf("install x: %d %s %s", code, out, errOut)
+	}
+	e.git(x, "worktree", "remove", w)
+	if err := os.Rename(x, x2); err != nil {
+		t.Fatal(err)
+	}
+	if code, out, errOut := e.add(x2); code != 0 {
+		t.Fatalf("install x2: %d %s %s", code, out, errOut)
+	}
+	var account string
+	for _, r := range e.machineFile().Repos {
+		if account != "" && r.Account != account {
+			t.Fatalf("two entries: %+v", e.machineFile().Repos)
+		}
+		account = r.Account
+	}
+	if len(e.machineFile().Repos) != 2 || !strings.HasPrefix(account, "svc:") {
+		t.Fatalf("records %+v", e.machineFile().Repos)
+	}
+	k, err := e.cred(account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at(e, w)
+	deletes := len(e.deletes())
+	code, out, errOut := e.cli("uninstall", "--repo", w)
+	if code != 0 || len(e.deletes()) != deletes || !e.hasK(account) {
+		t.Fatalf("exit %d, %d revokes, login kept %t: %s %s", code, len(e.deletes())-deletes, e.hasK(account), out, errOut)
+	}
+	if all := out + errOut; strings.Contains(all, "github.com/Org/X") || strings.Contains(all, x) {
+		t.Errorf("the moved repo is named: %s", all)
+	}
+	sent := len(e.hq.calls("POST", "/v1/events"))
+	_ = os.Remove(state.NewReader(x2, e.server).CursorPath())
+	e.service()
+	e.until("x2 delivers with its login", func() bool {
+		return slices.ContainsFunc(e.hq.calls("POST", "/v1/events")[sent:], func(r hqReq) bool {
+			return r.Token == k.Token && strings.Contains(r.Body, "github.com/Org/X")
+		})
+	})
+}
+
+func TestMachineCmdFaultUninstallOfANewCloneKeepsAMovedReposLogin(t *testing.T) { // AC3 (1), (2)
+	for name, c := range map[string]struct{ cloneID, saved bool }{
+		"no clone id": {},
+		"a clone id":  {cloneID: true},
+		// config.json of an older relay has the moved clone at the old path.
+		"no clone id, a path an older relay saved": {saved: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			uninstallBesideAMovedRepo(t, func(e *ienv, w string) {
+				n := e.newRepo(w, "N")
+				if c.saved {
+					cid, _, _ := strings.Cut(strings.TrimPrefix(e.machineFile().Repos[0].Account, "svc:"), "@")
+					err := relayconf.UpdateSaved(filepath.Join(e.cfgDir, "config.json"), "", func(s *relayconf.Saved) error {
+						s.Clones[cid] = relayconf.Clone{Path: w}
+						return nil
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				if !c.cloneID {
+					return
+				}
+				dir, err := state.Open(filepath.Join(n, ".git"), e.server)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := dir.CloneID(); err != nil {
+					t.Fatal(err)
+				}
+			})
+		})
+	}
+}
+
+func TestMachineCmdFaultUninstallOfAGoneFolderKeepsAMovedReposLogin(t *testing.T) { // AC3 (3)
+	uninstallBesideAMovedRepo(t, func(e *ienv, w string) {
+		if _, err := os.Stat(w); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("w is there: %v", err)
+		}
+	})
 }
