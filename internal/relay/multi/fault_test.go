@@ -2,6 +2,7 @@ package multi
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -49,5 +50,27 @@ func TestServeFaultTheSignInReasonNamesBothWaysWhenNeitherIsKnown(t *testing.T) 
 				t.Errorf("commands %q", p.Commands)
 			}
 		})
+	}
+}
+
+func TestServeFaultTheShownNewIDCarriesTheConfig(t *testing.T) { // AC8 (3)
+	h, s, app := original(t)
+	h.realWatch()
+	h.cfg.ConfigPath = h.configFile()
+	two := h.copyRepo(app, "app2", origin("app"))
+	two.record(h.home)
+	h.start()
+	p := h.state(two, s.url(), Held, 10*time.Second)
+	if want := "rig-relay new-id --repo '" + two.path + "' --config '" + h.configFile() + "'"; !slices.Equal(p.Commands, []string{want}) {
+		t.Fatalf("reason %q, commands %q", p.Reason, p.Commands)
+	}
+}
+
+func TestServeFaultAChangedRepoIsNoFailedRead(t *testing.T) { // AC8 (4)
+	w := &worker{s: &server{}, kick: make(chan struct{}, 1)}
+	p := &pair{w: w}
+	p.sawRead(context.Background(), errChanged)
+	if p.blind || len(w.kick) != 0 {
+		t.Fatalf("blind %t, asked %d", p.blind, len(w.kick))
 	}
 }

@@ -411,3 +411,109 @@ func TestMachineCmdFaultUninstallOfADeletedBareRepoNamesNoOther(t *testing.T) { 
 		t.Fatalf("exit %d %s %s", code, out, errOut)
 	}
 }
+
+// offThenRenamed adds e.repo, turns it off and gives its origin another key,
+// with rename before the uninstall or after it.
+func offThenRenamed(t *testing.T, renameFirst bool) *ienv {
+	t.Helper()
+	e := newIenv(t)
+	e.login()
+	if code, out, errOut := e.add(e.repo); code != 0 {
+		t.Fatalf("install: %d %s %s", code, out, errOut)
+	}
+	rename := func() { e.git(e.repo, "remote", "set-url", "origin", "git@github.com:Org2/B.git") }
+	if renameFirst {
+		rename()
+	}
+	if code, out, errOut := e.cli("uninstall", "--repo", e.repo); code != 0 {
+		t.Fatalf("uninstall: %d %s %s", code, out, errOut)
+	}
+	if !renameFirst {
+		rename()
+	}
+	return e
+}
+
+// statusNext is the next steps of status --repo.
+func (e *ienv) statusNext() []string {
+	e.t.Helper()
+	_, out, _ := e.cli("status", "--repo", e.repo, "--json")
+	return report1(e.t, out).NextAction
+}
+
+// With no team, allow cannot be shown as a command to run.
+func TestMachineCmdFaultAnOffRepoWithNoTeamIsShownInstall(t *testing.T) { // AC4 (1)
+	e := offThenRenamed(t, true)
+	if next := e.statusNext(); len(next) != 1 || !strings.HasPrefix(next[0], "rig-relay install --repo ") {
+		t.Errorf("status --repo: %q", next)
+	}
+	e.service()
+	if p := e.waitPair(e.repo, e.server, multi.Off); len(p.Commands) != 1 || !strings.HasPrefix(p.Commands[0], "rig-relay install --repo ") {
+		t.Errorf("status.json: %q", p.Commands)
+	}
+}
+
+// allow turns on a record of the key of now only, so it is not shown for one of
+// an older key.
+func TestMachineCmdFaultAnOffRecordOfAnOldKeyIsShownInstall(t *testing.T) { // AC4 (2)
+	e := offThenRenamed(t, false)
+	e.allow("github.com/Org2/*")
+	next := e.statusNext()
+	if len(next) != 1 || !strings.HasPrefix(next[0], "rig-relay install --repo ") {
+		t.Fatalf("status --repo: %q", next)
+	}
+	if code, out, errOut := e.shown("", next[0]); code != 0 || !e.record().On {
+		t.Fatalf("%q: %d %s %s %+v", next[0], code, out, errOut, e.record())
+	}
+}
+
+func TestMachineCmdFaultUninstallRevokesOnceForAGitDirectoryMovedApart(t *testing.T) { // AC8 (1)
+	e := newIenv(t)
+	g1 := e.apart("separate")
+	e.login()
+	if code, out, errOut := e.add(e.repo); code != 0 {
+		t.Fatalf("install: %d %s %s", code, out, errOut)
+	}
+	cid, _, _ := strings.Cut(strings.TrimPrefix(e.records()[0].Account, "svc:"), "@")
+	// As an older relay left it: the token's id in config.json.
+	k, err := e.cred(e.records()[0].Account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = relayconf.UpdateSaved(filepath.Join(e.cfgDir, "config.json"), "", func(s *relayconf.Saved) error {
+		s.Clones[cid] = relayconf.Clone{Path: e.repo, ServiceTokenID: k.ID}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.git(e.repo, "init", "-q", "--separate-git-dir="+filepath.Join(t.TempDir(), "two.git"))
+	if _, err := os.Stat(g1); !errors.Is(err, fs.ErrNotExist) || len(e.records()) != 1 {
+		t.Fatalf("G1 %v, records %+v", err, e.records())
+	}
+	deletes := len(e.deletes())
+	code, out, errOut := e.cli("uninstall", "--repo", e.repo)
+	if n := len(e.deletes()) - deletes; code != 0 || n != 1 || strings.Count(out, "service token revoked") != 1 {
+		t.Fatalf("exit %d, %d revokes: %s %s", code, n, out, errOut)
+	}
+}
+
+func TestMachineCmdFaultUninstallDoesNotNameARepoThatWasOff(t *testing.T) { // AC8 (2)
+	e := newIenv(t)
+	e.apart("separate")
+	e.login()
+	for _, c := range [][]string{{"install", "--rig", filepath.Join(e.bin, "rig")}, {"uninstall"}} {
+		if code, out, errOut := e.cli(c[0], append([]string{"--repo", e.repo}, c[1:]...)...); code != 0 {
+			t.Fatalf("%v: %d %s %s", c, code, out, errOut)
+		}
+	}
+	other := e.otherHQ()
+	e.allowAt("github.com/Org/*", other.url())
+	if err := os.RemoveAll(e.repo); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errOut := e.cli("uninstall", "--repo", e.repo)
+	if r := e.machineFile().Repos; code != 0 || len(r) != 2 || strings.Contains(out, "also turned off") {
+		t.Fatalf("exit %d, records %+v: %s %s", code, r, out, errOut)
+	}
+}
