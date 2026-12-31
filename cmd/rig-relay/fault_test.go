@@ -318,6 +318,58 @@ func TestMachineCmdFaultUninstallOfAGoneFolderKeepsAMovedReposLogin(t *testing.T
 	}
 }
 
+// Row 4b: the folder is gone, the repo that had it is still there, and a copy of
+// it elsewhere uses its login.
+func TestMachineCmdFaultUninstallOfAGoneWorktreeKeepsACopysLogin(t *testing.T) { // AC3
+	e := newIenv(t)
+	e.login()
+	root := e.real(t.TempDir())
+	src, x, x3, w := filepath.Join(root, "src"), filepath.Join(root, "x.git"), filepath.Join(root, "x3.git"), filepath.Join(root, "w")
+	e.git(root, "init", "-q", "-b", "main", src)
+	e.git(src, "commit", "-q", "--allow-empty", "-m", "a")
+	e.git(root, "clone", "-q", "--bare", src, x)
+	e.git(x, "worktree", "add", "-q", w, "main")
+	e.git(x, "remote", "set-url", "origin", "git@github.com:Org/X.git")
+	if code, out, errOut := e.add(w); code != 0 {
+		t.Fatalf("install x: %d %s %s", code, out, errOut)
+	}
+	e.git(x, "worktree", "remove", w)
+	if out, err := exec.Command("/bin/cp", "-R", x, x3).CombinedOutput(); err != nil {
+		t.Fatalf("cp: %v %s", err, out)
+	}
+	if code, out, errOut := e.add(x3); code != 0 {
+		t.Fatalf("install x3: %d %s %s", code, out, errOut)
+	}
+	before, _ := recordOf(e.machineFile(), x3, e.server)
+	if old, _ := recordOf(e.machineFile(), x, e.server); old.Path != w || !strings.HasPrefix(before.Account, "svc:") || old.Account != before.Account {
+		t.Fatalf("records %+v", e.machineFile().Repos)
+	}
+	k, err := e.cred(before.Account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deletes := len(e.deletes())
+	code, out, errOut := e.cli("uninstall", "--repo", w)
+	if code != 0 || len(e.deletes()) != deletes || !e.hasK(before.Account) {
+		t.Errorf("exit %d, %d revokes, login kept %t: %s %s", code, len(e.deletes())-deletes, e.hasK(before.Account), out, errOut)
+	}
+	if r, _ := recordOf(e.machineFile(), x3, e.server); !r.On || r.Account != before.Account {
+		t.Errorf("x3 record %+v", r)
+	}
+	e.wantOff(x)
+	if strings.Contains(out+errOut, x3) {
+		t.Errorf("the copy is named: %s%s", out, errOut)
+	}
+	sent := len(e.hq.calls("POST", "/v1/events"))
+	_ = os.Remove(state.NewReader(x3, e.server).CursorPath())
+	e.service()
+	e.until("x3 delivers with its login", func() bool {
+		return slices.ContainsFunc(e.hq.calls("POST", "/v1/events")[sent:], func(r hqReq) bool {
+			return r.Token == k.Token && strings.Contains(r.Body, "github.com/Org/X")
+		})
+	})
+}
+
 // The moved repo's record names the gone folder too, as the old one does.
 func TestMachineCmdFaultUninstallDoesNotNameTheOldGitDirectoryOfAMovedRepo(t *testing.T) { // AC3
 	for name, tokenID := range map[string]bool{"no saved token id": false, "a saved token id": true} {

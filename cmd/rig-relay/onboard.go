@@ -1734,7 +1734,8 @@ func uninstallRepo(ctx context.Context, c common, repo string, getenv func(strin
 	byPath := func() []target {
 		var ts []target
 		for _, r := range slices.Concat(records, gone) {
-			if a := tokenAccount(r); a != "" && !moved(r) {
+			// Nor the login of a live repo elsewhere, as of a copy.
+			if a := tokenAccount(r); a != "" && !moved(r) && !stillNamed(a, ofPath) {
 				cid, _, _ := strings.Cut(strings.TrimPrefix(a, "svc:"), "@")
 				ts = append(ts, target{server: r.Server, id: cid, account: a, rec: saved.Clones[cid].ServiceTokenID})
 			}
