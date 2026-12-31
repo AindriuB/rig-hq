@@ -3,7 +3,9 @@ package main
 import (
 	"errors"
 	"io/fs"
+	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -174,8 +176,9 @@ func TestMachineCmdFaultTheOldRelaysTeamCountsOnlyAtItsServer(t *testing.T) { //
 // uninstallBesideAMovedRepo makes a bare repo with a worktree at w, moves it
 // after the worktree is removed and adds it again, so that two records name one
 // login entry and one of them is not found. at makes what is then at w, before
-// uninstall --repo w. The moved repo must keep its login, unnamed.
-func uninstallBesideAMovedRepo(t *testing.T, at func(e *ienv, w string)) {
+// uninstall --repo w, and says the exit code and the git directory that is then
+// recorded as off, if any. The moved repo must keep its login, unnamed.
+func uninstallBesideAMovedRepo(t *testing.T, at func(e *ienv, w string) (exit int, off string)) {
 	t.Helper()
 	e := newIenv(t)
 	e.login()
@@ -210,14 +213,32 @@ func uninstallBesideAMovedRepo(t *testing.T, at func(e *ienv, w string)) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	at(e, w)
+	exit, off := at(e, w)
 	deletes := len(e.deletes())
 	code, out, errOut := e.cli("uninstall", "--repo", w)
-	if code != 0 || len(e.deletes()) != deletes || !e.hasK(account) {
+	if code != exit || len(e.deletes()) != deletes || !e.hasK(account) {
 		t.Fatalf("exit %d, %d revokes, login kept %t: %s %s", code, len(e.deletes())-deletes, e.hasK(account), out, errOut)
 	}
-	if all := out + errOut; strings.Contains(all, "github.com/Org/X") || strings.Contains(all, x) {
-		t.Errorf("the moved repo is named: %s", all)
+	cid, _, _ := strings.Cut(strings.TrimPrefix(account, "svc:"), "@")
+	for _, moved := range []string{"github.com/Org/X", x, k.ID, cid} {
+		if strings.Contains(out+errOut, moved) {
+			t.Errorf("the moved repo is named by %q: %s%s", moved, out, errOut)
+		}
+	}
+	// w gone, a guess is no "turned off".
+	if exit == 1 && strings.Contains(out, "turned off:") {
+		t.Errorf("out %s", out)
+	}
+	want := map[string]bool{x: true, x2: true} // by git directory: on
+	if off != "" {
+		want[off] = false
+	}
+	got := map[string]bool{}
+	for _, r := range e.machineFile().Repos {
+		got[filepath.Clean(r.CommonDir)] = r.On
+	}
+	if !maps.Equal(got, want) || len(e.machineFile().Repos) != len(want) {
+		t.Errorf("records %+v, want on by git directory %v", e.machineFile().Repos, want)
 	}
 	sent := len(e.hq.calls("POST", "/v1/events"))
 	_ = os.Remove(state.NewReader(x2, e.server).CursorPath())
@@ -251,13 +272,14 @@ func TestMachineCmdFaultUninstallOfANewCloneKeepsAMovedReposLogin(t *testing.T) 
 		"no clone id, a path an older relay saved": {saved: true},
 	} {
 		t.Run(name, func(t *testing.T) {
-			uninstallBesideAMovedRepo(t, func(e *ienv, w string) {
+			uninstallBesideAMovedRepo(t, func(e *ienv, w string) (int, string) {
 				n := e.newRepo(w, "N")
+				off := filepath.Join(n, ".git")
 				if c.saved {
 					e.savedClone(relayconf.Clone{Path: w})
 				}
 				if !c.cloneID {
-					return
+					return 0, off
 				}
 				dir, err := state.Open(filepath.Join(n, ".git"), e.server)
 				if err != nil {
@@ -266,6 +288,7 @@ func TestMachineCmdFaultUninstallOfANewCloneKeepsAMovedReposLogin(t *testing.T) 
 				if _, err := dir.CloneID(); err != nil {
 					t.Fatal(err)
 				}
+				return 0, off
 			})
 		})
 	}
@@ -278,13 +301,16 @@ func TestMachineCmdFaultUninstallOfAGoneFolderKeepsAMovedReposLogin(t *testing.T
 		"a path an older relay saved": true,
 	} {
 		t.Run(name, func(t *testing.T) {
-			uninstallBesideAMovedRepo(t, func(e *ienv, w string) {
+			uninstallBesideAMovedRepo(t, func(e *ienv, w string) (int, string) {
 				if _, err := os.Stat(w); !errors.Is(err, fs.ErrNotExist) {
 					t.Fatalf("w is there: %v", err)
 				}
-				if saved {
-					e.savedClone(relayconf.Clone{Path: w})
+				if !saved {
+					return 0, ""
 				}
+				// Only config.json knows w: it is off by a guess, with a warning.
+				e.savedClone(relayconf.Clone{Path: w})
+				return 1, filepath.Join(w, ".git")
 			})
 		})
 	}
@@ -594,5 +620,275 @@ func TestMachineCmdFaultUninstallDoesNotNameARepoThatWasOff(t *testing.T) { // A
 	code, out, errOut := e.cli("uninstall", "--repo", e.repo)
 	if r := e.machineFile().Repos; code != 0 || len(r) != 2 || strings.Contains(out, "also turned off") {
 		t.Fatalf("exit %d, records %+v: %s %s", code, r, out, errOut)
+	}
+}
+
+// wantOff fails unless git directory dir has a record and each one is off.
+func (e *ienv) wantOff(dir string) {
+	e.t.Helper()
+	n := 0
+	for _, r := range e.machineFile().Repos {
+		if filepath.Clean(r.CommonDir) == dir {
+			n++
+			if r.On {
+				e.t.Errorf("on: %+v", r)
+			}
+		}
+	}
+	if n == 0 {
+		e.t.Errorf("no record of %s: %+v", dir, e.machineFile().Repos)
+	}
+}
+
+// olderMoved is a clone that an older relay saved at w, then moved and added at
+// a second server, so that only config.json knows w.
+type olderMoved struct {
+	*ienv
+	other *hqFake
+	w     string
+	a, b  string // the login entry at e.server and at other
+}
+
+// newOlderMoved saves server, "A" for e.server, and tokenID in config.json. With
+// "B" for tokenID, the entry at other holds old-id and config.json does too.
+func newOlderMoved(t *testing.T, server, tokenID string) olderMoved {
+	t.Helper()
+	e := newIenv(t)
+	e.repo = e.real(e.repo)
+	if server == "A" {
+		server = e.server
+	}
+	record := ""
+	if tokenID != "" {
+		record = `,"service_token_id":"old-id"`
+	}
+	m := olderMoved{ienv: e, w: e.repo}
+	m.a = e.oldInstall(server, record)
+	if err := os.Rename(m.w, m.w+"2"); err != nil {
+		t.Fatal(err)
+	}
+	m.other = e.otherHQ()
+	if code, out, errOut := e.installAt("", m.w+"2", m.other.url()); code != 0 {
+		t.Fatalf("install at b: %d %s %s", code, out, errOut)
+	}
+	cid, _, _ := strings.Cut(strings.TrimPrefix(m.a, "svc:"), "@")
+	m.b = svcAccount(m.other.url(), cid)
+	if tokenID == "B" {
+		k, err := e.cred(m.b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.setK(m.b, `{"kind":"bearer","token":"`+k.Token+`","id":"old-id"}`)
+	}
+	if got := e.saved(); got.Server != server || got.Clones[cid].Path != m.w || !e.hasK(m.a) || !e.hasK(m.b) {
+		t.Fatalf("saved %+v", got)
+	}
+	return m
+}
+
+// uninstallW runs uninstall --repo w, with --server other if named.
+func (m olderMoved) uninstallW(named bool) (int, string, string) {
+	m.t.Helper()
+	args := append([]string{"uninstall", "--repo", m.w}, m.bareFlags("--server")...)
+	if named {
+		args = append(args, "--server", m.other.url())
+	}
+	return m.run("", args...)
+}
+
+// check fails unless uninstall exits with code, leaves the login at other alone,
+// records w/.git as off and, as revoked says, revoked old-id at e.server.
+func (m olderMoved) check(named bool, code int, revoked, printed bool) {
+	m.t.Helper()
+	got, out, errOut := m.uninstallW(named)
+	if got != code {
+		m.t.Errorf("exit %d, want %d: %s %s", got, code, out, errOut)
+	}
+	dels := m.deletes()
+	if revoked && (len(dels) != 1 || !strings.HasSuffix(dels[0].Path, "/old-id") || m.hasK(m.a)) {
+		m.t.Errorf("not revoked at a: %+v %s %s", dels, out, errOut)
+	}
+	if !revoked && len(dels) != 0 {
+		m.t.Errorf("revoked at a: %+v", dels)
+	}
+	if d := m.other.calls("DELETE", "/v1/relay-tokens/"); len(d) != 0 || !m.hasK(m.b) {
+		m.t.Errorf("the login at b ended: %+v", d)
+	}
+	if strings.Contains(out+errOut, "old-id") != printed {
+		m.t.Errorf("old-id printed, want %t: %s %s", printed, out, errOut)
+	}
+	m.wantOff(filepath.Join(m.w, ".git"))
+}
+
+// A copy and a move look the same: w, away, is off even with its login named by
+// a copy.
+func TestMachineCmdFaultUninstallOfACopiedAwayCloneRecordsItOff(t *testing.T) { // T2, row 7
+	e := newIenv(t)
+	e.repo = e.real(e.repo)
+	account := e.oldInstall(e.server, "")
+	w, c := e.repo, filepath.Join(e.real(t.TempDir()), "c")
+	if out, err := exec.Command("/bin/cp", "-R", w, c).CombinedOutput(); err != nil {
+		t.Fatalf("cp: %v %s", err, out)
+	}
+	e.git(c, "remote", "set-url", "origin", "git@github.com:Org/C.git") // tells its events from w's
+	if code, out, errOut := e.add(c); code != 0 {
+		t.Fatalf("install c: %d %s %s", code, out, errOut)
+	}
+	if r, _ := recordOf(e.machineFile(), e.common(c), e.server); r.Account != account {
+		t.Fatalf("c names %q, not %q", r.Account, account)
+	}
+	if err := os.Rename(w, w+".away"); err != nil {
+		t.Fatal(err)
+	}
+	if code, out, errOut := e.uninstallSaved(); code != 1 {
+		t.Errorf("uninstall: %d %s %s", code, out, errOut)
+	}
+	e.wantOff(filepath.Join(w, ".git"))
+	if err := os.Rename(w+".away", w); err != nil {
+		t.Fatal(err)
+	}
+	e.allow("github.com/Org/*")
+	e.listed(w)
+	e.service()
+	var p multi.Pair
+	e.until("w is settled", func() bool {
+		s, err := multi.ReadStatus(filepath.Join(e.cfgDir, "status.json"))
+		if err != nil {
+			return false
+		}
+		i := slices.IndexFunc(s.Pairs, func(p multi.Pair) bool {
+			return p.CommonDir == filepath.Join(w, ".git") && (p.State == multi.Off || len(p.Commands) > 0)
+		})
+		if i >= 0 {
+			p = s.Pairs[i]
+		}
+		return i >= 0
+	})
+	if len(p.Commands) > 0 && strings.Contains(p.Commands[0], "new-id") {
+		if code, out, errOut := e.shown("", p.Commands[0]); code != 0 {
+			t.Fatalf("%q: %d %s %s", p.Commands[0], code, out, errOut)
+		}
+	}
+	e.waitPair(w, e.server, multi.Off)
+	if slices.Contains(e.sent(), orgRepo) {
+		t.Errorf("w was sent: %v", e.sent())
+	}
+}
+
+// The saved token is of the server config.json names, whatever --server names.
+func TestMachineCmdFaultUninstallRevokesASavedTokenAtItsServer(t *testing.T) { // T3, row 8
+	for name, down := range map[string]bool{"the server answers": false, "the server is down": true} {
+		t.Run(name, func(t *testing.T) {
+			m := newOlderMoved(t, "A", "A")
+			if down {
+				m.hqDown(true)
+				code, out, errOut := m.uninstallW(true)
+				if code != 1 || !strings.Contains(errOut, "old-id") || !m.hasK(m.a) {
+					t.Fatalf("%d %s %s", code, out, errOut)
+				}
+				return
+			}
+			m.check(true, 1, true, false)
+		})
+	}
+}
+
+// savedNowhere is rows 9, 10, 15 and 16: config.json names no server, so the
+// saved id alone says whose token it is.
+var savedNowhere = map[string]struct {
+	tokenID        string
+	named, printed bool
+}{
+	"another id, --server":  {tokenID: "A", named: true, printed: true},
+	"another id":            {tokenID: "A", printed: true},
+	"the id at b, --server": {tokenID: "B", named: true},
+	"the id at b":           {tokenID: "B"},
+	"no saved id, --server": {named: true},
+}
+
+func TestMachineCmdFaultUninstallOfAnAwayCloneSavedForNoServer(t *testing.T) { // T4, rows 9, 10
+	for name, c := range savedNowhere {
+		t.Run(name, func(t *testing.T) {
+			newOlderMoved(t, "", c.tokenID).check(c.named, 1, false, c.printed)
+		})
+	}
+}
+
+func TestMachineCmdFaultUninstallOfANewCloneWhereASavedOneWas(t *testing.T) { // T5, rows 14, 15, 16
+	for name, named := range map[string]bool{"saved for a server": false, "saved for a server, --server": true} {
+		t.Run(name, func(t *testing.T) {
+			m := newOlderMoved(t, "A", "A")
+			m.newRepo(m.w, "N")
+			m.check(named, 0, true, false)
+		})
+	}
+	for name, c := range savedNowhere {
+		t.Run(name, func(t *testing.T) {
+			m := newOlderMoved(t, "", c.tokenID)
+			m.newRepo(m.w, "N")
+			code := 0
+			if c.printed {
+				code = 1
+			}
+			m.check(c.named, code, false, c.printed)
+			m.check(c.named, code, false, c.printed) // the same again
+		})
+	}
+}
+
+// The record of the folder itself is turned off, though a moved repo names its
+// login.
+func TestMachineCmdFaultUninstallTurnsOffTheFoldersOwnRecord(t *testing.T) { // T6, row 2
+	e := newIenv(t)
+	e.repo = e.real(e.repo)
+	e.login()
+	w, w2 := e.repo, e.repo+"2"
+	if code, out, errOut := e.add(w); code != 0 {
+		t.Fatalf("install: %d %s %s", code, out, errOut)
+	}
+	account := e.record().Account
+	if err := os.Rename(w, w2); err != nil {
+		t.Fatal(err)
+	}
+	if code, out, errOut := e.add(w2); code != 0 {
+		t.Fatalf("install moved: %d %s %s", code, out, errOut)
+	}
+	k, err := e.cred(account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deletes := len(e.deletes())
+	code, out, errOut := e.cli("uninstall", "--repo", w)
+	if code != 0 || !strings.Contains(out, "turned off: "+w+"\n") || len(e.deletes()) != deletes || !e.hasK(account) {
+		t.Errorf("exit %d, %d revokes: %s %s", code, len(e.deletes())-deletes, out, errOut)
+	}
+	e.wantOff(filepath.Join(w, ".git"))
+	sent := len(e.hq.calls("POST", "/v1/events"))
+	_ = os.Remove(state.NewReader(filepath.Join(w2, ".git"), e.server).CursorPath())
+	e.service()
+	e.until("w2 delivers with its login", func() bool {
+		return slices.ContainsFunc(e.hq.calls("POST", "/v1/events")[sent:], func(r hqReq) bool { return r.Token == k.Token })
+	})
+}
+
+// A saved clone that moved to a repo that is there is not listed as maybe live.
+func TestMachineCmdFaultUninstallElsewhereDoesNotListAMovedClonesToken(t *testing.T) { // T7
+	e := newIenv(t)
+	e.repo = e.real(e.repo)
+	account := e.oldInstall(e.server, `,"service_token_id":"old-id"`)
+	z, z2 := e.repo, e.repo+"2"
+	if err := os.Rename(z, z2); err != nil {
+		t.Fatal(err)
+	}
+	if code, out, errOut := e.add(z2); code != 0 {
+		t.Fatalf("install: %d %s %s", code, out, errOut)
+	}
+	if got := e.saved().Clones; len(got) != 1 || !e.hasK(account) {
+		t.Fatalf("saved %+v", got)
+	}
+	code, out, errOut := e.cli("uninstall", "--repo", filepath.Join(t.TempDir(), "gone"))
+	cid, _, _ := strings.Cut(strings.TrimPrefix(account, "svc:"), "@")
+	if code != 0 || !strings.Contains(errOut, "no install found") || strings.Contains(out+errOut, "old-id") || strings.Contains(out+errOut, cid) {
+		t.Errorf("%d %s %s", code, out, errOut)
 	}
 }
