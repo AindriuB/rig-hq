@@ -223,7 +223,8 @@ type want struct {
 }
 
 // check runs uninstall and compares; cid is the clone that old-id is saved for.
-func (l *leftover) check(cid, id string, w want, extra ...string) {
+// It returns what was printed.
+func (l *leftover) check(cid, id string, w want, extra ...string) string {
 	l.t.Helper()
 	before := l.revokes()
 	code, all := l.uninstall(extra...)
@@ -243,6 +244,7 @@ func (l *leftover) check(cid, id string, w want, extra ...string) {
 	if kept := l.recordID(cid) == id; kept != w.kept {
 		l.t.Errorf("%s kept %t, want %t", id, kept, w.kept)
 	}
+	return all
 }
 
 // wantOffHere fails unless the folder is recorded as off, at each of servers too.
@@ -891,9 +893,13 @@ func TestMachineCmdLeftoverAGoneFolderBehindALink(t *testing.T) { // AC6, V7
 			}
 			l.gone()
 			w.printed = false
-			l.check(l.cid, "old-id", w)
+			all := l.check(l.cid, "old-id", w)
 			if recorded {
 				l.wantOff(filepath.Join(l.repo, ".git"))
+				// f-sm59: as row 1, the folder is not named as another repo.
+				if strings.Contains(all, "also ") {
+					t.Errorf("another repo is named: %s", all)
+				}
 			} else {
 				rel, err := filepath.Rel(a, l.repo)
 				if err != nil {
@@ -1064,5 +1070,205 @@ func TestMachineCmdLeftoverFateOfASavedID(t *testing.T) { // AC6
 	}
 	if n != 288 {
 		t.Errorf("%d combinations", n)
+	}
+}
+
+// mayBeLive is the line for a token of the folder that was not revoked.
+func mayBeLive(id string) string {
+	return "the service token " + id + " may be live; revoke it with: rig-hq admin token revoke " + id
+}
+
+// f-khd0: the clone-id of the folder cannot be read, so nothing is revoked, and
+// every token of the folder is printed or listed by the tables.
+func TestMachineCmdLeftoverAnUnreadableCloneID(t *testing.T) { // AC6
+	run := func(l *leftover) string {
+		l.t.Helper()
+		shut(l.t, filepath.Join(l.repo, ".git", "rig-relay", "clone-id"))
+		before := len(l.revokes())
+		code, all := l.uninstall("--server", l.a)
+		if code != 1 || len(l.revokes()) != before {
+			l.t.Errorf("exit %d, revokes %q: %s", code, l.revokes(), all)
+		}
+		return all
+	}
+	for name, saved := range map[string]string{"an entry": "", "an entry that replaced the saved id": "old-id", "the entry of the saved id": "a-id"} {
+		t.Run(name, func(t *testing.T) {
+			l := newLeftover(t)
+			l.own(l.a, l.entry(l.a, l.cid, "a-id"))
+			server := l.a
+			if saved == "a-id" { // with no server, the two ids are compared
+				server = ""
+			}
+			if saved != "" {
+				l.old(server, l.cid, l.repo, saved)
+			}
+			all := run(l)
+			contain(t, all, mayBeLive("a-id"))
+			if saved != "" {
+				contain(t, all, mayBeLive(saved))
+			}
+			if n := strings.Count(all, mayBeLive("a-id")); n != 1 {
+				t.Errorf("a-id printed %d times: %s", n, all)
+			}
+		})
+	}
+	t.Run("row 29b", func(t *testing.T) {
+		l, z := sharedWithZ(t, true)
+		all := run(l)
+		contain(t, all, l.listed(z))
+		if strings.Contains(all, mayBeLive("old-id")) || strings.Contains(all, "b-id") {
+			t.Errorf("z's token is not the folder's, and b-id is a live login: %s", all)
+		}
+	})
+	t.Run("a live entry at home", func(t *testing.T) {
+		l := newLeftover(t)
+		account := l.entry(l.a, l.cid, "a-id")
+		l.own(l.a, account)
+		l.live(l.a, account)
+		l.old(l.a, l.cid, l.repo, "old-id")
+		if all := run(l); strings.Contains(all, "a-id") || strings.Contains(all, "old-id") {
+			t.Errorf("a live repo's login is named: %s", all)
+		}
+	})
+	t.Run("an entry that cannot be read", func(t *testing.T) {
+		l := newLeftover(t)
+		account := svcAccount(l.a, l.cid)
+		l.setK(account, "{")
+		l.own(l.a, account)
+		contain(t, run(l), "the keychain ("+account+") could not be read")
+	})
+	t.Run("a server with no settings", func(t *testing.T) {
+		l := newLeftover(t)
+		account := svcAccount("http://relay.example.invalid", l.cid)
+		l.own("http://relay.example.invalid", account)
+		contain(t, run(l), "could not be checked", "(account "+account+")")
+	})
+	t.Run("a missing entry", func(t *testing.T) {
+		l := newLeftover(t)
+		account := svcAccount(l.a, l.cid)
+		l.own(l.a, account)
+		if all := run(l); strings.Contains(all, account) {
+			t.Errorf("nothing is in the store: %s", all)
+		}
+	})
+}
+
+// dangle makes link a link to target and removes the folder behind it.
+func dangle(t *testing.T, link, target, folder string) {
+	t.Helper()
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(folder); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// f-ac03: the folder is itself a link whose target is gone.
+func TestMachineCmdLeftoverADanglingLinkToTheFolder(t *testing.T) { // AC6, V7
+	t.Run("recorded at the link, asked at the target", func(t *testing.T) {
+		e := newIenv(t)
+		e.login()
+		w := e.real(e.repo)
+		e.repo = w
+		if code, out, errOut := e.install(); code != 0 {
+			t.Fatalf("install: %d %s %s", code, out, errOut)
+		}
+		account := svcAccount(e.server, e.cloneIDOf(w))
+		n := filepath.Join(e.real(t.TempDir()), "n")
+		if err := os.Rename(w, n); err != nil {
+			t.Fatal(err)
+		}
+		dangle(t, w, n, n)
+		before := len(e.deletes())
+		code, out, errOut := e.run("", append([]string{"uninstall", "--repo", n}, e.bareFlags("--server")...)...)
+		if got := len(e.deletes()) - before; code != 0 || got != 1 || e.hasK(account) || strings.Contains(out, "also ") {
+			t.Errorf("exit %d, %d revokes, login kept %t: %s %s", code, got, e.hasK(account), out, errOut)
+		}
+		e.wantOff(filepath.Join(w, ".git"))
+	})
+	t.Run("recorded at the target, asked at a relative link", func(t *testing.T) {
+		l := newLeftover(t)
+		n := l.repo
+		l.own(l.a, l.entry(l.a, l.cid, "a-id"))
+		l.repo = filepath.Join(filepath.Dir(n), "w")
+		dangle(t, l.repo, filepath.Base(n), n)
+		code, all := l.uninstall()
+		if got := l.revokes(); code != 0 || !slices.Equal(got, []string{"A a-id svc-a-id"}) || strings.Contains(all, "also ") {
+			t.Errorf("exit %d, revokes %q: %s", code, got, all)
+		}
+		l.wantOff(filepath.Join(n, ".git"))
+	})
+	t.Run("only config.json knows the target", func(t *testing.T) {
+		l := newLeftover(t)
+		n := l.repo
+		l.old(l.a, l.cid, n, "old-id")
+		l.repo = filepath.Join(filepath.Dir(n), "w")
+		dangle(t, l.repo, n, n)
+		l.check(l.cid, "old-id", want{exit: 1, revokes: []string{"A old-id tok"}})
+		// The guess is at the target, where the folder would come back.
+		l.wantOff(filepath.Join(n, ".git"))
+	})
+}
+
+func TestMachineCmdLeftoverALinkLoop(t *testing.T) {
+	loop := filepath.Join(t.TempDir(), "loop")
+	if err := os.Symlink("loop", loop); err != nil {
+		t.Fatal(err)
+	}
+	if sameDir(loop, loop+"x") || !sameDir(loop, loop) {
+		t.Error("a loop names only itself")
+	}
+}
+
+// f-tq89: whether z uses the entry that holds old-id cannot be told.
+func TestMachineCmdLeftoverAnEntryOfUnknownLivenessHoldsTheSavedID(t *testing.T) { // AC6
+	l := newLeftover(t)
+	account := l.entry(l.b, l.cid, "old-id")
+	l.own(l.b, account)
+	z := l.newRepo(t.TempDir(), "Repo")
+	l.record(filepath.Join(z, ".git"), z, l.b, account)
+	l.old("", l.cid, l.repo, "old-id")
+	shut(t, z)
+	contain(t, l.none(1, "--server", l.a), mayBeLive("old-id"))
+}
+
+// f-m7j3 (1): the entry at A is derived only from z's clone id.
+func TestMachineCmdLeftoverAListedEntry(t *testing.T) { // AC6, row 29b
+	for name, held := range map[string]string{"with an id": `a-id`, "unreadable": "", "missing": "-"} {
+		t.Run(name, func(t *testing.T) {
+			l, z := sharedWithZ(t, true)
+			account, lines := svcAccount(l.a, l.cid), 1
+			line := "may still be live (clone " + l.cid + "); revoke it with: rig-relay uninstall --repo " + shellQuote(z)
+			switch held {
+			case "-": // only the line of old-id
+			case "":
+				l.setK(account, "{")
+				line, lines = "a service token of clone "+l.cid+" may still be live; revoke it with: rig-relay uninstall --repo "+shellQuote(z), 2
+			default:
+				l.entry(l.a, l.cid, held)
+				line, lines = "a service token "+held+" "+line, 2
+			}
+			all := l.none(0, "--server", l.b)
+			contain(t, all, l.listed(z))
+			if held != "-" {
+				contain(t, all, line)
+			}
+			if n := strings.Count(all, "may still be live"); n != lines {
+				t.Errorf("%d lines, want %d: %s", n, lines, all)
+			}
+		})
+	}
+}
+
+// f-m7j3 (2): a record that is off needs no look at its git directory.
+func TestMachineCmdLeftoverAnOffRecordThatCannotBeRead(t *testing.T) { // AC6, row 29b
+	l, z := sharedWithZ(t, true)
+	l.editMachine(func(f *machine.File) { f.Repos[len(f.Repos)-1].On = false })
+	shut(t, z)
+	before := len(l.revokes())
+	code, all := l.uninstall("--server", l.b)
+	if got := l.revokes(); code != 0 || len(got) != before+1 || !slices.Contains(got, "B b-id svc-b-id") {
+		t.Errorf("exit %d, revokes %q: %s", code, got, all)
 	}
 }

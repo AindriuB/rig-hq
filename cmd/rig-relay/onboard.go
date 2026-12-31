@@ -207,16 +207,28 @@ func sameDir(a, b string) bool {
 	return a != "" && b != "" && (realPath(a) == realPath(b) || sameFile(a, b))
 }
 
-// realPath is p with the links of its longest existing part resolved.
-func realPath(p string) string {
-	p = filepath.Clean(p)
+// realPath is p with its links resolved, also those whose target is gone.
+func realPath(p string) string { return follow(filepath.Clean(p), 40) }
+
+// follow resolves p, taking at most links links that dangle.
+func follow(p string, links int) string {
 	if r, err := filepath.EvalSymlinks(p); err == nil {
 		return r
 	}
-	if dir := filepath.Dir(p); dir != p {
-		return filepath.Join(realPath(dir), filepath.Base(p))
+	dir := filepath.Dir(p)
+	if dir == p {
+		return p
 	}
-	return p
+	dir = follow(dir, links)
+	p = filepath.Join(dir, filepath.Base(p))
+	to, err := os.Readlink(p)
+	if err != nil || links == 0 {
+		return p
+	}
+	if !filepath.IsAbs(to) {
+		to = filepath.Join(dir, to)
+	}
+	return follow(to, links-1)
 }
 
 // localEvents counts the events rig would still send past the cursor (from the
@@ -1503,7 +1515,7 @@ func offDir(gitDir, given string, id identity, records []machine.Repo, saved rel
 	}
 	for _, r := range saved.Clones {
 		if sameDir(r.Path, given) {
-			return filepath.Join(given, ".git")
+			return filepath.Join(realPath(given), ".git")
 		}
 	}
 	return ""
@@ -2042,15 +2054,47 @@ func uninstallRepo(ctx context.Context, c common, repo string, getenv func(strin
 		fmt.Fprintf(stderr, "%s; revoke it with: %s\n", what, again(saved.Clones[cid].Path))
 	}
 
+	var secrets []string
+	mayBeLive := func(id string) {
+		fmt.Fprintf(stderr, "the service token %s may be live; revoke it with: rig-hq admin token revoke %s\n", id, id)
+	}
+	// unread prints an entry that gives no token to revoke, and says whether it
+	// is one.
+	unread := func(i int) bool {
+		e, account := entries[i], targets[i].account
+		switch {
+		case e.s.cause != nil:
+			fmt.Fprintf(stderr, "rig-relay: uninstall: the service token could not be checked: %v; a token may still be live (account %s)\n", e.s.cause, account)
+			exit = 1
+		case errors.Is(e.err, secret.ErrNotFound):
+		case e.err != nil: // it may be live
+			exit = 1
+			fmt.Fprintf(stderr, "rig-relay: uninstall: the service token in the keychain (%s) could not be read: %s; it may still be live\n", account, onboard.Redact(e.err.Error(), secrets...))
+		default:
+			return false
+		}
+		return true
+	}
+
 	switch {
 	case id.cause != nil: // not known: no DELETE
 		fmt.Fprintf(stderr, "rig-relay: uninstall: could not tell whether this clone has a service token: %v; a token may still be live\n", id.cause)
 		if recordsErr != nil {
 			fmt.Fprintf(stderr, "rig-relay: uninstall: the records could not be read: %v\n", recordsErr)
 		}
+		printed := map[string]bool{}
+		for i := range targets {
+			if !unread(i) {
+				printed[entries[i].k.ID] = true
+				mayBeLive(entries[i].k.ID)
+			}
+		}
 		for _, cid := range slices.Sorted(maps.Keys(fates)) {
-			if rec := saved.Clones[cid].ServiceTokenID; fates[cid] != fateSilent {
-				fmt.Fprintf(stderr, "the service token %s may be live; revoke it with: rig-hq admin token revoke %s\n", rec, rec)
+			switch rec := saved.Clones[cid].ServiceTokenID; {
+			case fates[cid] == fateList:
+				listed(cid, rec)
+			case fates[cid] != fateSilent && !printed[rec]:
+				mayBeLive(rec)
 			}
 		}
 		return 1
@@ -2068,7 +2112,6 @@ func uninstallRepo(ctx context.Context, c common, repo string, getenv func(strin
 		}
 	}
 
-	var secrets []string
 	keep := func(id, why string) {
 		fmt.Fprintf(stderr, "rig-relay: uninstall: the service token %s was not revoked: %s\n", id, onboard.Redact(why, secrets...))
 		fmt.Fprintf(stderr, "revoke it with: rig-hq admin token revoke %s\nor when HQ is reachable, rerun: %s\n", id, again(given))
@@ -2116,16 +2159,12 @@ func uninstallRepo(ctx context.Context, c common, repo string, getenv func(strin
 		return hqClient(s.cfg.Server, staticFn(d.Token)).RevokeServiceToken(ctx, id)
 	}
 	for i, tg := range targets {
+		if unread(i) {
+			continue
+		}
 		e := entries[i]
-		k, s, kerr, account := e.k, e.s, e.err, tg.account
+		k, s, account := e.k, e.s, tg.account
 		switch {
-		case s.cause != nil:
-			fmt.Fprintf(stderr, "rig-relay: uninstall: the service token could not be checked: %v; a token may still be live\n", s.cause)
-			exit = 1
-		case errors.Is(kerr, secret.ErrNotFound):
-		case kerr != nil: // K unreadable: it may be live
-			exit = 1
-			fmt.Fprintf(stderr, "rig-relay: uninstall: the service token in the keychain (%s) could not be read: %s; it may still be live\n", account, onboard.Redact(kerr.Error(), secrets...))
 		case e.live == liveUnknown:
 			exit = 1
 			fmt.Fprintf(stderr, "rig-relay: uninstall: the service token %s may be live, as it cannot be told whether a repo uses it; revoke it with: rig-hq admin token revoke %s\n", k.ID, k.ID)
@@ -2171,7 +2210,7 @@ func uninstallRepo(ctx context.Context, c common, repo string, getenv func(strin
 		case fateList:
 			listed(cid, rec)
 		case fatePrint:
-			fmt.Fprintf(stderr, "the service token %s may be live; revoke it with: rig-hq admin token revoke %s\n", rec, rec)
+			mayBeLive(rec)
 			exit = 1
 		case fateAskHome:
 			s := resolve(home)
@@ -2198,7 +2237,6 @@ func uninstallRepo(ctx context.Context, c common, repo string, getenv func(strin
 		others := saved
 		others.Clones = maps.Clone(saved.Clones)
 		maps.DeleteFunc(others.Clones, func(cid string, r relayconf.Clone) bool {
-			// Or moved on with its login to a repo that is there.
 			return atRepo(r) || r.Path != "" && identify(ctx, r.Path).cloneID != cid && loginLive(cid, r.ServiceTokenID)
 		})
 		s := resolve(home)
@@ -2266,7 +2304,9 @@ func nameOthers(ctx context.Context, stdout io.Writer, f machine.File, cfgPath, 
 	}
 	var dirs []string
 	for _, r := range was {
-		if dir := filepath.Clean(r.CommonDir); dir != own && dir != filepath.Join(own, ".git") && !slices.Contains(dirs, dir) {
+		dir := filepath.Clean(r.CommonDir)
+		ownDir := own != "" && (sameDir(dir, own) || sameDir(dir, filepath.Join(own, ".git")))
+		if !ownDir && !slices.Contains(dirs, dir) {
 			dirs = append(dirs, dir)
 		}
 	}
