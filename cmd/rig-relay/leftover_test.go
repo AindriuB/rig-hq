@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/AindriuB/rig-hq/internal/relay/install"
 	"github.com/AindriuB/rig-hq/internal/relay/machine"
 	"github.com/AindriuB/rig-hq/internal/relay/relayconf"
 	"github.com/AindriuB/rig-hq/internal/relay/state"
@@ -1781,7 +1782,7 @@ func TestMachineCmdLeftoverResolvingAPath(t *testing.T) { // AC6, V7
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got, ok := realPath(at(p)); !ok || got != want {
+		if got, ok := install.Resolve(at(p)); !ok || got != want {
 			t.Errorf("%s: %q, %t, want %q", p, got, ok, want)
 		}
 	}
@@ -1791,12 +1792,12 @@ func TestMachineCmdLeftoverResolvingAPath(t *testing.T) { // AC6, V7
 		"w": "other/D", "wabs": "other/D", "w/.git": "other/D/.git",
 		"a/W": "b/W", "a/W/.git": "b/W/.git", // V7
 	} {
-		if got, ok := realPath(at(p)); !ok || got != at(want) {
+		if got, ok := install.Resolve(at(p)); !ok || got != at(want) {
 			t.Errorf("%s: %q, %t, want %q", p, got, ok, at(want))
 		}
 	}
 	for _, p := range []string{"loop", "loop/y", "p", "locked/in", "locked/gone", "dead", "gx", "viafile", "gone/../D", "file/../D"} {
-		if got, ok := realPath(at(p)); ok {
+		if got, ok := install.Resolve(at(p)); ok {
 			t.Errorf("%s: resolved as %q", p, got)
 		}
 		for _, other := range []string{"D", "other/D", "d"} {
@@ -1809,7 +1810,7 @@ func TestMachineCmdLeftoverResolvingAPath(t *testing.T) { // AC6, V7
 		}
 	}
 	// A relative path is not taken for one at the root.
-	if got, ok := realPath("gone/x"); ok || got != "gone/x" || sameDir("gone/x", "/gone/x") {
+	if got, ok := install.Resolve("gone/x"); ok || got != "gone/x" || sameDir("gone/x", "/gone/x") {
 		t.Errorf("relative: %q, %t", got, ok)
 	}
 }

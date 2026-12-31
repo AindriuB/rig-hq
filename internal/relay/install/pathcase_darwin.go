@@ -34,3 +34,23 @@ func darwinRealPath(p string) (string, error) {
 	}
 	return string(buf[:n]), nil
 }
+
+// pcCaseSensitive is pathconf's _PC_CASE_SENSITIVE.
+const pcCaseSensitive = 11
+
+// diskCase asks pathconf about the names in dir.
+func diskCase(dir string) Case {
+	p, err := syscall.BytePtrFromString(dir)
+	if err != nil {
+		return CaseUnknown
+	}
+	r, _, e := syscall.Syscall(syscall.SYS_PATHCONF, uintptr(unsafe.Pointer(p)), pcCaseSensitive, 0)
+	switch {
+	case e != 0:
+	case r == 0:
+		return CaseIgnored
+	case r == 1:
+		return CaseKept
+	}
+	return CaseUnknown
+}

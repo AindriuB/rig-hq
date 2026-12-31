@@ -6,13 +6,18 @@
 package install
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -85,9 +90,87 @@ func ID(repo string) string {
 	return hex.EncodeToString(sum[:])[:12]
 }
 
+// Resolve is p with its links resolved, also those whose target is gone, one
+// element at a time: ".." goes up from where the links before it lead. It fails
+// on a loop, on an element that cannot be read and on ".." after one that is no
+// folder; the rest of p is then left as written, as cleaning it could name
+// another folder.
+func Resolve(p string) (string, bool) {
+	if r, err := filepath.EvalSymlinks(p); err == nil {
+		return r, true
+	}
+	if !filepath.IsAbs(p) {
+		return p, false
+	}
+	sep := string(filepath.Separator)
+	vol := filepath.VolumeName(p)
+	done := vol + sep
+	rest := strings.Split(filepath.ToSlash(p[len(vol):]), "/")
+	for links := 0; len(rest) > 0; {
+		switch e := rest[0]; e {
+		case "", ".":
+		case "..":
+			if fi, err := os.Lstat(done); err != nil || !fi.IsDir() {
+				return done + sep + strings.Join(rest, sep), false
+			}
+			done = filepath.Dir(done)
+		default:
+			next := filepath.Join(done, e)
+			fi, err := os.Lstat(next)
+			if errors.Is(err, fs.ErrNotExist) || err == nil && fi.Mode()&fs.ModeSymlink == 0 {
+				done = next
+				break
+			}
+			var to string
+			if err == nil {
+				to, err = os.Readlink(next)
+			}
+			if err != nil || links == 40 {
+				return done + sep + strings.Join(rest, sep), false
+			}
+			links++
+			v := filepath.VolumeName(to)
+			to = filepath.ToSlash(to[len(v):])
+			if strings.HasPrefix(to, "/") {
+				done = cmp.Or(v, filepath.VolumeName(done)) + sep
+			}
+			rest = append(strings.Split(to, "/"), rest[1:]...)
+			continue
+		}
+		rest = rest[1:]
+	}
+	return done, true
+}
+
+// Abs is filepath.Abs, except that a path with ".." is resolved as the system
+// resolves it, never cleaned: cleaning "link/.." can name another folder. On
+// Windows the system cleans it too.
+func Abs(p string) (string, error) {
+	full := p
+	if !filepath.IsAbs(p) {
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", err
+		}
+		full = wd + string(filepath.Separator) + p
+	}
+	if runtime.GOOS == "windows" || !slices.Contains(strings.Split(full, "/"), "..") {
+		return filepath.Abs(p)
+	}
+	if r, ok := Resolve(full); ok {
+		return r, nil
+	}
+	why := errors.New("a link or folder in it cannot be followed")
+	var pe *fs.PathError
+	if _, err := os.Stat(full); errors.As(err, &pe) {
+		why = pe.Err
+	}
+	return "", fmt.Errorf("%q cannot be resolved: %w", p, why)
+}
+
 // CanonicalRepo makes p absolute and resolves symlinks. The repo must exist.
 func CanonicalRepo(p string) (string, error) {
-	abs, err := filepath.Abs(p)
+	abs, err := Abs(p)
 	if err != nil {
 		return "", err
 	}
@@ -131,7 +214,7 @@ func AbsRepo(p string) (string, error) {
 	if r, err := CanonicalRepo(p); err == nil {
 		return r, nil
 	}
-	abs, err := filepath.Abs(p)
+	abs, err := Abs(p)
 	if err != nil {
 		return "", err
 	}
