@@ -1627,7 +1627,7 @@ func uninstallRepo(ctx context.Context, c common, repo string, getenv func(strin
 			if gitDir == "" {
 				// Last, when it is known which tokens are revoked.
 				defer func() {
-					nameOthers(ctx, stdout, mf, cfgPath, filepath.Join(given, ".git"), records, was, revoked, false)
+					nameOthers(ctx, stdout, mf, cfgPath, given, records, was, revoked, false)
 				}()
 			}
 		}
@@ -1917,8 +1917,9 @@ func guessed(gitDir, given string, id identity, records []machine.Repo, saved re
 	return false
 }
 
-// nameOthers says which repos uninstall turned off beside the one whose git
-// directory is own, for a folder that is away: each with what turns it back on.
+// nameOthers says which repos uninstall turned off beside the one of the folder
+// own, for a folder that is away: each with what turns it back on. The git
+// directory of own is the folder itself, as for a bare repo, or its .git.
 // was is each record that was on, and revoked the tokens that are gone. With
 // there, the folder is there and now another repo's: the records are of git
 // directories that are not found, and only their logins ended.
@@ -1931,7 +1932,7 @@ func nameOthers(ctx context.Context, stdout io.Writer, f machine.File, cfgPath, 
 	}
 	var dirs []string
 	for _, r := range was {
-		if dir := filepath.Clean(r.CommonDir); dir != own && !slices.Contains(dirs, dir) {
+		if dir := filepath.Clean(r.CommonDir); dir != own && dir != filepath.Join(own, ".git") && !slices.Contains(dirs, dir) {
 			dirs = append(dirs, dir)
 		}
 	}

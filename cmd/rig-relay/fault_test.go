@@ -390,3 +390,24 @@ func TestMachineCmdFaultAShownInstallKeepsTheEnvironmentLabel(t *testing.T) { //
 		keeps(t, line(t, out))
 	})
 }
+
+func TestMachineCmdFaultUninstallOfADeletedBareRepoNamesNoOther(t *testing.T) { // AC6
+	e := newIenv(t)
+	e.login()
+	root := t.TempDir()
+	src, x := filepath.Join(root, "src"), filepath.Join(root, "x.git")
+	e.git(root, "init", "-q", "-b", "main", src)
+	e.git(src, "commit", "-q", "--allow-empty", "-m", "a")
+	e.git(root, "clone", "-q", "--bare", src, x)
+	e.git(x, "remote", "set-url", "origin", "git@github.com:Org/X.git")
+	if code, out, errOut := e.add(x); code != 0 {
+		t.Fatalf("install: %d %s %s", code, out, errOut)
+	}
+	if err := os.RemoveAll(x); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errOut := e.cli("uninstall", "--repo", x)
+	if code != 0 || strings.Count(out, "turned off") != 1 || strings.Contains(out, "also ") {
+		t.Fatalf("exit %d %s %s", code, out, errOut)
+	}
+}
