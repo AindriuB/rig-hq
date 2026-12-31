@@ -75,7 +75,7 @@ func (h *harness) newID(r *testRepo) error {
 // copied waits until r is held as a copy of other, with the command.
 func (h *harness) copied(r, other *testRepo, s *hq) Pair {
 	h.t.Helper()
-	p := h.state(r, s.url(), Held, 10*time.Second)
+	p := h.state(r, s.url(), Held, 30*time.Second)
 	if !strings.Contains(p.Reason, r.path) || !strings.Contains(p.Reason, other.path) ||
 		len(p.Commands) != 1 || p.Commands[0] != "rig-relay new-id --repo '"+r.path+"'" {
 		h.t.Fatalf("reason %q, commands %q", p.Reason, p.Commands)
@@ -92,7 +92,7 @@ func TestServeHoldsACopyUntilItHasAnIDOfItsOwn(t *testing.T) {
 			two.record(h.home)
 			id, entry := h.cloneID(app, s), h.entry(h.account(app, s))
 			h.start()
-			h.arrives(s, app.event(), 10*time.Second)
+			h.arrives(s, app.event(), 30*time.Second)
 			queued := two.event()
 			h.copied(two, app, s)
 			if h.cloneID(two, s) != id || h.entry("svc:"+id+"@"+s.url()) != entry || s.mints() != 1 {
@@ -106,7 +106,7 @@ func TestServeHoldsACopyUntilItHasAnIDOfItsOwn(t *testing.T) {
 			if err := h.newID(two); err != nil {
 				t.Fatal(err)
 			}
-			h.arrives(s, queued, 5*time.Second)
+			h.arrives(s, queued, 30*time.Second)
 			h.bothArrive(s, app, two)
 			got := h.cloneID(two, s)
 			if got == id || h.cloneID(app, s) != id || h.account(two, s) != "svc:"+got+"@"+s.url() {
@@ -155,7 +155,7 @@ func TestServeHoldsOneOfTwoCopiesThatJoinAtOnce(t *testing.T) {
 	close(release)
 	h.arrives(s, other.event(), 15*time.Second)
 	h.copied(held, other, s)
-	eventually(t, 10*time.Second, "one notice", func() bool { return len(h.shown()) == 1 })
+	eventually(t, 30*time.Second, "one notice", func() bool { return len(h.shown()) == 1 })
 	h.stop()
 	h.start()
 	h.arrives(s, other.event(), 15*time.Second)
@@ -196,7 +196,7 @@ func TestServeNewIDRefusesWhileTheIDMayBeInUse(t *testing.T) {
 			c.arrange(h, s, two, id)
 			h.start()
 			var p Pair
-			eventually(t, 10*time.Second, "held with the refusal; status "+h.dump(), func() bool {
+			eventually(t, 30*time.Second, "held with the refusal; status "+h.dump(), func() bool {
 				p, _ = h.pair(two, s.url())
 				return p.State == Held && strings.Contains(p.Reason, c.why)
 			})
@@ -247,8 +247,8 @@ func TestServeShowsTheLockOfARunningPairInsteadOfTheCommand(t *testing.T) {
 		return nil
 	})
 	h.start()
-	h.arrives(s, app.event(), 10*time.Second)
-	eventually(t, 10*time.Second, "the refusal; status "+h.dump(), func() bool {
+	h.arrives(s, app.event(), 30*time.Second)
+	eventually(t, 30*time.Second, "the refusal; status "+h.dump(), func() bool {
 		p, _ := h.pair(app, other.url())
 		return p.State == Held && strings.Contains(p.Reason, "holds a lock") && len(p.Commands) == 0
 	})

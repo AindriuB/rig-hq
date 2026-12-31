@@ -29,8 +29,8 @@ func TestServeFaultTheSignInReasonNamesBothWaysWhenNeitherIsKnown(t *testing.T) 
 			}
 			r := h.repo("app", origin("app"))
 			h.start()
-			h.arrives(s, r.event(), 10*time.Second)
-			h.state(r, s.url(), Delivering, 5*time.Second)
+			h.arrives(s, r.event(), 30*time.Second)
+			h.state(r, s.url(), Delivering, 30*time.Second)
 			if c.restart {
 				h.stop()
 			}
@@ -42,7 +42,7 @@ func TestServeFaultTheSignInReasonNamesBothWaysWhenNeitherIsKnown(t *testing.T) 
 				time.Sleep(time.Second) // the marker is seen
 			}
 			r.event()
-			p := h.state(r, s.url(), SignInRequired, 10*time.Second)
+			p := h.state(r, s.url(), SignInRequired, 30*time.Second)
 			if got := strings.Contains(p.Reason, "--token") && strings.Contains(p.Reason, "--device"); got != c.both {
 				t.Errorf("reason %q", p.Reason)
 			}
@@ -60,7 +60,7 @@ func TestServeFaultTheShownNewIDCarriesTheConfig(t *testing.T) { // AC8 (3)
 	two := h.copyRepo(app, "app2", origin("app"))
 	two.record(h.home)
 	h.start()
-	p := h.state(two, s.url(), Held, 10*time.Second)
+	p := h.state(two, s.url(), Held, 30*time.Second)
 	if want := "rig-relay new-id --repo '" + two.path + "' --config '" + h.configFile() + "'"; !slices.Equal(p.Commands, []string{want}) {
 		t.Fatalf("reason %q, commands %q", p.Reason, p.Commands)
 	}

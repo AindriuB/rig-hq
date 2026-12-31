@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+# Run one package's tests in four processes at the same time. The tests of
+# cmd/rig-relay change the environment and folder, so only processes can.
+set -u
+
+usage() {
+	echo 'usage: test-relay [-race] [--allow-skip] [PACKAGE]' >&2
+	exit 2
+}
+race=
+allow_skip=
+pkg=
+while [ $# -gt 0 ]; do
+	case $1 in
+	-race) race=-race ;;
+	--allow-skip) allow_skip=1 ;;
+	-*) usage ;;
+	*)
+		[ -z "$pkg" ] || usage
+		pkg=$1
+		;;
+	esac
+	shift
+done
+if [ -z "$pkg" ]; then
+	cd "$(dirname "$0")/.." || exit 1
+	pkg=./cmd/rig-relay
+fi
+limit=${TEST_RELAY_TIMEOUT:-20m}
+SECONDS=0
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/test-relay.XXXXXXXX") || exit 1
+pids=
+# Each group is a process group of its own, with whatever its tests started.
+stop() {
+	trap '' INT TERM HUP
+	for p in $pids; do kill -TERM -- "-$p" 2>/dev/null; done
+	[ -z "$pids" ] || sleep 2
+	for p in $pids; do kill -KILL -- "-$p" 2>/dev/null; done
+	exit 130
+}
+trap 'rm -rf "$tmp"' EXIT
+trap stop INT TERM HUP
+
+die() {
+	echo "test-relay: $*" >&2
+	exit 1
+}
+
+go test -c $race -o "$tmp/pkg.test" "$pkg" || die 'compile failed'
+[ -x "$tmp/pkg.test" ] || die "no tests in $pkg"
+dir=$(go list -f '{{.Dir}}' "$pkg") || die 'listing failed'
+(cd "$dir" && "$tmp/pkg.test" -test.list '^Test') >"$tmp/list.out" || {
+	cat "$tmp/list.out"
+	die 'listing failed'
+}
+# By name: in source order one group is much slower than the others.
+grep -E '^Test[^ ]*$' "$tmp/list.out" | LC_ALL=C sort >"$tmp/list"
+[ -s "$tmp/list" ] || die "no tests in $pkg"
+
+awk -v tmp="$tmp" '{ g = (NR - 1) % 4 + 1; f = tmp "/names." g; print >f }' "$tmp/list"
+
+for g in 1 2 3 4; do
+	[ -f "$tmp/names.$g" ] || continue
+	re="^($(paste -s -d '|' "$tmp/names.$g"))\$"
+	set -m
+	(
+		cd "$dir" || exit 1
+		start=$SECONDS
+		"$tmp/pkg.test" -test.run "$re" -test.count=1 -test.v -test.paniconexit0 \
+			-test.timeout "$limit" >"$tmp/out.$g" 2>&1
+		echo "$? $((SECONDS - start))" >"$tmp/status.$g"
+	) </dev/null &
+	pids="$pids $!"
+	set +m
+done
+for p in $pids; do wait "$p"; done
+pids=
+
+bad=0
+fail() {
+	echo "test-relay: $*"
+	bad=1
+}
+
+for g in 1 2 3 4; do
+	[ -f "$tmp/names.$g" ] || continue
+	status='?' secs='?'
+	read -r status secs <"$tmp/status.$g"
+	echo "group $g: $(grep -c . "$tmp/names.$g") tests, $secs s, exit $status"
+
+	# A result line may follow output that had no newline.
+	awk '{
+		s = $0
+		while (match(s, /--- (PASS|FAIL|SKIP): [^ ]+ \(/)) {
+			split(substr(s, RSTART + 4, RLENGTH - 6), r, ": ")
+			print r[1], r[2]
+			s = substr(s, RSTART + RLENGTH)
+		}
+	}' "$tmp/out.$g" >"$tmp/results.$g"
+
+	# The output of each failed test: the lines under its name.
+	if grep -q '^FAIL ' "$tmp/results.$g"; then
+		awk 'NR == FNR { if ($1 == "FAIL") { sub(/\/.*/, "", $2); failed[$2] = 1 }; next }
+		{
+			if (match($0, /=== (RUN|CONT|NAME|PAUSE) +[^ ]+/) || match($0, /--- (PASS|FAIL|SKIP): [^ ]+/)) {
+				n = split(substr($0, RSTART, RLENGTH), w, " ")
+				cur = w[n]
+				sub(/\/.*/, "", cur)
+			}
+			if (cur in failed) print
+		}' "$tmp/results.$g" "$tmp/out.$g"
+	fi
+
+	[ "$status" = 0 ] && continue
+	if grep -q 'panic: test timed out after' "$tmp/out.$g"; then
+		fail "group $g timed out after $limit"
+	elif grep -qE '^(panic|fatal error):' "$tmp/out.$g" || ! grep -q '^FAIL ' "$tmp/results.$g"; then
+		fail "group $g crashed (exit $status)"
+	else
+		bad=1
+		continue
+	fi
+	if grep -qE '^(panic|fatal error):' "$tmp/out.$g"; then
+		awk '/^(panic|fatal error):/ { p = 1 } p && n++ < 60' "$tmp/out.$g"
+	else
+		tail -40 "$tmp/out.$g"
+	fi
+done
+
+cat "$tmp"/results.* >"$tmp/results"
+for name in $(awk '$1 == "FAIL" { print $2 }' "$tmp/results"); do fail "failed: $name"; done
+for name in $(awk '$1 == "SKIP" { print $2 }' "$tmp/results"); do
+	echo "test-relay: skipped: $name"
+	[ -n "$allow_skip" ] || bad=1
+done
+# The top-level tests that ended must be those listed, each once.
+awk 'NR == FNR { want[$1] = 1; next }
+	$2 !~ /\// { got[$2]++ }
+	END {
+		for (n in want) if (!(n in got)) print "did not end: " n
+		for (n in got) {
+			if (!(n in want)) print "ended but not listed: " n
+			else if (got[n] > 1) print "ended more than once: " n
+		}
+	}' "$tmp/list" "$tmp/results" >"$tmp/wrong"
+if [ -s "$tmp/wrong" ]; then
+	sed 's/^/test-relay: /' "$tmp/wrong"
+	bad=1
+fi
+
+echo "test-relay: $(grep -c . "$tmp/list") tests, wall $SECONDS s, $([ $bad = 0 ] && echo passed || echo FAILED)"
+exit $bad

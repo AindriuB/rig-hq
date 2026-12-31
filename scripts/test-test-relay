@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+# Exercise scripts/test-relay on a tiny package made in a temporary folder.
+set -u
+helper=$(cd "$(dirname "$0")" && pwd)/test-relay
+dir=$(mktemp -d "${TMPDIR:-/tmp}/test-relay-self.XXXXXXXX") || exit 1
+trap 'rm -rf "$dir"' EXIT
+mkdir "$dir/mod" "$dir/mod/empty" "$dir/mod/broken" "$dir/tmp" "$dir/run"
+cd "$dir/mod" || exit 1
+export GOWORK=off GOFLAGS= TMPDIR="$dir/tmp" SELF_DIR="$dir/run"
+printf 'module self\n\ngo 1.22\n' >go.mod
+printf 'package empty\n' >empty/empty_test.go
+printf 'package broken\n\nfunc {\n' >broken/broken_test.go
+cat >self_test.go <<'GO'
+package self
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"testing"
+	"time"
+)
+
+func mode() string { return os.Getenv("SELF_MODE") }
+
+func ran(t *testing.T) {
+	f, err := os.OpenFile(filepath.Join(os.Getenv("SELF_DIR"), "ran"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fmt.Fprintln(f, t.Name())
+	f.Close()
+}
+
+// meet ends only when the first test of each of the four groups is running.
+func meet(t *testing.T) {
+	ran(t)
+	if mode() != "pass" {
+		return
+	}
+	d := os.Getenv("SELF_DIR")
+	if err := os.WriteFile(filepath.Join(d, "meet-"+t.Name()), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for end := time.Now().Add(30 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		if m, _ := filepath.Glob(filepath.Join(d, "meet-*")); len(m) == 4 {
+			return
+		}
+		if time.Now().After(end) {
+			t.Fatal("the groups do not run at the same time")
+		}
+	}
+}
+
+func TestA(t *testing.T) {
+	meet(t)
+	if mode() == "gone" {
+		os.Exit(0) // TestE, next in the group, never runs
+	}
+}
+func TestB(t *testing.T) { meet(t) }
+func TestC(t *testing.T) { meet(t) }
+func TestD(t *testing.T) { meet(t) }
+
+func TestE(t *testing.T) {
+	ran(t)
+	switch mode() {
+	case "fail":
+		t.Error("boom-marker")
+	case "crash":
+		go panic("crash-marker")
+		time.Sleep(time.Minute)
+	case "slow", "hang":
+		pid := []byte(strconv.Itoa(os.Getpid()))
+		os.WriteFile(filepath.Join(os.Getenv("SELF_DIR"), "pid"), pid, 0o600)
+		time.Sleep(time.Minute)
+	case "twice":
+		fmt.Println("--- PASS: TestB (0.00s)")
+	case "race":
+		n, done := 0, make(chan struct{})
+		go func() { n++; close(done) }()
+		n++ // only a build with -race fails this
+		<-done
+		t.Log(n)
+	}
+}
+
+func TestF(t *testing.T) {
+	ran(t)
+	fmt.Print("no newline ")
+}
+
+func TestG(t *testing.T) {
+	ran(t)
+	if mode() == "skip" {
+		t.Skip("not here")
+	}
+}
+
+func TestH(t *testing.T) {
+	ran(t)
+	t.Run("sub", func(t *testing.T) {
+		if mode() == "subskip" {
+			t.Skip("not here")
+		}
+	})
+}
+GO
+
+failed=0
+# check NAME WANT_EXIT(0|1) MODE ARGS... -- TEXT...
+check() {
+	name=$1 want=$2 m=$3
+	shift 3
+	args=()
+	while [ "$1" != -- ]; do
+		args[${#args[@]}]=$1
+		shift
+	done
+	shift
+	rm -rf "$SELF_DIR" && mkdir "$SELF_DIR"
+	SELF_MODE=$m "$helper" "${args[@]}" >"$dir/out" 2>&1
+	got=$?
+	[ "$got" -eq 0 ] || got=1
+	bad=
+	[ "$got" = "$want" ] || bad="exit $got, want $want"
+	for text in "$@"; do
+		grep -qF -- "$text" "$dir/out" || bad="$bad; no \"$text\""
+	done
+	[ -z "$(ls -A "$dir/tmp" | grep test-relay)" ] || bad="$bad; temporary files left"
+	if [ -n "$bad" ]; then
+		echo "FAIL $name: $bad"
+		sed 's/^/    /' "$dir/out" | tail -30
+		failed=1
+	else
+		echo "ok   $name"
+	fi
+}
+
+check pass 0 pass . -- 'group 4:' 'wall '
+if [ "$(sort "$SELF_DIR/ran" 2>/dev/null | tr '\n' ' ')" != "TestA TestB TestC TestD TestE TestF TestG TestH " ]; then
+	echo "FAIL each test once: $(sort "$SELF_DIR/ran" 2>/dev/null | tr '\n' ' ')"
+	failed=1
+fi
+check fail 1 fail . -- 'failed: TestE' 'boom-marker'
+check crash 1 crash . -- 'crashed' 'crash-marker'
+TEST_RELAY_TIMEOUT=3s check timeout 1 slow . -- 'timed out' 'did not end: TestE'
+check not-run 1 gone . -- 'did not end: TestE'
+check twice 1 twice . -- 'ended more than once: TestB'
+check skip 1 skip . -- 'skipped: TestG'
+check subtest-skip 1 subskip . -- 'skipped: TestH/sub'
+check allow-skip 0 skip --allow-skip . -- 'skipped: TestG'
+check empty-list 1 pass ./empty -- 'no tests'
+check compile 1 pass ./broken -- 'compile failed'
+check race 1 race -race . -- 'failed: TestE' 'DATA RACE'
+
+# An interrupt stops the groups and removes the temporary files.
+rm -rf "$SELF_DIR" && mkdir "$SELF_DIR"
+SELF_MODE=hang "$helper" . >"$dir/out" 2>&1 &
+p=$!
+for _ in $(seq 300); do
+	[ -s "$SELF_DIR/pid" ] && break
+	sleep 0.1
+done
+pid=$(cat "$SELF_DIR/pid" 2>/dev/null)
+kill -TERM "$p" 2>/dev/null
+wait "$p"
+s=$?
+for _ in $(seq 50); do
+	kill -0 "${pid:-0}" 2>/dev/null || break
+	sleep 0.1
+done
+if [ -z "$pid" ] || [ "$s" -eq 0 ] || kill -0 "$pid" 2>/dev/null || ls "$dir/tmp" | grep -q test-relay; then
+	echo "FAIL interrupt: exit $s, test pid ${pid:-none}"
+	failed=1
+else
+	echo "ok   interrupt"
+fi
+exit $failed

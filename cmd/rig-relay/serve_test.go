@@ -119,13 +119,13 @@ func TestServeCommandFollowsLoginAllowAndDeny(t *testing.T) {
 		}
 		return out
 	}
-	within(t, 10*time.Second, "the repo is held", func() bool { return slices.Equal(state(), []string{multi.Held}) })
+	within(t, 30*time.Second, "the repo is held", func() bool { return slices.Equal(state(), []string{multi.Held}) })
 	e.cli("first\n", append([]string{"login", "--token"}, e.base(h.url())...)...)
 	if n := len(h.calls("", "/")); n != 0 {
 		t.Fatalf("%d requests before a rule", n)
 	}
 	e.cli("", "allow", "github.com/Org/*", "--server", h.url(), "--team", "t1", "--config", e.config)
-	within(t, 5*time.Second, "events after allow", func() bool { return len(sent("svc")) > 0 })
+	within(t, 30*time.Second, "events after allow", func() bool { return len(sent("svc")) > 0 })
 	if body := sent("svc")[0]; !strings.Contains(body, `"box-9"`) || !strings.Contains(body, "github.com/Org/Repo") {
 		t.Fatalf("body %s", body)
 	}
@@ -158,7 +158,7 @@ func TestServeCommandUsage(t *testing.T) {
 		{[]string{"serve", "--interval", "soon", "--config", e.config}, 1},
 		{[]string{"serve", "--interval", "1ms", "--config", e.config}, 1},
 	} {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		code, _, errOut := e.do(ctx, "", c.args...)
 		cancel()
 		if code != c.code || errOut == "" {
@@ -166,7 +166,7 @@ func TestServeCommandUsage(t *testing.T) {
 		}
 	}
 	e.write(e.config, `{"unknown":1}`, 0o600)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	if code, _, errOut := e.do(ctx, "", "serve", "--config", e.config); code != 1 || errOut == "" {
 		t.Errorf("a bad config: exit %d: %s", code, errOut)
@@ -183,7 +183,7 @@ func TestServeNewIDKeepsTheIDOfAnOldRelaysRemote(t *testing.T) {
 	e.cli("", "allow", "github.com/Org/*", "--server", h.url(), "--team", "t1", "--config", e.config)
 	status := multi.StatusPath(filepath.Join(e.cfgDir, "machine.json"))
 	stop := e.serve()
-	within(t, 10*time.Second, "the original delivers", func() bool { return len(h.calls("POST", "/v1/events")) > 0 })
+	within(t, 30*time.Second, "the original delivers", func() bool { return len(h.calls("POST", "/v1/events")) > 0 })
 	stop()
 
 	two := filepath.Join(t.TempDir(), "two")
@@ -218,7 +218,7 @@ func TestServeNewIDKeepsTheIDOfAnOldRelaysRemote(t *testing.T) {
 	e.write(e.config, string(b), 0o600)
 
 	stop = e.serve()
-	within(t, 10*time.Second, "the copy is held with the refusal", func() bool {
+	within(t, 30*time.Second, "the copy is held with the refusal", func() bool {
 		st, err := multi.ReadStatus(status)
 		return err == nil && slices.ContainsFunc(st.Pairs, func(p multi.Pair) bool {
 			return p.State == multi.Held && len(p.Commands) == 0 && strings.Contains(p.Reason, `names remote "upstream"`)

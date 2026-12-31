@@ -161,7 +161,7 @@ func TestRelayEndToEnd(t *testing.T) {
 		srv.Process.Signal(os.Interrupt)
 		select {
 		case <-done:
-		case <-time.After(10 * time.Second):
+		case <-time.After(30 * time.Second):
 			srv.Process.Kill()
 			<-done
 		}

@@ -79,7 +79,7 @@ func TestServeQuietMinuteRunsGit48Times(t *testing.T) {
 	}
 	h.start()
 	clock.parked(t, repos)
-	eventually(t, 10*time.Second, "every repo is delivering; "+h.dump(), func() bool {
+	eventually(t, 30*time.Second, "every repo is delivering; "+h.dump(), func() bool {
 		return strings.Count(h.dump(), `"delivering"`) == repos
 	})
 	posts, runs := s.count("/v1/events"), h.countGit()
@@ -132,7 +132,7 @@ func TestServeQuietAWaitingPairRunsNoGitAndReadsAgainOnceFree(t *testing.T) {
 	r, setOrigin, unlock := lockedRepo(h, s)
 	tries := h.tries()
 	h.start()
-	h.state(r, s.url(), WaitingForLock, 10*time.Second)
+	h.state(r, s.url(), WaitingForLock, 30*time.Second)
 	more := func(n int64) {
 		t.Helper()
 		from := tries.Load()
@@ -160,7 +160,7 @@ func TestServeQuietAWaitingPairRunsNoGitAndReadsAgainOnceFree(t *testing.T) {
 
 	setOrigin("git@github.com:other/app.git")
 	must(t, unlock())
-	h.state(r, s.url(), Held, 10*time.Second)
+	h.state(r, s.url(), Held, 30*time.Second)
 	if got := s.requests(); len(got) != 0 {
 		t.Fatalf("requests: %+v", got)
 	}
@@ -177,11 +177,11 @@ func TestServeQuietAWaitingPairIsStillWoken(t *testing.T) {
 		return nil
 	}
 	h.start()
-	h.state(r, s.url(), WaitingForLock, 10*time.Second)
-	eventually(t, 10*time.Second, "it waits", func() bool { return waits.Load() == 1 })
+	h.state(r, s.url(), WaitingForLock, 30*time.Second)
+	eventually(t, 30*time.Second, "it waits", func() bool { return waits.Load() == 1 })
 	// A rule team wakes the pair and leaves it what it was.
 	h.update(func(f *machine.File) error { f.Rules[0].Team = "t2"; return nil })
-	eventually(t, 10*time.Second, "it reads again; "+h.dump(), func() bool { return waits.Load() > 1 })
+	eventually(t, 30*time.Second, "it reads again; "+h.dump(), func() bool { return waits.Load() > 1 })
 	h.state(r, s.url(), WaitingForLock, time.Second)
 }
 
@@ -196,10 +196,10 @@ func TestServeQuietADeletedRepoWaitingForItsLockIsNotMadeAgain(t *testing.T) {
 	})
 	h.tries()
 	h.start()
-	h.state(r, s.url(), WaitingForLock, 10*time.Second)
+	h.state(r, s.url(), WaitingForLock, 30*time.Second)
 	// Moved away: removing it file by file races the pair's own reads.
 	must(t, os.Rename(r.path, r.path+".gone"))
-	h.state(r, s.url(), Retrying, 10*time.Second)
+	h.state(r, s.url(), Retrying, 30*time.Second)
 	time.Sleep(500 * time.Millisecond)
 	if _, err := os.Stat(r.path); !os.IsNotExist(err) {
 		t.Fatalf("the repo was made again: %v", err)
