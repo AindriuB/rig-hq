@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/AindriuB/rig-hq/internal/relay/machine"
 	"github.com/AindriuB/rig-hq/internal/relay/relayconf"
@@ -71,6 +72,8 @@ func TestMachineCmdLeftoverDefaultTeam(t *testing.T) { // AC1
 		})
 		return e, other
 	}
+	// noCloneTeam leaves only the default: a clone's own team would decide.
+	noCloneTeam := func(e *ienv) { e.saveConfig(func(s *relayconf.Saved) { clear(s.Clones) }) }
 	asked := func(e *ienv, other *hqFake) {
 		e.t.Helper()
 		code, out, errOut := e.installAt("", e.repo, other.url())
@@ -105,6 +108,7 @@ func TestMachineCmdLeftoverDefaultTeam(t *testing.T) { // AC1
 	} {
 		t.Run(name, func(t *testing.T) {
 			e, _ := older(t, c.server, c.second)
+			noCloneTeam(e)
 			if code, out, errOut := e.install(); code != 0 {
 				t.Fatalf("exit %d: %s %s", code, out, errOut)
 			}
@@ -117,6 +121,27 @@ func TestMachineCmdLeftoverDefaultTeam(t *testing.T) { // AC1
 		e, other := older(t, "", true)
 		asked(e, other)
 	})
+	// A second login store is known: it matters only with no saved server.
+	for name, server := range map[string]string{"at the saved server, two known": "A", "no saved server, at one of two": ""} {
+		t.Run(name, func(t *testing.T) {
+			e, other := older(t, server, true)
+			noCloneTeam(e)
+			e.editMachine(func(f *machine.File) {
+				if f.Stores == nil {
+					f.Stores = map[string]machine.Store{}
+				}
+				f.Stores[other.url()] = machine.Store{Kind: "file", File: e.real(e.store)}
+			})
+			code, out, errOut := e.install()
+			if server == "" {
+				if code != 2 || !strings.Contains(out+errOut, "--team") {
+					t.Errorf("exit %d: %s %s", code, out, errOut)
+				}
+			} else if got := registered(e.hq); code != 0 || !slices.Equal(got, []string{"alpha"}) {
+				t.Errorf("exit %d, registered for %q: %s %s", code, got, out, errOut)
+			}
+		})
+	}
 }
 
 // leftover is what an older relay left of e.repo, with two servers: A is e.server
@@ -1211,13 +1236,32 @@ func TestMachineCmdLeftoverADanglingLinkToTheFolder(t *testing.T) { // AC6, V7
 	})
 }
 
-func TestMachineCmdLeftoverALinkLoop(t *testing.T) {
-	loop := filepath.Join(t.TempDir(), "loop")
-	if err := os.Symlink("loop", loop); err != nil {
+func TestMachineCmdLeftoverOneDirectoryByTwoPaths(t *testing.T) { // AC6
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
 		t.Fatal(err)
 	}
+	if err := os.MkdirAll(filepath.Join(root, "d", "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(root, "d", "t"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for link, to := range map[string]string{"loop": "loop", "s": "d/sub", "l": "s/../t"} {
+		if err := os.Symlink(to, filepath.Join(root, link)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	loop, d := filepath.Join(root, "loop"), filepath.Join(root, "d")
 	if sameDir(loop, loop+"x") || !sameDir(loop, loop) {
 		t.Error("a loop names only itself")
+	}
+	if !sameDir(filepath.Join(root, "l", "gone"), filepath.Join(d, "t", "gone")) {
+		t.Error("a link whose target goes through a link and ..")
+	}
+	// Where the file system ignores case, another spelling is the same folder.
+	if upper := filepath.Join(root, "D"); sameFile(upper, d) && !sameDir(upper, d) {
+		t.Error("another spelling")
 	}
 }
 
@@ -1235,13 +1279,16 @@ func TestMachineCmdLeftoverAnEntryOfUnknownLivenessHoldsTheSavedID(t *testing.T)
 
 // f-m7j3 (1): the entry at A is derived only from z's clone id.
 func TestMachineCmdLeftoverAListedEntry(t *testing.T) { // AC6, row 29b
-	for name, held := range map[string]string{"with an id": `a-id`, "unreadable": "", "missing": "-"} {
+	for name, held := range map[string]string{"with an id": "a-id", "unreadable": "", "missing": "-", "with the saved id": "old-id"} {
 		t.Run(name, func(t *testing.T) {
 			l, z := sharedWithZ(t, true)
 			account, lines := svcAccount(l.a, l.cid), 1
 			line := "may still be live (clone " + l.cid + "); revoke it with: rig-relay uninstall --repo " + shellQuote(z)
 			switch held {
-			case "-": // only the line of old-id
+			case "-", "old-id": // only the line of old-id
+				if held == "old-id" {
+					l.entry(l.a, l.cid, held)
+				}
 			case "":
 				l.setK(account, "{")
 				line, lines = "a service token of clone "+l.cid+" may still be live; revoke it with: rig-relay uninstall --repo "+shellQuote(z), 2
@@ -1251,7 +1298,7 @@ func TestMachineCmdLeftoverAListedEntry(t *testing.T) { // AC6, row 29b
 			}
 			all := l.none(0, "--server", l.b)
 			contain(t, all, l.listed(z))
-			if held != "-" {
+			if held != "-" && held != "old-id" {
 				contain(t, all, line)
 			}
 			if n := strings.Count(all, "may still be live"); n != lines {
@@ -1271,4 +1318,382 @@ func TestMachineCmdLeftoverAnOffRecordThatCannotBeRead(t *testing.T) { // AC6, r
 	if got := l.revokes(); code != 0 || len(got) != before+1 || !slices.Contains(got, "B b-id svc-b-id") {
 		t.Errorf("exit %d, revokes %q: %s", code, got, all)
 	}
+}
+
+// linked is a directory root/a that is a link to root/b.
+func linked(t *testing.T) (root, a string) {
+	t.Helper()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(root, "b"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	a = filepath.Join(root, "a")
+	if err := os.Symlink("b", a); err != nil {
+		t.Fatal(err)
+	}
+	return root, a
+}
+
+// A gone folder is found by the git directory of a record, whatever path the
+// record has, and by any path to it.
+func TestMachineCmdLeftoverARecordFoundByItsGitDirectory(t *testing.T) { // rows 1, 2
+	for name, c := range map[string]struct {
+		dotGit      string
+		link, share bool
+	}{
+		"bare":                  {},
+		"bare, shared":          {share: true},
+		"bare, shared, by link": {link: true, share: true},
+		".git":                  {dotGit: ".git"},
+		".git, shared, by link": {dotGit: ".git", link: true, share: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			l := newLeftover(t)
+			root, a := linked(t)
+			if !c.link {
+				a = filepath.Join(root, "b")
+			}
+			l.repo = filepath.Join(a, "x")
+			dir := filepath.Join(l.repo, c.dotGit)
+			account := l.entry(l.a, "c-x", "x-id")
+			l.record(dir, filepath.Join(root, "w"), l.a, account)
+			want := []string{"A x-id svc-x-id"}
+			if c.share {
+				l.live(l.a, account)
+				want = nil
+			}
+			code, all := l.uninstall()
+			if got := l.revokes(); code != 0 || !slices.Equal(got, want) {
+				t.Errorf("exit %d, revokes %q: %s", code, got, all)
+			}
+			l.wantOff(dir)
+		})
+	}
+}
+
+// A guess made earlier stays a guess when its folder is reached by a link.
+func TestMachineCmdLeftoverAGuessByAnotherPath(t *testing.T) { // row 5
+	l := newLeftover(t)
+	_, a := linked(t)
+	l.repo = filepath.Join(a, "w")
+	l.editMachine(func(f *machine.File) {
+		f.Repos = append(f.Repos, machine.Repo{CommonDir: filepath.Join(l.repo, ".git"), Server: l.a, Move: "moved"})
+	})
+	l.old(l.a, l.cid, l.repo, "old-id")
+	code, all := l.uninstall()
+	if code != 1 || strings.Contains(all, "turned off: ") {
+		t.Errorf("exit %d: %s", code, all)
+	}
+	contain(t, all, "recorded as off only for a git directory")
+}
+
+// Records with no login share none.
+func TestMachineCmdLeftoverARecordWithNoLogin(t *testing.T) {
+	l := newLeftover(t)
+	x := filepath.Join(l.real(t.TempDir()), "x.git")
+	l.record(x, l.repo, l.a, "")
+	l.live(l.a, "")
+	l.gone()
+	if code, all := l.uninstall(); code != 0 {
+		t.Errorf("exit %d: %s", code, all)
+	}
+	l.wantOff(x)
+}
+
+// A git directory that is gone is not left as it is for a login that may be no
+// repo's.
+func TestMachineCmdLeftoverAGoneRecordSharedWithAnUnknownRepo(t *testing.T) { // AC6
+	l := newLeftover(t)
+	account := l.entry(l.a, l.cid, "a-id")
+	x := filepath.Join(l.real(t.TempDir()), "x.git")
+	l.record(x, l.repo, l.a, account)
+	z := l.newRepo(t.TempDir(), "Repo")
+	l.record(filepath.Join(z, ".git"), z, l.a, account)
+	shut(t, z)
+	l.gone()
+	code, all := l.uninstall()
+	if got := l.revokes(); code != 1 || len(got) != 0 {
+		t.Errorf("exit %d, revokes %q: %s", code, got, all)
+	}
+	contain(t, all, "rig-hq admin token revoke a-id")
+	l.wantOff(x)
+}
+
+// The folder's record names the entry of a clone that config.json has at
+// another folder: that clone's entry at A is listed, as its saved id is.
+func TestMachineCmdLeftoverTheHomeEntryOfARecordedForeignClone(t *testing.T) { // AC6
+	for name, unknown := range map[string]bool{"W's state known": false, "not known": true} {
+		t.Run(name, func(t *testing.T) {
+			l := newLeftover(t)
+			l.own(l.b, l.entry(l.b, l.cid, "b-id"))
+			z := l.copyRepo(l.repo)
+			l.noCloneID()
+			l.newCloneID()
+			account := l.entry(l.a, l.cid, "a-id")
+			l.old(l.a, l.cid, z, "old-id")
+			want, exit := []string{"B b-id svc-b-id"}, 0
+			if unknown {
+				shut(t, filepath.Join(l.repo, ".git", "rig-relay", "clone-id"))
+				want, exit = nil, 1
+			}
+			code, all := l.uninstall("--server", l.b)
+			if got := l.revokes(); code != exit || !slices.Equal(got, want) || !l.hasK(account) {
+				t.Errorf("exit %d, revokes %q: %s", code, got, all)
+			}
+			contain(t, all, l.listed(z), "a service token a-id may still be live (clone "+l.cid+")")
+		})
+	}
+}
+
+// Only an entry of the saved clone's own id says whether its token is in use.
+func TestMachineCmdLeftoverAnotherClonesUnreadableEntry(t *testing.T) { // row 23
+	l := newLeftover(t)
+	other := svcAccount(l.b, "c-other")
+	l.setK(other, "{")
+	l.live(l.b, other)
+	l.old("", l.cid, l.repo, "old-id")
+	l.check(l.cid, "old-id", want{revokes: []string{"A old-id tok"}}, "--server", l.a)
+}
+
+// With a saved server, a live entry elsewhere is not asked about the saved id.
+func TestMachineCmdLeftoverAnUnreadableEntryBesideASavedServer(t *testing.T) { // row 14
+	l := newLeftover(t)
+	account := svcAccount(l.b, l.cid)
+	l.setK(account, "{")
+	l.live(l.b, account)
+	l.old(l.a, l.cid, l.repo, "old-id")
+	l.check(l.cid, "old-id", want{revokes: []string{"A old-id tok"}})
+}
+
+// The list of a folder with no install leaves out a clone that moved on with a
+// live login.
+func TestMachineCmdLeftoverTheListOfNoInstall(t *testing.T) {
+	for name, c := range map[string]struct {
+		saved, live, id string // the server saved, that of a live entry, the saved id
+		listed          bool
+	}{
+		"nothing is live":                 {saved: "A", id: "z-id", listed: true},
+		"no server, live at B holds it":   {live: "B", id: "z-id"},
+		"no server, no id, live at home":  {live: "A"},
+		"saved server, live at home":      {saved: "A", live: "A", id: "z-id"},
+		"saved server, live at B only":    {saved: "A", live: "B", id: "z-id", listed: true},
+		"no server, live at B holds more": {live: "B", id: "y-id", listed: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			l := newLeftover(t)
+			urls := map[string]string{"A": l.a, "B": l.b}
+			if c.live != "" {
+				l.live(urls[c.live], l.entry(urls[c.live], "c-z", "z-id"))
+			}
+			l.old(urls[c.saved], "c-z", filepath.Join(t.TempDir(), "z"), c.id)
+			l.repo = filepath.Join(t.TempDir(), "missing")
+			code, all := l.uninstall("--server", l.a)
+			contain(t, all, "no install found")
+			if got := strings.Contains(all, "may still be live"); code != 0 || got != c.listed {
+				t.Errorf("exit %d, listed %t: %s", code, got, all)
+			}
+		})
+	}
+}
+
+// "no install found" is said only when nothing of the folder was found.
+func TestMachineCmdLeftoverAnInstallIsFound(t *testing.T) {
+	for name, setup := range map[string]func(l *leftover){
+		"a clone id, its logins live": func(l *leftover) {
+			for _, server := range []string{l.a, l.b} {
+				l.live(server, l.entry(server, l.cid, "a-id"))
+			}
+		},
+		"an entry and no record": func(l *leftover) {
+			l.noCloneID()
+			l.entry(l.a, l.cid, "old-id")
+			l.old(l.a, l.cid, l.repo, "old-id")
+		},
+		"a record of a login that is live": func(l *leftover) {
+			account := l.entry(l.a, l.cid, "a-id")
+			l.own(l.a, account)
+			l.live(l.a, account)
+			l.gone()
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			l := newLeftover(t)
+			setup(l)
+			if code, all := l.uninstall("--server", l.a); code != 0 || strings.Contains(all, "no install found") {
+				t.Errorf("exit %d: %s", code, all)
+			}
+		})
+	}
+}
+
+// A revoked or missing entry is forgotten by the folder's records only.
+func TestMachineCmdLeftoverWhatForgetsAnEntry(t *testing.T) {
+	accountOf := func(l *leftover, dir string) string {
+		r, _ := recordOf(l.machineFile(), dir, l.a)
+		return r.Account
+	}
+	t.Run("a missing entry of the folder", func(t *testing.T) {
+		l := newLeftover(t)
+		l.own(l.a, svcAccount(l.a, l.cid))
+		l.old(l.a, l.cid, l.repo, "old-id")
+		l.gone()
+		l.check(l.cid, "old-id", want{revokes: []string{"A old-id tok"}})
+		if got := accountOf(l, filepath.Join(l.repo, ".git")); got != "" {
+			t.Errorf("the record still names %q", got)
+		}
+	})
+	t.Run("another repo's record", func(t *testing.T) {
+		l := newLeftover(t)
+		l.own(l.a, l.entry(l.a, l.cid, "a-id"))
+		other := l.newRepo(t.TempDir(), "Repo")
+		dir, kept := filepath.Join(other, ".git"), l.entry(l.a, "c-other", "o-id")
+		l.record(dir, other, l.a, kept)
+		l.gone()
+		if code, all := l.uninstall(); code != 0 || accountOf(l, dir) != kept {
+			t.Errorf("exit %d, record %q: %s", code, accountOf(l, dir), all)
+		}
+	})
+	t.Run("another repo's record that is off", func(t *testing.T) {
+		l := newLeftover(t)
+		l.noCloneID()
+		other := l.newRepo(t.TempDir(), "Repo")
+		dir, account := filepath.Join(other, ".git"), svcAccount(l.a, l.cid)
+		l.record(dir, other, l.a, account)
+		l.editMachine(func(f *machine.File) { f.Repos[len(f.Repos)-1].On = false })
+		l.old(l.a, l.cid, l.repo, "old-id")
+		l.check(l.cid, "old-id", want{revokes: []string{"A old-id tok"}})
+		if got := accountOf(l, dir); got != account {
+			t.Errorf("its record names %q", got)
+		}
+	})
+}
+
+// A saved id revoked beside an entry of another token ends no other login.
+func TestMachineCmdLeftoverARecordWithNoLoginDidNotEnd(t *testing.T) {
+	l := newLeftover(t)
+	l.record(filepath.Join(l.real(t.TempDir()), "x.git"), l.repo, l.a, "")
+	l.entry(l.a, l.cid, "a-id")
+	l.old("", l.cid, l.repo, "old-id")
+	l.gone()
+	code, all := l.uninstall()
+	if code != 0 || strings.Contains(all, "login ended") {
+		t.Errorf("exit %d: %s", code, all)
+	}
+	contain(t, all, "also turned off")
+}
+
+// Only a held lock says that an install runs.
+func TestMachineCmdLeftoverALockThatCannotBeTaken(t *testing.T) { // AC4
+	for name, spoil := range map[string]func(l *leftover, gitDir string){
+		"no folder for the server": func(l *leftover, gitDir string) {
+			pair := filepath.Dir(state.NewReader(gitDir, l.b).CursorPath())
+			if err := os.MkdirAll(filepath.Dir(pair), 0o700); err != nil {
+				l.t.Fatal(err)
+			}
+			l.write(pair, "")
+		},
+		"a lock file that cannot be opened": func(l *leftover, gitDir string) {
+			dir, err := state.Open(gitDir, l.b)
+			if err != nil {
+				l.t.Fatal(err)
+			}
+			lock := filepath.Join(dir.Path(), "lock")
+			l.write(lock, "")
+			shut(l.t, lock)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			l := newLeftover(t)
+			account := l.entry(l.b, l.cid, "b-id")
+			l.own(l.b, account)
+			other := l.newRepo(t.TempDir(), "Repo")
+			l.record(filepath.Join(other, ".git"), other, l.b, account)
+			l.editMachine(func(f *machine.File) { f.Repos[len(f.Repos)-1].On = false })
+			spoil(l, filepath.Join(other, ".git"))
+			code, all := l.uninstall()
+			if got := l.revokes(); code != 0 || !slices.Equal(got, []string{"B b-id svc-b-id"}) {
+				t.Errorf("exit %d, revokes %q: %s", code, got, all)
+			}
+		})
+	}
+}
+
+// A record of the folder that is off counts for nothing, even while its lock is
+// held: here an install of the folder runs.
+func TestMachineCmdLeftoverAnInstallOfTheFolderItself(t *testing.T) { // AC4
+	setWait(t, &installLockWait, 200*time.Millisecond)
+	l := newLeftover(t)
+	account := l.entry(l.a, l.cid, "a-id")
+	l.own(l.a, account)
+	// The record names the git directory of the folder by another path.
+	link := filepath.Join(l.real(t.TempDir()), "link")
+	if err := os.Symlink(l.repo, link); err != nil {
+		t.Fatal(err)
+	}
+	l.editMachine(func(f *machine.File) { f.Repos[0].On, f.Repos[0].CommonDir = false, filepath.Join(link, ".git") })
+	x := filepath.Join(l.real(t.TempDir()), "x.git")
+	l.record(x, l.repo, l.a, account)
+	l.editMachine(func(f *machine.File) { f.Repos[1].Repo = "github.com/Org/Other" })
+	dir, err := state.Open(filepath.Join(l.repo, ".git"), l.a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := dir.Lock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = unlock() }()
+	code, all := l.uninstall()
+	if got := l.revokes(); code != 0 || !slices.Equal(got, []string{"A a-id svc-a-id"}) {
+		t.Errorf("exit %d, revokes %q: %s", code, got, all)
+	}
+	contain(t, all, `also signed out: "github.com/Org/Other"`)
+}
+
+// f-8vb3, row 28: the install ended after machine.json was read.
+func TestMachineCmdLeftoverAnInstallThatJustEnded(t *testing.T) { // AC4
+	l := newLeftover(t)
+	gitDir := filepath.Join(l.repo, ".git")
+	l.own(l.a, svcAccount(l.a, l.cid))
+	read := l.machineFile().Repos[0]
+	read.On = false
+	if !installing(filepath.Join(l.cfgDir, "machine.json"), read) {
+		t.Errorf("the record of %s is on by now", gitDir)
+	}
+}
+
+// Only what config.json saved is looked for, and only what is linked to the
+// folder.
+func TestMachineCmdLeftoverWhatIsNotLookedAt(t *testing.T) {
+	t.Run("a saved clone of another folder", func(t *testing.T) {
+		l := newLeftover(t)
+		l.own(l.a, l.entry(l.a, l.cid, "a-id"))
+		l.old(l.a, "c-other", filepath.Join(t.TempDir(), "z"), "z-id")
+		code, all := l.uninstall()
+		if code != 0 || strings.Contains(all, "z-id") || strings.Contains(all, "c-other") {
+			t.Errorf("exit %d: %s", code, all)
+		}
+	})
+	t.Run("the home entry of an earlier clone that was not saved", func(t *testing.T) {
+		l := newLeftover(t)
+		l.own(l.b, l.entry(l.b, "c-older", "b-id"))
+		account := l.entry(l.a, "c-older", "a-id")
+		l.saveConfig(func(s *relayconf.Saved) { s.Server = l.a })
+		code, all := l.uninstall("--server", l.b)
+		if got := l.revokes(); code != 0 || !slices.Equal(got, []string{"B b-id svc-b-id"}) || !l.hasK(account) {
+			t.Errorf("exit %d, revokes %q: %s", code, got, all)
+		}
+	})
+}
+
+// With a saved server, only the entry at home carries the saved id.
+func TestMachineCmdLeftoverTheSavedIDUnderAnotherServer(t *testing.T) { // row 19
+	l := newLeftover(t)
+	l.own(l.b, l.entry(l.b, l.cid, "old-id"))
+	l.old(l.a, l.cid, l.repo, "old-id")
+	l.gone()
+	l.check(l.cid, "old-id", want{revokes: []string{"B old-id svc-old-id", "A old-id tok"}})
 }
