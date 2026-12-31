@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"io/fs"
 	"maps"
@@ -15,6 +16,7 @@ import (
 	"github.com/AindriuB/rig-hq/internal/relay/multi"
 	"github.com/AindriuB/rig-hq/internal/relay/relayconf"
 	"github.com/AindriuB/rig-hq/internal/relay/repos"
+	"github.com/AindriuB/rig-hq/internal/relay/secret"
 	"github.com/AindriuB/rig-hq/internal/relay/state"
 )
 
@@ -717,6 +719,10 @@ func (m olderMoved) check(named bool, code int, revoked, printed bool) {
 	if strings.Contains(out+errOut, "old-id") != printed {
 		m.t.Errorf("old-id printed, want %t: %s %s", printed, out, errOut)
 	}
+	// w is the only clone, so none is listed with the command just run.
+	if strings.Contains(out+errOut, "may still be live") {
+		m.t.Errorf("w is listed as another clone: %s %s", out, errOut)
+	}
 	m.wantOff(filepath.Join(m.w, ".git"))
 }
 
@@ -811,6 +817,51 @@ func TestMachineCmdFaultUninstallOfAnAwayCloneSavedForNoServer(t *testing.T) { /
 		t.Run(name, func(t *testing.T) {
 			newOlderMoved(t, "", c.tokenID).check(c.named, 1, false, c.printed)
 		})
+	}
+}
+
+// The saved id is the login of the live repo at b, so it is not sent to a, which
+// has no entry.
+func TestMachineCmdFaultUninstallDoesNotRevokeALiveSavedIDElsewhere(t *testing.T) {
+	m := newOlderMoved(t, "", "B")
+	if err := secret.File(m.store).Delete(context.Background(), m.a); err != nil {
+		t.Fatal(err)
+	}
+	args := append([]string{"uninstall", "--repo", m.w, "--server", m.server}, m.bareFlags("--server")...)
+	code, out, errOut := m.run("", args...)
+	if code != 1 || len(m.deletes()) != 0 || len(m.other.calls("DELETE", "/v1/relay-tokens/")) != 0 || !m.hasK(m.b) {
+		t.Errorf("exit %d, deletes at a %+v: %s %s", code, m.deletes(), out, errOut)
+	}
+}
+
+// config.json names a, and --server names b.
+func TestMachineCmdFaultUninstallWithServerElsewhere(t *testing.T) {
+	e := newIenv(t)
+	e.repo = e.real(e.repo)
+	a := e.oldInstall(e.server, "") // no saved id
+	other := e.otherHQ()
+	run := func(path string) (int, string, string) {
+		args := append([]string{"uninstall", "--repo", path, "--server", other.url()}, e.bareFlags("--server")...)
+		return e.run("", args...)
+	}
+	// The token of another clone is read at a, to be listed.
+	code, out, errOut := run(filepath.Join(t.TempDir(), "gone"))
+	if code != 0 || !strings.Contains(errOut, "old-id") || !e.hasK(a) {
+		t.Errorf("not listed: %d %s %s", code, out, errOut)
+	}
+	// An entry at b that no repo names ends with the clone's folder.
+	cid, _, _ := strings.Cut(strings.TrimPrefix(a, "svc:"), "@")
+	b := svcAccount(other.url(), cid)
+	other.mu.Lock()
+	other.svc["svc-b"] = "b-id"
+	other.mu.Unlock()
+	e.setK(b, `{"kind":"bearer","token":"svc-b","id":"b-id"}`)
+	if err := os.Rename(e.repo, e.repo+".away"); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errOut = run(e.repo)
+	if d := other.calls("DELETE", "/v1/relay-tokens/"); len(d) != 1 || !strings.HasSuffix(d[0].Path, "/b-id") || e.hasK(b) {
+		t.Errorf("not revoked at b: %d %+v %s %s", code, d, out, errOut)
 	}
 }
 
