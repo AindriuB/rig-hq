@@ -405,6 +405,21 @@ func oldTeam(saved relayconf.Saved, cloneID, server string) string {
 	return saved.Clones[cloneID].Team
 }
 
+// defaultTeam is an older relay's default team. It counts at the server
+// config.json names; with none named, while no other server is known.
+func defaultTeam(saved relayconf.Saved, f machine.File, server string) string {
+	known := []string{saved.Server}
+	if saved.Server == "" {
+		known = knownServers(f)
+	}
+	for _, k := range known {
+		if s, err := relayconf.NormaliseServer(k); err != nil || s != server {
+			return ""
+		}
+	}
+	return saved.Team
+}
+
 // savedTeam is the team known for key: the record's own if it is for that key.
 // old, an older relay's, names no key, so it counts only where the record names
 // none.
@@ -1043,7 +1058,7 @@ func (in *installer) addRepo(ctx context.Context, common string, fl repoFlags) i
 		team = mf.RuleTeam(server, repoKey)
 	}
 	if team == "" {
-		team = saved.Team
+		team = defaultTeam(saved, mf, server)
 	}
 	if team == "" {
 		me, err := hq.Me(ctx, "")
@@ -1527,15 +1542,18 @@ func uninstallRepo(ctx context.Context, c common, repo string, getenv func(strin
 	if merr == nil {
 		mf, merr = machine.Load(mpath)
 	}
-	// stillNamed says whether the record of a repo that is still there and on,
-	// and that is not one of but, names the entry.
+	// stillNamed says whether the record of a live repo, one not of but, names
+	// the entry: it is still there, and on or being installed. The locks of the
+	// folder's own git directory are this uninstall's to take.
 	stillNamed := func(account string, but []machine.Repo) bool {
 		return account != "" && slices.ContainsFunc(mf.Repos, func(r machine.Repo) bool {
-			if r.Account != account || !r.On || slices.Contains(but, r) {
+			if r.Account != account || slices.Contains(but, r) {
 				return false
 			}
-			_, err := os.Stat(r.CommonDir)
-			return err == nil
+			if _, err := os.Stat(r.CommonDir); err != nil {
+				return false
+			}
+			return r.On || filepath.Clean(r.CommonDir) != gitDir && installing(mpath, r)
 		})
 	}
 	// spared says whether r is of a git directory that is not found, with a login
@@ -1672,7 +1690,7 @@ func uninstallRepo(ctx context.Context, c common, repo string, getenv func(strin
 
 	// The Rule: exit stays 0 only when every token is revoked or positively
 	// shown absent. Each path below that cannot tell sets exit to 1.
-	type target struct{ server, id, account, rec string } // clone-id, entry, R
+	type target struct{ server, cid, account string }
 	// The settings of a server: without them nothing can be learnt about K.
 	type settings struct {
 		cause error
@@ -1710,16 +1728,18 @@ func uninstallRepo(ctx context.Context, c common, repo string, getenv func(strin
 		}
 		return s
 	}
+	// own are the records of the folder, which never count as another repo.
+	own := slices.Concat(ofPath, gone)
 	// held says whether the token that the saved clone cid speaks of is the login
 	// of a repo that is there. With no saved server it may be at any, so the store
 	// is asked which entry holds the saved id.
 	held := func(cid string, r relayconf.Clone) bool {
 		if saved.Server != "" || r.ServiceTokenID == "" {
-			return stillNamed(svcAccount(home, cid), nil)
+			return stillNamed(svcAccount(home, cid), own)
 		}
 		return slices.ContainsFunc(mf.Repos, func(o machine.Repo) bool {
 			a := tokenAccount(o)
-			if !strings.HasPrefix(a, "svc:"+cid+"@") || !stillNamed(a, nil) {
+			if !strings.HasPrefix(a, "svc:"+cid+"@") || !stillNamed(a, own) {
 				return false
 			}
 			s := resolve(o.Server)
@@ -1730,112 +1750,94 @@ func uninstallRepo(ctx context.Context, c common, repo string, getenv func(strin
 			return err == nil && k.ID == r.ServiceTokenID
 		})
 	}
-	// byPath is every token a record of this path may name.
-	byPath := func() []target {
-		var ts []target
-		for _, r := range slices.Concat(records, gone) {
-			// Nor the login of a live repo elsewhere, as of a copy.
-			if a := tokenAccount(r); a != "" && !moved(r) && !stillNamed(a, ofPath) {
-				cid, _, _ := strings.Cut(strings.TrimPrefix(a, "svc:"), "@")
-				ts = append(ts, target{server: r.Server, id: cid, account: a, rec: saved.Clones[cid].ServiceTokenID})
-			}
-		}
-		for cid, r := range saved.Clones {
-			if !atRepo(r) || slices.ContainsFunc(ts, func(t target) bool { return t.id == cid }) {
-				continue
-			}
-			live := held(cid, r)
-			if t := (target{server: home, id: cid, account: svcAccount(home, cid)}); !stillNamed(t.account, nil) {
-				if !live {
-					t.rec = r.ServiceTokenID
-				}
-				ts = append(ts, t)
-			} else if !live {
-				fmt.Fprintf(stderr, "the service token %s may be live; revoke it with: rig-hq admin token revoke %s\n", r.ServiceTokenID, r.ServiceTokenID)
-				exit = 1
-			}
-			if a := svcAccount(primary, cid); primary != home && !stillNamed(a, nil) {
-				ts = append(ts, target{server: primary, id: cid, account: a})
-			}
-		}
-		sort.SliceStable(ts, func(i, j int) bool { return ts[i].id < ts[j].id })
-		return ts
-	}
 
+	// targets are the entries of the folder that no live repo names.
 	var targets []target
-	switch {
-	case id.cause != nil: // not known: no DELETE
-		fmt.Fprintf(stderr, "rig-relay: uninstall: could not tell whether this clone has a service token: %v; a token may still be live\n", id.cause)
-		if recordsErr != nil {
-			fmt.Fprintf(stderr, "rig-relay: uninstall: the records could not be read: %v\n", recordsErr)
-		} else {
-			for _, tg := range byPath() {
-				if tg.rec != "" {
-					fmt.Fprintf(stderr, "the service token %s may be live; revoke it with: rig-hq admin token revoke %s\n", tg.rec, tg.rec)
-				}
-			}
+	aimed := func(account string) bool {
+		return slices.ContainsFunc(targets, func(t target) bool { return t.account == account })
+	}
+	aim := func(server, cid, account string) {
+		// A copy that is there goes on using it.
+		if !aimed(account) && !stillNamed(account, own) {
+			targets = append(targets, target{server, cid, account})
 		}
-		return 1
-	case id.cloneID != "":
-		rec := ""
-		if recordsErr != nil {
-			if serr != nil {
-				fmt.Fprintf(stderr, "rig-relay: uninstall: %v\n", serr)
-			}
-			exit = 1 // R counts as empty
-		} else {
-			rec = saved.Clones[id.cloneID].ServiceTokenID
-		}
+	}
+	// cids are the clones of the folder: its own, those config.json has at its
+	// path, and those of the entries its records name.
+	var cids []string
+	if id.cloneID != "" {
+		cids = append(cids, id.cloneID)
 		// Each server's entry is the one its record names, else this clone id's.
 		candidates := servers
 		if len(candidates) == 0 {
 			candidates = []string{""}
 		}
-		for i, server := range candidates {
+		for _, server := range candidates {
 			account := svcAccount(server, id.cloneID)
 			for _, r := range records {
 				if r.Server == server && tokenAccount(r) != "" {
 					account = r.Account
 				}
 			}
-			// A copy that is there goes on using it.
-			if stillNamed(account, records) {
-				continue
-			}
-			t := target{server: server, id: id.cloneID, account: account}
-			if i == 0 {
-				t.rec = rec
-			}
-			targets = append(targets, t)
+			aim(server, id.cloneID, account)
 		}
-		for _, r := range gone {
-			a := tokenAccount(r)
-			if a == "" || slices.ContainsFunc(targets, func(t target) bool { return t.account == a }) {
-				continue
-			}
+	}
+	for _, r := range slices.Concat(records, gone) {
+		if a := tokenAccount(r); a != "" && !moved(r) {
 			cid, _, _ := strings.Cut(strings.TrimPrefix(a, "svc:"), "@")
-			targets = append(targets, target{server: r.Server, id: cid, account: a, rec: saved.Clones[cid].ServiceTokenID})
+			cids = append(cids, cid)
+			aim(r.Server, cid, a)
 		}
-	default: // a deleted clone, or one with no clone-id: records are found by path
-		targets = byPath()
+	}
+	for cid, r := range saved.Clones {
+		if atRepo(r) {
+			cids = append(cids, cid)
+		}
+	}
+	slices.Sort(cids)
+	cids = slices.Compact(cids)
+	// mine says whether the saved clone cid is of this folder. One that a record
+	// names and config.json has elsewhere is another folder's.
+	mine := func(cid string) bool {
+		r := saved.Clones[cid]
+		return cid == id.cloneID || r.Path == "" || atRepo(r)
+	}
+	// pending are the saved ids still to be dealt with, by clone. A live repo's
+	// login is never asked for, printed or cleared.
+	pending := map[string]string{}
+	for _, cid := range cids {
+		r := saved.Clones[cid]
+		if atRepo(r) || r.ServiceTokenID != "" && mine(cid) {
+			aim(home, cid, svcAccount(home, cid))
+			aim(primary, cid, svcAccount(primary, cid))
+		}
+		if r.ServiceTokenID != "" && !held(cid, r) {
+			pending[cid] = r.ServiceTokenID
+		}
+	}
+	sort.SliceStable(targets, func(i, j int) bool { return targets[i].cid < targets[j].cid })
+
+	switch {
+	case id.cause != nil: // not known: no DELETE
+		fmt.Fprintf(stderr, "rig-relay: uninstall: could not tell whether this clone has a service token: %v; a token may still be live\n", id.cause)
+		if recordsErr != nil {
+			fmt.Fprintf(stderr, "rig-relay: uninstall: the records could not be read: %v\n", recordsErr)
+		}
+		for _, cid := range slices.Sorted(maps.Keys(pending)) {
+			fmt.Fprintf(stderr, "the service token %s may be live; revoke it with: rig-hq admin token revoke %s\n", pending[cid], pending[cid])
+		}
+		return 1
+	case id.cloneID != "":
+		if recordsErr != nil {
+			if serr != nil {
+				fmt.Fprintf(stderr, "rig-relay: uninstall: %v\n", serr)
+			}
+			exit = 1 // R counts as empty
+		}
+	default: // a deleted clone, or one with no clone-id
 		if recordsErr != nil && len(targets) == 0 {
 			fmt.Fprintf(stderr, "rig-relay: uninstall: could not tell whether this clone has a service token: %v; a token may still be live\n", recordsErr)
 			return 1
-		}
-		if len(targets) == 0 {
-			if len(records) > 0 {
-				return exit
-			}
-			// Not those of this folder, which are dealt with, nor one that moved
-			// on with its login to a repo that is there.
-			others := saved
-			others.Clones = maps.Clone(saved.Clones)
-			maps.DeleteFunc(others.Clones, func(cid string, r relayconf.Clone) bool {
-				return atRepo(r) || held(cid, r) && r.Path != "" && identify(ctx, r.Path).cloneID != cid
-			})
-			s := resolve(home)
-			listUnfound(ctx, stderr, given, others, s.cause, s.cfg, s.st, again)
-			return exit
 		}
 	}
 
@@ -1844,23 +1846,14 @@ func uninstallRepo(ctx context.Context, c common, repo string, getenv func(strin
 		fmt.Fprintf(stderr, "rig-relay: uninstall: the service token %s was not revoked: %s\n", id, onboard.Redact(why, secrets...))
 		fmt.Fprintf(stderr, "revoke it with: rig-hq admin token revoke %s\nor when HQ is reachable, rerun: %s\n", id, again(given))
 	}
-	// clear drops the revoked token from the records that name it.
-	clearRec := func(tg target) bool {
-		if tg.rec != "" && serr == nil {
-			if err := updateClone(cfgPath, tg.id, func(r *relayconf.Clone) { r.ServiceTokenID = "" }); err != nil {
-				fmt.Fprintf(stderr, "rig-relay: uninstall: %v\n", err)
-				return false
-			}
-		}
-		return true
-	}
-	forget := func(tg target) {
-		if merr != nil || !slices.ContainsFunc(slices.Concat(records, gone), func(r machine.Repo) bool { return r.Account == tg.account }) {
+	// forget drops the revoked entry from the records that name it.
+	forget := func(account string) {
+		if merr != nil || !slices.ContainsFunc(own, func(r machine.Repo) bool { return r.Account == account }) {
 			return
 		}
 		err := machine.Update(mpath, func(f *machine.File) error {
 			for i := range f.Repos {
-				if f.Repos[i].Account == tg.account {
+				if f.Repos[i].Account == account {
 					f.Repos[i].Account = ""
 				}
 			}
@@ -1870,43 +1863,39 @@ func uninstallRepo(ctx context.Context, c common, repo string, getenv func(strin
 			fmt.Fprintf(stderr, "rig-relay: uninstall: %v\n", err)
 		}
 	}
+	// done notes a revoked token: it clears the saved id of clone cid, and the
+	// records that name account, each if set.
+	done := func(cid, account string) {
+		if cid != "" {
+			if err := updateClone(cfgPath, cid, func(r *relayconf.Clone) { r.ServiceTokenID = "" }); err != nil {
+				fmt.Fprintf(stderr, "rig-relay: uninstall: %v\n", err)
+				exit = 1
+				return
+			}
+		}
+		if account != "" {
+			forget(account)
+			revoked[account] = true
+		}
+		fmt.Fprintln(stdout, "service token revoked")
+	}
+	// dev revokes id with the developer token; only a 204 counts.
+	dev := func(s *settings, id string) error {
+		d, err := readCredential(ctx, s.st, s.cfg.Server)
+		if err != nil {
+			return err
+		}
+		secrets = append(secrets, d.Token)
+		return hqClient(s.cfg.Server, staticFn(d.Token)).RevokeServiceToken(ctx, id)
+	}
+	present := map[string]bool{} // entries that could be read, by account
 	for _, tg := range targets {
 		s := resolve(tg.server)
 		cfg, st := s.cfg, s.st
 		if s.cause != nil {
-			if tg.rec != "" {
-				keep(tg.rec, s.cause.Error())
-			}
 			fmt.Fprintf(stderr, "rig-relay: uninstall: the service token could not be checked: %v; a token may still be live\n", s.cause)
 			exit = 1
 			continue
-		}
-		// dev revokes id with the developer token; only a 204 counts.
-		dev := func(id string) error {
-			d, err := readCredential(ctx, st, cfg.Server)
-			if err != nil {
-				return err
-			}
-			secrets = append(secrets, d.Token)
-			return hqClient(cfg.Server, staticFn(d.Token)).RevokeServiceToken(ctx, id)
-		}
-		// own revokes id with its own token: a 404 is a success, a 401 falls back to dev.
-		own := func(tok, id string) error {
-			secrets = append(secrets, tok)
-			err := revokeOwn(ctx, cfg.Server, tok, id)
-			if s, _ := apiStatus(err); s == http.StatusUnauthorized {
-				return dev(id)
-			}
-			return err
-		}
-		done := func() {
-			if !clearRec(tg) {
-				exit = 1
-				return
-			}
-			forget(tg)
-			revoked[tg.account] = true
-			fmt.Fprintln(stdout, "service token revoked")
 		}
 		account := tg.account
 		k, kerr := readCredential(ctx, st, account)
@@ -1914,37 +1903,72 @@ func uninstallRepo(ctx context.Context, c common, repo string, getenv func(strin
 			kerr = errors.New("the entry has no token id")
 		}
 		switch {
-		case errors.Is(kerr, secret.ErrNotFound): // K missing: R is all there is
-			if tg.rec == "" {
-				continue
-			}
-			if err := dev(tg.rec); err != nil {
-				keep(tg.rec, err.Error())
-				exit = 1
-			} else {
-				done()
-			}
-		case kerr != nil: // K unreadable: it may be live; R can still be revoked
+		case errors.Is(kerr, secret.ErrNotFound):
+		case kerr != nil: // K unreadable: it may be live
 			exit = 1
-			if tg.rec != "" {
-				if err := dev(tg.rec); err != nil {
-					keep(tg.rec, err.Error())
-				} else {
-					done()
-				}
-			}
 			fmt.Fprintf(stderr, "rig-relay: uninstall: the service token in the keychain (%s) could not be read: %s; it may still be live\n", account, onboard.Redact(kerr.Error(), secrets...))
 		default:
-			if err := own(k.Token, k.ID); err != nil {
+			present[account] = true
+			// This entry deals with the saved id if it holds it. With a saved
+			// server, the entry at home replaced it, whatever it holds.
+			cid := ""
+			if rec := pending[tg.cid]; rec != "" && (saved.Server == "" && k.ID == rec || saved.Server != "" && account == svcAccount(home, tg.cid)) {
+				cid = tg.cid
+				delete(pending, cid)
+			}
+			// Its own token revokes it: a 404 is a success, a 401 falls back to dev.
+			secrets = append(secrets, k.Token)
+			err := revokeOwn(ctx, cfg.Server, k.Token, k.ID)
+			if code, _ := apiStatus(err); code == http.StatusUnauthorized {
+				err = dev(s, k.ID)
+			}
+			if err != nil {
 				keep(k.ID, err.Error())
 				exit = 1
 			} else if err := st.Delete(ctx, account); err != nil {
 				keep(k.ID, "delete the keychain entry: "+err.Error())
 				exit = 1
 			} else {
-				done()
+				done(cid, account)
 			}
 		}
+	}
+	// A saved id that no entry dealt with is asked of home.
+	for _, cid := range slices.Sorted(maps.Keys(pending)) {
+		rec, account := pending[cid], svcAccount(home, cid)
+		switch {
+		case !mine(cid) && !aimed(account): // another folder's, as information
+			fmt.Fprintf(stderr, "a service token %s may still be live (clone %s); revoke it with: %s\n", rec, cid, again(saved.Clones[cid].Path))
+		case !aimed(account): // home is a live repo's login, which holds another
+			fmt.Fprintf(stderr, "the service token %s may be live; revoke it with: rig-hq admin token revoke %s\n", rec, rec)
+			exit = 1
+		default:
+			s := resolve(home)
+			err := s.cause
+			if err == nil {
+				err = dev(s, rec)
+			}
+			if err != nil {
+				keep(rec, err.Error())
+				exit = 1
+				continue
+			}
+			if present[account] { // that entry was not this token
+				account = ""
+			}
+			done(cid, account)
+		}
+	}
+	if id.cloneID == "" && len(targets) == 0 && len(records) == 0 {
+		// Not those of this folder, which are dealt with, nor one that moved on
+		// with its login to a repo that is there.
+		others := saved
+		others.Clones = maps.Clone(saved.Clones)
+		maps.DeleteFunc(others.Clones, func(cid string, r relayconf.Clone) bool {
+			return atRepo(r) || held(cid, r) && r.Path != "" && identify(ctx, r.Path).cloneID != cid
+		})
+		s := resolve(home)
+		listUnfound(ctx, stderr, given, others, s.cause, s.cfg, s.st, again)
 	}
 	if len(revoked) > 0 {
 		if err := login.Touch(mpath); err != nil {
@@ -1952,6 +1976,29 @@ func uninstallRepo(ctx context.Context, c common, repo string, getenv func(strin
 		}
 	}
 	return exit
+}
+
+// installing says whether an install of the record, which is off, is running:
+// it holds the lock of the pair until it has turned the record on. A killed one
+// holds none.
+func installing(mpath string, r machine.Repo) bool {
+	dir := filepath.Clean(r.CommonDir)
+	if _, err := os.Stat(filepath.Join(dir, "rig-relay")); err != nil {
+		return false
+	}
+	pair, err := state.Open(dir, r.Server)
+	if err != nil {
+		return false
+	}
+	unlock, err := pair.Lock()
+	if err != nil {
+		return errors.Is(err, state.ErrLocked)
+	}
+	_ = unlock()
+	// It may have ended since machine.json was read.
+	f, err := machine.Load(mpath)
+	now, ok := recordOf(f, dir, r.Server)
+	return err == nil && ok && now.On
 }
 
 // guessed says whether all that is known of a clone that is away came from

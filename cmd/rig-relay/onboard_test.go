@@ -714,7 +714,8 @@ func TestOnboardUninstallStaleRecord(t *testing.T) { // AC9
 	if code, _, errOut := e.uninstall(); code != 0 {
 		t.Fatalf("exit %d: %s", code, errOut)
 	}
-	if del := e.hq.calls("DELETE", "/v1/relay-tokens/"); len(del) != 1 || del[0].Path != "/v1/relay-tokens/tok-id-1" || del[0].Token != "svc-secret-1" {
+	if del := e.hq.calls("DELETE", "/v1/relay-tokens/"); len(del) != 2 || del[0].Path != "/v1/relay-tokens/tok-id-1" || del[0].Token != "svc-secret-1" ||
+		del[1].Path != "/v1/relay-tokens/tok-id-stale" || del[1].Token != "tok" {
 		t.Errorf("revoke %+v", del)
 	}
 	if _, err := e.cred(acct); err == nil {
