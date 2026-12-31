@@ -171,7 +171,7 @@ func statusCmd(ctx context.Context, args []string, getenv func(string) string, s
 			store.File = cfg.StoreFile
 		}
 	}
-	install := multi.InstallCommand(cfgPath, absRepo, cfg.Server, store)
+	install := multi.InstallCommand(cfgPath, absRepo, cfg.Server, rec.Environment, store)
 	if !d.Allowed {
 		var commands []string
 		switch d.Why {
@@ -221,7 +221,8 @@ func statusCmd(ctx context.Context, args []string, getenv func(string) string, s
 		next := onboard.Derive(f).NextAction
 		for i, c := range next {
 			if strings.HasPrefix(c, "rig relay install") {
-				next[i] = c + " --server " + shellQuote(cfg.Server) + multi.StoreFlags(cfgPath, store) + multi.ConfigFlag(cfgPath)
+				next[i] = c + " --server " + shellQuote(cfg.Server) + multi.StoreFlags(cfgPath, store) +
+					multi.EnvironmentFlag(rec.Environment) + multi.ConfigFlag(cfgPath)
 			}
 		}
 		return report(f, errMsg, next, *asJSON, stdout)

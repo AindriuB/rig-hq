@@ -305,7 +305,7 @@ func (w *worker) evaluate(ctx context.Context) {
 		}
 		entry := Pair{CommonDir: v.common, Path: v.path, Repo: rec.Repo, Server: server, Team: rec.Team}
 		install := func() string {
-			return InstallCommand(w.s.cfg.ConfigPath, v.path, server, v.file.Stores[server])
+			return InstallCommand(w.s.cfg.ConfigPath, v.path, server, rec.Environment, v.file.Stores[server])
 		}
 		switch {
 		case has && rec.Move == "old":

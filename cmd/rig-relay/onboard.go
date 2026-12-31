@@ -363,6 +363,25 @@ func recordOf(f machine.File, gitDir, server string) (machine.Repo, bool) {
 	return machine.Repo{}, false
 }
 
+// labelAt is the recorded --environment label of the git directory for server;
+// with no server, the label its records agree on.
+func labelAt(f machine.File, gitDir, server string) string {
+	if server != "" {
+		r, _ := recordOf(f, filepath.Clean(gitDir), server)
+		return r.Environment
+	}
+	var labels []string
+	for _, r := range f.Repos {
+		if filepath.Clean(r.CommonDir) == filepath.Clean(gitDir) && r.Environment != "" {
+			labels = append(labels, r.Environment)
+		}
+	}
+	if slices.Sort(labels); len(slices.Compact(labels)) == 1 {
+		return labels[0]
+	}
+	return ""
+}
+
 // setRecord changes the record of the git directory and server, making one that
 // is off if there is none.
 func setRecord(f *machine.File, gitDir, server string, change func(*machine.Repo)) {
@@ -791,7 +810,13 @@ func (in *installer) scan(ctx context.Context, root string) error {
 		}
 		switch {
 		case r.Temporary:
-			fmt.Fprintf(in.text, "held: %s: a temporary repo is added only with: rig relay install --repo %s%s\n", path, shellQuote(path), in.where)
+			// in.cfg.Server is a stand-in with no server: then the only label.
+			server := in.cfg.Server
+			if in.noServer {
+				server = ""
+			}
+			fmt.Fprintf(in.text, "held: %s: a temporary repo is added only with: rig relay install --repo %s%s%s\n",
+				path, shellQuote(path), in.where, multi.EnvironmentFlag(labelAt(f, r.CommonDir, server)))
 		case len(allowed) == 0:
 			d, err := f.Decide(r.CommonDir, "", machineRemotes(remotes))
 			if err != nil {
@@ -812,7 +837,7 @@ func (in *installer) scan(ctx context.Context, root string) error {
 						fmt.Fprintf(in.text, "next: %s%s\n", c[0], multi.ConfigFlag(in.cfgPath))
 					}
 				}
-				fmt.Fprintf(in.text, "next: %s\n", multi.InstallCommand(in.cfgPath, path, at, f.Stores[at])+multi.ConfigFlag(in.cfgPath))
+				fmt.Fprintf(in.text, "next: %s\n", multi.InstallCommand(in.cfgPath, path, at, labelAt(f, r.CommonDir, at), f.Stores[at])+multi.ConfigFlag(in.cfgPath))
 			}
 			if d.Why == machine.NoRule {
 				server := in.cfg.Server
@@ -1936,7 +1961,7 @@ func nameOthers(ctx context.Context, stdout io.Writer, f machine.File, cfgPath, 
 					path = filepath.Dir(dir)
 				}
 			}
-			commands = append(commands, multi.InstallCommand(cfgPath, path, r.Server, f.Stores[r.Server])+multi.ConfigFlag(cfgPath))
+			commands = append(commands, multi.InstallCommand(cfgPath, path, r.Server, r.Environment, f.Stores[r.Server])+multi.ConfigFlag(cfgPath))
 		}
 		fmt.Fprintf(stdout, "also %s: %q with the git directory %s, which was recorded at that folder;%s %s, run:\n%s\n",
 			what, key, dir, ended, when, strings.Join(commands, "\n"))

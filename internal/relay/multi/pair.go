@@ -56,9 +56,10 @@ type pair struct {
 	copied  bool // held as a copy, and new-id would not refuse
 	retried bool // woken for that since the last clean cycle
 
-	// store is the recorded store the attempt started with. Only the pair's
-	// goroutine uses it.
+	// store is the recorded store the attempt started with, and label the
+	// record's --environment. Only the pair's goroutine uses them.
 	store machine.Store
+	label string
 
 	// lockFree tries the lock of the last attempt that found it taken. Only
 	// the pair's goroutine uses it.
@@ -203,9 +204,19 @@ func isDefaultStore(configPath string, store machine.Store) bool {
 }
 
 // InstallCommand adds the repo at path for server, or gets it a new token.
-// config.json may name another server, or none. Add ConfigFlag to it.
-func InstallCommand(configPath, path, server string, store machine.Store) string {
-	return "rig-relay install --repo " + quote(path) + " --server " + quote(server) + StoreFlags(configPath, store)
+// config.json may name another server, or none. environment is the record's
+// label. Add ConfigFlag to it.
+func InstallCommand(configPath, path, server, environment string, store machine.Store) string {
+	return "rig-relay install --repo " + quote(path) + " --server " + quote(server) + StoreFlags(configPath, store) +
+		EnvironmentFlag(environment)
+}
+
+// EnvironmentFlag keeps a recorded label, which install drops without it.
+func EnvironmentFlag(label string) string {
+	if label == "" {
+		return ""
+	}
+	return " --environment " + quote(label)
 }
 
 // command is cmd, to act on the files this service reads.
@@ -459,7 +470,7 @@ func (p *pair) attempt(ctx context.Context) (how ending) {
 		fail(err)
 		return
 	}
-	p.store = start.store
+	p.store, p.label = start.store, start.rec.Environment
 	signIn := func() string { return p.loginCommand(ctx) }
 	if start.store == (machine.Store{}) {
 		p.set(SignInRequired, "not logged in to "+p.server, signIn())
@@ -627,7 +638,7 @@ func (p *pair) stopped(ctx context.Context, err error, account, path string) end
 			break
 		}
 		if strings.HasPrefix(account, "svc:") {
-			p.set(SignInRequired, text, p.w.s.command(InstallCommand(p.w.s.cfg.ConfigPath, path, p.server, p.store)))
+			p.set(SignInRequired, text, p.w.s.command(InstallCommand(p.w.s.cfg.ConfigPath, path, p.server, p.label, p.store)))
 			break
 		}
 		p.set(SignInRequired, text, p.loginCommand(ctx))

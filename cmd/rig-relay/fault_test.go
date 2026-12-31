@@ -12,6 +12,7 @@ import (
 	"github.com/AindriuB/rig-hq/internal/relay/machine"
 	"github.com/AindriuB/rig-hq/internal/relay/multi"
 	"github.com/AindriuB/rig-hq/internal/relay/relayconf"
+	"github.com/AindriuB/rig-hq/internal/relay/repos"
 	"github.com/AindriuB/rig-hq/internal/relay/state"
 )
 
@@ -268,5 +269,124 @@ func TestMachineCmdFaultUninstallOfAGoneFolderKeepsAMovedReposLogin(t *testing.T
 		if _, err := os.Stat(w); !errors.Is(err, fs.ErrNotExist) {
 			t.Fatalf("w is there: %v", err)
 		}
+	})
+}
+
+// Every install --repo shown for a recorded repo carries its --environment
+// label.
+func TestMachineCmdFaultAShownInstallKeepsTheEnvironmentLabel(t *testing.T) { // AC5
+	const label = "lab-bench"
+	// labelled adds e.repo with the label; kind as for apart, or "".
+	labelled := func(t *testing.T, kind string) *ienv {
+		e := newIenv(t)
+		if kind != "" {
+			e.apart(kind)
+		}
+		e.login()
+		e.listed(e.repo)
+		if code, out, errOut := e.add(e.repo, "--environment", label); code != 0 {
+			t.Fatalf("install: %d %s %s", code, out, errOut)
+		}
+		return e
+	}
+	// runKeeps runs command as shown and waits for an event with the label.
+	runKeeps := func(e *ienv, command string) {
+		e.t.Helper()
+		sent := len(e.hq.calls("POST", "/v1/events"))
+		e.rescan(e.repo)
+		if code, out, errOut := e.shown("", command); code != 0 {
+			e.t.Fatalf("%q: %d %s %s", command, code, out, errOut)
+		}
+		e.until("an event is sent", func() bool { return len(e.hq.calls("POST", "/v1/events")) > sent })
+		for _, r := range e.hq.calls("POST", "/v1/events")[sent:] {
+			if !strings.Contains(r.Body, `"`+label+`"`) {
+				e.t.Errorf("after %q: %s", command, r.Body)
+			}
+		}
+	}
+	// line is the line of out that has install --repo.
+	line := func(t *testing.T, out string) string {
+		for _, l := range strings.Split(out, "\n") {
+			if i := strings.Index(l, "install --repo "); i >= 0 {
+				if j := strings.LastIndex(l[:i], "rig"); j >= 0 {
+					return l[j:]
+				}
+			}
+		}
+		t.Fatalf("no install command: %s", out)
+		return ""
+	}
+	keeps := func(t *testing.T, command string) {
+		if !strings.Contains(command, " --environment '"+label+"'") {
+			t.Errorf("no label: %q", command)
+		}
+	}
+	t.Run("a refused token", func(t *testing.T) {
+		e := labelled(t, "")
+		e.hq.set(func() {
+			for _, id := range e.hq.svc {
+				e.hq.revoked[id] = true
+			}
+		})
+		e.rescan(e.repo)
+		e.service()
+		p := e.waitPair(e.repo, e.server, multi.SignInRequired)
+		if len(p.Commands) != 1 {
+			t.Fatalf("commands %q", p.Commands)
+		}
+		keeps(t, p.Commands[0])
+		runKeeps(e, p.Commands[0])
+	})
+	for _, from := range []string{"status --repo", "status.json"} {
+		t.Run("renamed, "+from, func(t *testing.T) {
+			e := labelled(t, "")
+			if code, out, errOut := e.cli("uninstall", "--repo", e.repo); code != 0 {
+				t.Fatalf("uninstall: %d %s %s", code, out, errOut)
+			}
+			e.git(e.repo, "remote", "set-url", "origin", "git@github.com:Org/Renamed.git")
+			e.service()
+			var command string
+			if from == "status.json" {
+				p := e.waitPair(e.repo, e.server, multi.Off)
+				command = p.Commands[len(p.Commands)-1]
+			} else {
+				_, out, _ := e.cli("status", "--repo", e.repo, "--json")
+				r := report1(t, out)
+				command = r.NextAction[len(r.NextAction)-1]
+			}
+			keeps(t, command)
+			runKeeps(e, command)
+		})
+	}
+	t.Run("install --scan", func(t *testing.T) {
+		e := labelled(t, "")
+		e.git(e.repo, "commit", "-q", "--allow-empty", "-m", "x")
+		e.git(e.repo, "update-ref", "refs/rig/tasks/t-1", "HEAD")
+		if code, out, errOut := e.cli("uninstall", "--repo", e.repo); code != 0 {
+			t.Fatalf("uninstall: %d %s %s", code, out, errOut)
+		}
+		scan := func() string {
+			code, out, errOut := e.cli("install", "--scan", filepath.Dir(e.repo), "--rig", filepath.Join(e.bin, "rig"))
+			if code != 0 {
+				t.Fatalf("scan: %d %s %s", code, out, errOut)
+			}
+			return line(t, out)
+		}
+		keeps(t, scan()) // held as turned off
+		old := repos.TempRoots
+		repos.TempRoots = []string{os.TempDir(), "/tmp", "/private/tmp", "/private/var/folders", "/var/folders"}
+		defer func() { repos.TempRoots = old }()
+		keeps(t, scan()) // held as a temporary repo
+	})
+	t.Run("uninstall of a folder that is gone", func(t *testing.T) {
+		e := labelled(t, "separate") // its git directory is not under the folder
+		if err := os.Rename(e.repo, e.repo+".away"); err != nil {
+			t.Fatal(err)
+		}
+		code, out, errOut := e.cli("uninstall", "--repo", e.repo)
+		if code != 0 {
+			t.Fatalf("uninstall: %d %s %s", code, out, errOut)
+		}
+		keeps(t, line(t, out))
 	})
 }
