@@ -195,7 +195,7 @@ func TestMachineCmdAStoppedPairKeepsItsTimes(t *testing.T) {
 			must(t, err)
 			must(t, dir.WriteLastFail(time.Now()))
 			h.update(func(f *machine.File) error { stop.edit(f); return nil })
-			p := h.state(r, s.url(), stop.state, 30*time.Second)
+			p := h.state(r, s.url(), stop.state, 10*time.Second)
 			if p.LastDelivery.IsZero() || p.LastFailure.IsZero() {
 				t.Fatalf("times lost: %+v", p)
 			}
@@ -340,7 +340,7 @@ func TestMachineCmdARepoHeldAgainHasANewNotice(t *testing.T) {
 	r := h.repo("app", origin("app"))
 	deny := func() {
 		h.update(func(f *machine.File) error { return f.Deny(owner + "/app") })
-		h.state(r, s.url(), Held, 30*time.Second)
+		h.state(r, s.url(), Held, 10*time.Second)
 	}
 	h.start()
 	h.arrives(s, r.event(), 30*time.Second)

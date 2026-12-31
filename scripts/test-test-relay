@@ -77,6 +77,12 @@ func TestE(t *testing.T) {
 		time.Sleep(time.Minute)
 	case "twice":
 		fmt.Println("--- PASS: TestB (0.00s)")
+	case "race":
+		n, done := 0, make(chan struct{})
+		go func() { n++; close(done) }()
+		n++ // only a build with -race fails this
+		<-done
+		t.Log(n)
 	}
 }
 
@@ -147,7 +153,7 @@ check subtest-skip 1 subskip . -- 'skipped: TestH/sub'
 check allow-skip 0 skip --allow-skip . -- 'skipped: TestG'
 check empty-list 1 pass ./empty -- 'no tests'
 check compile 1 pass ./broken -- 'compile failed'
-check race 0 other -race . -- 'wall '
+check race 1 race -race . -- 'failed: TestE' 'DATA RACE'
 
 # An interrupt stops the groups and removes the temporary files.
 rm -rf "$SELF_DIR" && mkdir "$SELF_DIR"

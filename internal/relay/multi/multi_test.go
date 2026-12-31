@@ -705,7 +705,7 @@ func TestServeWaitsForTheLockAndLeavesAnOldPair(t *testing.T) {
 		}
 	}
 	move("old")
-	h.state(old, s.url(), Old, 30*time.Second)
+	h.state(old, s.url(), Old, 5*time.Second)
 	od, err := state.Open(old.commonDir, s.url())
 	must(t, err)
 	eventually(t, 30*time.Second, "the lock of the old pair is free", func() bool {
@@ -1412,8 +1412,8 @@ func TestServeAChangedRecordIsUsedByTheRunningPair(t *testing.T) {
 		f.Repos[0].Environment, f.Repos[0].ReviewHeads = "lab-bench", true
 		return nil
 	})
-	eventually(t, 30*time.Second, "heads are reported", sent("reviewHeads"))
-	eventually(t, 30*time.Second, "under the record's environment", sent("lab-bench"))
+	eventually(t, 5*time.Second, "heads are reported", sent("reviewHeads"))
+	eventually(t, 5*time.Second, "under the record's environment", sent("lab-bench"))
 }
 
 func TestServeARepoUnderTwoSpellingsIsOnePair(t *testing.T) {
@@ -2139,7 +2139,7 @@ func TestServeGetsANewTokenAfterARenameIsTakenBack(t *testing.T) {
 				}
 			})
 			r.git("remote", "set-url", "origin", origin("new-name"))
-			eventually(t, 30*time.Second, "a token is asked for the new name", once.Load)
+			eventually(t, 10*time.Second, "a token is asked for the new name", once.Load)
 			h.arrives(s, r.event(), 15*time.Second)
 		})
 	}
@@ -3569,7 +3569,7 @@ func TestServeLoginAJoinIsRecordedOnceTheFileIsMended(t *testing.T) { // AC6, f-
 	<-mend
 	time.Sleep(2 * time.Second)
 	write(t, h.machine, string(whole), 0o600)
-	h.arrives(s, id, 30*time.Second)
+	h.arrives(s, id, 5*time.Second)
 }
 
 func TestServeLoginAPairStaysInTheStatusWhileGitFails(t *testing.T) { // AC7, f-mfxk
@@ -3599,7 +3599,7 @@ func TestServeLoginAPairStaysInTheStatusWhileGitFails(t *testing.T) { // AC7, f-
 	}
 	broken := func() {
 		t.Helper()
-		eventually(t, 30*time.Second, "git is seen to fail", func() bool {
+		eventually(t, 10*time.Second, "git is seen to fail", func() bool {
 			p, _ := h.pair(r, s.url())
 			return p.State == Retrying
 		})

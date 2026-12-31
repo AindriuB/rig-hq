@@ -131,7 +131,7 @@ func TestServeCommandFollowsLoginAllowAndDeny(t *testing.T) {
 	}
 
 	e.cli("", "deny", "github.com/Org/Repo", "--config", e.config)
-	within(t, 30*time.Second, "held after deny", func() bool { return slices.Equal(state(), []string{multi.Held}) })
+	within(t, 5*time.Second, "held after deny", func() bool { return slices.Equal(state(), []string{multi.Held}) })
 
 	code, errOut := stop()
 	if code != 0 {
