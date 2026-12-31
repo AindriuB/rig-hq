@@ -1527,11 +1527,11 @@ func uninstallRepo(ctx context.Context, c common, repo string, getenv func(strin
 	if merr == nil {
 		mf, merr = machine.Load(mpath)
 	}
-	// stillNamed says whether the record of a repo that is still there, and that
-	// is not one of but, names the entry.
+	// stillNamed says whether the record of a repo that is still there and on,
+	// and that is not one of but, names the entry.
 	stillNamed := func(account string, but []machine.Repo) bool {
 		return account != "" && slices.ContainsFunc(mf.Repos, func(r machine.Repo) bool {
-			if r.Account != account || slices.Contains(but, r) {
+			if r.Account != account || !r.On || slices.Contains(but, r) {
 				return false
 			}
 			_, err := os.Stat(r.CommonDir)

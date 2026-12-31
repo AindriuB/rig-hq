@@ -318,13 +318,15 @@ func TestMachineCmdFaultUninstallOfAGoneFolderKeepsAMovedReposLogin(t *testing.T
 	}
 }
 
-// Row 4b: the folder is gone, the repo that had it is still there, and a copy of
-// it elsewhere uses its login.
-func TestMachineCmdFaultUninstallOfAGoneWorktreeKeepsACopysLogin(t *testing.T) { // AC3
-	e := newIenv(t)
+// goneWorktreeWithACopy adds the bare repo x by a worktree at w, removes the
+// worktree, copies x to x3 and adds that. account is the login entry both name.
+func goneWorktreeWithACopy(t *testing.T) (e *ienv, x, x3, w, account string) {
+	t.Helper()
+	e = newIenv(t)
 	e.login()
 	root := e.real(t.TempDir())
-	src, x, x3, w := filepath.Join(root, "src"), filepath.Join(root, "x.git"), filepath.Join(root, "x3.git"), filepath.Join(root, "w")
+	src := filepath.Join(root, "src")
+	x, x3, w = filepath.Join(root, "x.git"), filepath.Join(root, "x3.git"), filepath.Join(root, "w")
 	e.git(root, "init", "-q", "-b", "main", src)
 	e.git(src, "commit", "-q", "--allow-empty", "-m", "a")
 	e.git(root, "clone", "-q", "--bare", src, x)
@@ -344,16 +346,23 @@ func TestMachineCmdFaultUninstallOfAGoneWorktreeKeepsACopysLogin(t *testing.T) {
 	if old, _ := recordOf(e.machineFile(), x, e.server); old.Path != w || !strings.HasPrefix(before.Account, "svc:") || old.Account != before.Account {
 		t.Fatalf("records %+v", e.machineFile().Repos)
 	}
-	k, err := e.cred(before.Account)
+	return e, x, x3, w, before.Account
+}
+
+// Row 4b: the folder is gone, the repo that had it is still there, and a copy of
+// it elsewhere uses its login.
+func TestMachineCmdFaultUninstallOfAGoneWorktreeKeepsACopysLogin(t *testing.T) { // AC3
+	e, x, x3, w, account := goneWorktreeWithACopy(t)
+	k, err := e.cred(account)
 	if err != nil {
 		t.Fatal(err)
 	}
 	deletes := len(e.deletes())
 	code, out, errOut := e.cli("uninstall", "--repo", w)
-	if code != 0 || len(e.deletes()) != deletes || !e.hasK(before.Account) {
-		t.Errorf("exit %d, %d revokes, login kept %t: %s %s", code, len(e.deletes())-deletes, e.hasK(before.Account), out, errOut)
+	if code != 0 || len(e.deletes()) != deletes || !e.hasK(account) {
+		t.Errorf("exit %d, %d revokes, login kept %t: %s %s", code, len(e.deletes())-deletes, e.hasK(account), out, errOut)
 	}
-	if r, _ := recordOf(e.machineFile(), x3, e.server); !r.On || r.Account != before.Account {
+	if r, _ := recordOf(e.machineFile(), x3, e.server); !r.On || r.Account != account {
 		t.Errorf("x3 record %+v", r)
 	}
 	e.wantOff(x)
@@ -368,6 +377,29 @@ func TestMachineCmdFaultUninstallOfAGoneWorktreeKeepsACopysLogin(t *testing.T) {
 			return r.Token == k.Token && strings.Contains(r.Body, "github.com/Org/X")
 		})
 	})
+}
+
+// Row 4c: a repo that is off uses the login no longer, so the last uninstall of
+// those that share it ends it.
+func TestMachineCmdFaultUninstallOfTheLastRepoThatIsOnEndsTheLogin(t *testing.T) { // AC3
+	for name, bare := range map[string]bool{"by the gone worktree": false, "by the repo": true} {
+		t.Run(name, func(t *testing.T) {
+			e, x, x3, w, account := goneWorktreeWithACopy(t)
+			deletes := len(e.deletes())
+			code, out, errOut := e.cli("uninstall", "--repo", x3)
+			if code != 0 || len(e.deletes()) != deletes || !e.hasK(account) {
+				t.Fatalf("x3: exit %d, %d revokes, login kept %t: %s %s", code, len(e.deletes())-deletes, e.hasK(account), out, errOut)
+			}
+			last := w
+			if bare {
+				last = x
+			}
+			code, out, errOut = e.cli("uninstall", "--repo", last)
+			if n := len(e.deletes()) - deletes; code != 0 || n != 1 || !strings.Contains(out, "service token revoked") || e.hasK(account) {
+				t.Errorf("exit %d, %d revokes, login kept %t: %s %s", code, n, e.hasK(account), out, errOut)
+			}
+		})
+	}
 }
 
 // The moved repo's record names the gone folder too, as the old one does.
