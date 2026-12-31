@@ -229,6 +229,20 @@ func uninstallBesideAMovedRepo(t *testing.T, at func(e *ienv, w string)) {
 	})
 }
 
+// savedClone puts c in config.json as the clone of the first record's login, as
+// an older relay left it.
+func (e *ienv) savedClone(c relayconf.Clone) {
+	e.t.Helper()
+	cid, _, _ := strings.Cut(strings.TrimPrefix(e.machineFile().Repos[0].Account, "svc:"), "@")
+	err := relayconf.UpdateSaved(filepath.Join(e.cfgDir, "config.json"), "", func(s *relayconf.Saved) error {
+		s.Clones[cid] = c
+		return nil
+	})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+}
+
 func TestMachineCmdFaultUninstallOfANewCloneKeepsAMovedReposLogin(t *testing.T) { // AC3 (1), (2)
 	for name, c := range map[string]struct{ cloneID, saved bool }{
 		"no clone id": {},
@@ -240,14 +254,7 @@ func TestMachineCmdFaultUninstallOfANewCloneKeepsAMovedReposLogin(t *testing.T) 
 			uninstallBesideAMovedRepo(t, func(e *ienv, w string) {
 				n := e.newRepo(w, "N")
 				if c.saved {
-					cid, _, _ := strings.Cut(strings.TrimPrefix(e.machineFile().Repos[0].Account, "svc:"), "@")
-					err := relayconf.UpdateSaved(filepath.Join(e.cfgDir, "config.json"), "", func(s *relayconf.Saved) error {
-						s.Clones[cid] = relayconf.Clone{Path: w}
-						return nil
-					})
-					if err != nil {
-						t.Fatal(err)
-					}
+					e.savedClone(relayconf.Clone{Path: w})
 				}
 				if !c.cloneID {
 					return
@@ -265,11 +272,70 @@ func TestMachineCmdFaultUninstallOfANewCloneKeepsAMovedReposLogin(t *testing.T) 
 }
 
 func TestMachineCmdFaultUninstallOfAGoneFolderKeepsAMovedReposLogin(t *testing.T) { // AC3 (3)
-	uninstallBesideAMovedRepo(t, func(e *ienv, w string) {
-		if _, err := os.Stat(w); !errors.Is(err, fs.ErrNotExist) {
-			t.Fatalf("w is there: %v", err)
-		}
-	})
+	for name, saved := range map[string]bool{
+		"no saved path": false,
+		// config.json of an older relay has the moved clone at the old path.
+		"a path an older relay saved": true,
+	} {
+		t.Run(name, func(t *testing.T) {
+			uninstallBesideAMovedRepo(t, func(e *ienv, w string) {
+				if _, err := os.Stat(w); !errors.Is(err, fs.ErrNotExist) {
+					t.Fatalf("w is there: %v", err)
+				}
+				if saved {
+					e.savedClone(relayconf.Clone{Path: w})
+				}
+			})
+		})
+	}
+}
+
+// The moved repo's record names the gone folder too, as the old one does.
+func TestMachineCmdFaultUninstallDoesNotNameTheOldGitDirectoryOfAMovedRepo(t *testing.T) { // AC3
+	for name, tokenID := range map[string]bool{"no saved token id": false, "a saved token id": true} {
+		t.Run(name, func(t *testing.T) {
+			e := newIenv(t)
+			e.login()
+			root := e.real(t.TempDir())
+			src, x, x2, w := filepath.Join(root, "src"), filepath.Join(root, "x.git"), filepath.Join(root, "x2.git"), filepath.Join(root, "w")
+			e.git(root, "init", "-q", "-b", "main", src)
+			e.git(src, "commit", "-q", "--allow-empty", "-m", "a")
+			e.git(root, "clone", "-q", "--bare", src, x)
+			e.git(x, "remote", "set-url", "origin", "git@github.com:Org/X.git")
+			add := func(dir string) {
+				t.Helper()
+				e.git(dir, "worktree", "add", "-q", w, "main")
+				if code, out, errOut := e.add(w); code != 0 {
+					t.Fatalf("install: %d %s %s", code, out, errOut)
+				}
+				e.git(dir, "worktree", "remove", w)
+			}
+			add(x)
+			if err := os.Rename(x, x2); err != nil {
+				t.Fatal(err)
+			}
+			add(x2)
+			r := e.machineFile().Repos
+			if len(r) != 2 || r[0].Account != r[1].Account || r[0].Path != w || r[1].Path != w {
+				t.Fatalf("records %+v", r)
+			}
+			if tokenID {
+				k, err := e.cred(r[0].Account)
+				if err != nil {
+					t.Fatal(err)
+				}
+				e.savedClone(relayconf.Clone{Path: w, ServiceTokenID: k.ID})
+			}
+			deletes := len(e.deletes())
+			code, out, errOut := e.cli("uninstall", "--repo", w)
+			if n := len(e.deletes()) - deletes; code != 0 || n != 1 || strings.Count(out, "service token revoked") != 1 {
+				t.Errorf("exit %d, %d revokes: %s %s", code, n, out, errOut)
+			}
+			if all := out + errOut; strings.Count(all, "also ") != 1 || strings.Contains(all, x) {
+				t.Errorf("the old git directory is named: %s", all)
+			}
+		})
+	}
 }
 
 // Every install --repo shown for a recorded repo carries its --environment
