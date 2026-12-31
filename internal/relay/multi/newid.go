@@ -183,7 +183,18 @@ func refused(ctx context.Context, f machine.File, configPath, common, id string,
 // folder and nothing may still use the id it has. It makes no request, keeps
 // the cursors and writes no login entry, machine.json or config.json. It
 // returns the folder.
-func NewID(ctx context.Context, machinePath, configPath, repo string) (string, error) {
+func NewID(ctx context.Context, machinePath, configPath, repo string) (NewIDResult, error) {
+	folder, err := newID(ctx, machinePath, configPath, repo)
+	return NewIDResult{Folder: folder}, err
+}
+
+// NewIDResult is what NewID did.
+type NewIDResult struct {
+	Folder, ID string
+	Notes      []string // what it carried, and what to run next
+}
+
+func newID(ctx context.Context, machinePath, configPath, repo string) (string, error) {
 	common, err := source.Runner{Repo: repo}.CommonDir(ctx)
 	if err != nil {
 		return "", err
@@ -297,3 +308,6 @@ func clashingServer(ctx context.Context, machinePath string, f machine.File, com
 	}
 	return "", nil
 }
+
+// afterNewIDWrite stands for a kill after the nth write of NewID; tests set it.
+var afterNewIDWrite = func(int) error { return nil }

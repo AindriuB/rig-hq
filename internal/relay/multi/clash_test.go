@@ -3,8 +3,11 @@ package multi
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -12,7 +15,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/AindriuB/rig-hq/internal/relay/login"
 	"github.com/AindriuB/rig-hq/internal/relay/machine"
+	"github.com/AindriuB/rig-hq/internal/relay/relayconf"
+	"github.com/AindriuB/rig-hq/internal/relay/secret"
 	"github.com/AindriuB/rig-hq/internal/relay/state"
 )
 
@@ -181,10 +187,6 @@ func TestServeNewIDRefusesWhileTheIDMayBeInUse(t *testing.T) {
 			must(h.t, err)
 			h.t.Cleanup(func() { _ = unlock() })
 		}},
-		"an old relay chose a remote": {"names remote \"upstream\"", func(h *harness, _ *hq, two *testRepo, id string) {
-			b, _ := json.Marshal(map[string]any{"clones": map[string]any{id: map[string]any{"path": two.path, "remote": "upstream"}}})
-			write(h.t, h.configFile(), string(b), 0o600)
-		}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -213,6 +215,22 @@ func TestServeNewIDRefusesWhileTheIDMayBeInUse(t *testing.T) {
 			}
 		})
 	}
+	t.Run("an old relay chose a remote", func(t *testing.T) {
+		t.Parallel()
+		h, s, app := original(t)
+		h.cfg.ConfigPath = h.configFile()
+		two := h.copyRepo(app, "app2", origin("app2"))
+		two.git("remote", "add", "upstream", origin("up"))
+		two.record(h.home)
+		id := h.cloneID(two, s)
+		b, _ := json.Marshal(map[string]any{"clones": map[string]any{id: map[string]any{"path": two.path, "remote": "upstream"}}})
+		write(t, h.configFile(), string(b), 0o600)
+		n := s.count("")
+		must(t, h.newID(two))
+		if got := h.cloneID(two, s); got == id || h.savedRemote(got) != "upstream" || s.count("") != n {
+			t.Fatalf("id %q then %q, remote %q", id, got, h.savedRemote(got))
+		}
+	})
 	t.Run("there is no clash", func(t *testing.T) {
 		t.Parallel()
 		h, s, app := original(t)
@@ -273,4 +291,573 @@ func TestServeJoinsOrdinaryClonesAndWorktreesByThemselves(t *testing.T) {
 	if n := s.ended(); n != 0 {
 		t.Fatalf("%d tokens ended", n)
 	}
+}
+
+func shell(t *testing.T, name string, args ...string) {
+	t.Helper()
+	if out, err := exec.Command(name, args...).CombinedOutput(); err != nil {
+		t.Fatalf("%s %v: %v %s", name, args, err, out)
+	}
+}
+
+// mv is the real mv of the folder, which keeps what it holds.
+func (h *harness) mv(r *testRepo, name string) *testRepo {
+	h.t.Helper()
+	dir := filepath.Join(filepath.Dir(r.path), name)
+	shell(h.t, "mv", r.path, dir)
+	return &testRepo{t: h.t, name: name, path: dir, commonDir: filepath.Join(dir, ".git"), n: r.n + 100}
+}
+
+func (h *harness) idOf(common string) string {
+	h.t.Helper()
+	id, err := state.NewReader(common, "").CloneID()
+	must(h.t, err)
+	return id
+}
+
+// held waits until r is held for s, naming the folder other.
+func (h *harness) heldFor(r *testRepo, s *hq, other string) Pair {
+	h.t.Helper()
+	p := h.state(r, s.url(), Held, 30*time.Second)
+	if !strings.Contains(p.Reason, r.path) || !strings.Contains(p.Reason, other) {
+		h.t.Fatalf("reason %q", p.Reason)
+	}
+	return p
+}
+
+// second is a second server that the rules send every repo to.
+func (h *harness) second() *hq {
+	h.t.Helper()
+	other := newHQ(h.t)
+	h.login(other, "other-token")
+	h.allow(rule, other, "t1")
+	return other
+}
+
+func TestServeCloneMovedRepoIsHeldUntilNewID(t *testing.T) { // AC3
+	for _, what := range []string{"the folder", "only its git directory"} {
+		t.Run(what, func(t *testing.T) {
+			h, s := setup(t)
+			other := h.second()
+			app := h.repo("app", origin("app"))
+			h.start()
+			first := app.event()
+			h.arrives(s, first, 30*time.Second)
+			h.arrives(other, first, 30*time.Second)
+			h.stop()
+			id := h.idOf(app.commonDir)
+			var moved *testRepo
+			was := app.path
+			if what == "the folder" {
+				moved = h.mv(app, "moved")
+			} else {
+				git := filepath.Join(filepath.Dir(app.path), "apart.git")
+				app.git("init", "-q", "--separate-git-dir="+git)
+				moved = &testRepo{t: t, name: "app", path: app.path, commonDir: git, n: 100}
+				was = filepath.Join(app.path, ".git")
+			}
+			moved.record(h.home)
+			asked, askedOther := s.count(""), other.count("")
+			ended, mints := s.ended()+other.ended(), s.mints()+other.mints()
+			queued := moved.event()
+			for range 2 {
+				h.start()
+				for _, server := range []*hq{s, other} {
+					p := h.heldFor(moved, server, was)
+					if len(p.Commands) != 1 || !strings.Contains(p.Commands[0], "new-id --repo '"+moved.path+"'") {
+						t.Fatalf("commands %q", p.Commands)
+					}
+				}
+				h.stop()
+			}
+			if s.count("") != asked || other.count("") != askedOther {
+				t.Fatal("a request for a held folder")
+			}
+			must(t, h.newID(moved))
+			h.start()
+			h.arrives(s, queued, 30*time.Second)
+			h.arrives(other, queued, 30*time.Second)
+			got := h.idOf(moved.commonDir)
+			if got == id || h.account(moved, s) != "svc:"+got+"@"+s.url() || h.account(moved, other) != "svc:"+got+"@"+other.url() {
+				t.Fatalf("id %q then %q, account %q", id, got, h.account(moved, s))
+			}
+			if n := s.ended() + other.ended(); n != ended || s.mints()+other.mints() != mints+2 {
+				t.Fatalf("%d tokens ended, %d asked for", n-ended, s.mints()+other.mints()-mints)
+			}
+			// From its position: what was delivered is not sent again.
+			if n := len(s.carrying(`"` + first + `"`)); n != 1 {
+				t.Fatalf("the first event was sent %d times", n)
+			}
+		})
+	}
+}
+
+func TestServeCloneCopyIsHeld(t *testing.T) { // AC4
+	t.Parallel()
+	h, s, app := original(t)
+	id, account := h.idOf(app.commonDir), h.account(app, s)
+	entry := h.entry(account)
+	two := h.copyRepo(app, "app2", origin("app2"))
+	two.record(h.home)
+	h.start()
+	h.heldFor(two, s, app.path)
+	h.arrives(s, app.event(), 30*time.Second)
+	h.stop()
+	away := app.path + ".away"
+	shell(t, "mv", app.path, away)
+	for range 2 {
+		h.start()
+		h.heldFor(two, s, app.path)
+		h.stop()
+	}
+	shell(t, "mv", away, app.path)
+	h.start()
+	h.arrives(s, app.event(), 30*time.Second)
+	if h.idOf(app.commonDir) != id || h.entry(account) != entry || s.mints() != 1 || s.ended() != 0 {
+		t.Fatalf("%d tokens, %d ended", s.mints(), s.ended())
+	}
+	if got := s.carrying("acme/app2"); len(got) != 0 {
+		t.Fatalf("sent for the copy: %v", got)
+	}
+}
+
+func TestServeCloneRaceReplacedByACopy(t *testing.T) { // AC5
+	for _, when := range []string{"serve stopped", "serve running"} {
+		t.Run(when, func(t *testing.T) {
+			h, s := setup(t)
+			app, lib := h.repo("app", origin("app")), h.repo("lib", origin("lib"))
+			h.start()
+			h.bothArrive(s, app, lib)
+			if when == "serve stopped" {
+				h.stop()
+			}
+			// app's folder is now a copy of lib's.
+			shell(t, "cp", "-R", lib.path, app.path+".new")
+			shell(t, "mv", app.path, app.path+".away")
+			shell(t, "mv", app.path+".new", app.path)
+			before := len(s.carrying("acme/app"))
+			var queued string
+			copied := &testRepo{t: t, name: "app", path: app.path, commonDir: app.commonDir, n: 200}
+			queued = copied.event()
+			if when == "serve stopped" {
+				h.start()
+			}
+			h.heldFor(app, s, lib.path)
+			h.arrives(s, lib.event(), 30*time.Second)
+			time.Sleep(time.Second)
+			if s.has(queued) || len(s.carrying("acme/app")) != before {
+				t.Fatal("sent for the replaced folder")
+			}
+			if n := s.ended(); n != 0 {
+				t.Fatalf("%d tokens ended", n)
+			}
+		})
+	}
+}
+
+// Two folders with one id and no claim, as an older version left them.
+func TestServeCloneRaceTwoFoldersWithNoClaim(t *testing.T) { // AC9
+	for name, c := range map[string]struct {
+		named, off bool // app's record names the login; app2 is off
+		only       string
+	}{
+		"the one a record names": {named: true, only: "app"},
+		"the one that is on":     {named: true, off: true, only: "app"},
+		"exactly one":            {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, s := setup(t)
+			app := h.unrecorded("app", origin("app"))
+			id := h.cloneID(app, s)
+			two := h.copyRepo(app, "app2", origin("app2"))
+			app.record(h.home)
+			two.record(h.home)
+			if c.named {
+				account := "svc:" + id + "@" + s.url()
+				h.update(func(f *machine.File) error {
+					f.Repos = append(f.Repos, machine.Repo{CommonDir: app.commonDir, Server: s.url(), On: true, Move: "moved",
+						Repo: "github.com/acme/app", Team: "t1", Account: account})
+					if c.off {
+						f.Repos = append(f.Repos, machine.Repo{CommonDir: two.commonDir, Server: "https://old.example", Account: account, Move: "moved"})
+					}
+					return nil
+				})
+				b, _ := json.Marshal(login.Credential{Kind: "bearer", Token: "old-token", ID: "id-0"})
+				must(t, secret.File(h.creds).Set(context.Background(), account, string(b)))
+			}
+			var owner, held *testRepo
+			settle := func() {
+				h.start()
+				eventually(t, 30*time.Second, "one is held; status "+h.dump(), func() bool {
+					a, _ := h.pair(app, s.url())
+					b, _ := h.pair(two, s.url())
+					switch {
+					case a.State == Held && b.State == Delivering:
+						owner, held = two, app
+					case b.State == Held && a.State == Delivering:
+						owner, held = app, two
+					default:
+						return false
+					}
+					return true
+				})
+				h.stop()
+			}
+			settle()
+			first := owner.name
+			if c.only != "" && first != c.only {
+				t.Fatalf("%s is sent", first)
+			}
+			settle()
+			if owner.name != first {
+				t.Fatalf("%s, then %s after a restart", first, owner.name)
+			}
+			if h.idOf(held.commonDir) != id || s.ended() != 0 {
+				t.Fatalf("%d tokens ended", s.ended())
+			}
+		})
+	}
+}
+
+func TestServeCloneRestoredOrLinkedGoesOn(t *testing.T) { // AC6
+	t.Parallel()
+	h, s, app := original(t)
+	id := h.idOf(app.commonDir)
+	backup := app.path + ".backup"
+	shell(t, "cp", "-R", app.path, backup)
+	must(t, os.RemoveAll(app.path))
+	shell(t, "mv", backup, app.path)
+	h.start()
+	h.arrives(s, app.event(), 30*time.Second)
+	h.stop()
+	moved := h.mv(app, "elsewhere")
+	shell(t, "ln", "-s", moved.path, app.path)
+	moved.record(h.home)
+	h.start()
+	app.n = 300
+	h.arrives(s, app.event(), 30*time.Second)
+	if h.idOf(app.commonDir) != id || s.mints() != 1 || s.ended() != 0 {
+		t.Fatalf("id %q, %d tokens, %d ended", h.idOf(app.commonDir), s.mints(), s.ended())
+	}
+}
+
+func TestServeCloneNamedLoginHoldsTheOwner(t *testing.T) { // AC10, point 1
+	t.Parallel()
+	h, s, app := original(t)
+	account := h.account(app, s)
+	entry := h.entry(account)
+	gone := filepath.Join(filepath.Dir(app.path), "gone", ".git")
+	h.update(func(f *machine.File) error {
+		// app's record names none, as after a killed uninstall: it joins next.
+		for i := range f.Repos {
+			f.Repos[i].Account = ""
+		}
+		f.Repos = append(f.Repos, machine.Repo{CommonDir: gone, Server: s.url(), Repo: "github.com/acme/app",
+			Team: "t1", Account: account, Move: "moved"})
+		return nil
+	})
+	asked, queued := s.count(""), app.event()
+	h.start()
+	h.heldFor(app, s, filepath.Dir(gone))
+	if s.count("") != asked || s.has(queued) || s.ended() != 0 || h.entry(account) != entry {
+		t.Fatalf("%d requests, %d ended", s.count("")-asked, s.ended())
+	}
+	h.stop()
+	must(t, h.newID(app))
+	h.start()
+	h.arrives(s, queued, 30*time.Second)
+	if s.ended() != 0 || h.entry(account) != entry {
+		t.Fatalf("%d ended", s.ended())
+	}
+}
+
+func TestServeCloneOffByALinkStaysOff(t *testing.T) { // AC10, point 2
+	t.Parallel()
+	h, s, app := original(t)
+	h.update(func(f *machine.File) error {
+		f.Repos[0].On = false
+		return nil
+	})
+	moved := h.mv(app, "elsewhere")
+	shell(t, "ln", "-s", moved.path, app.path)
+	moved.record(h.home)
+	asked, queued := s.count(""), moved.event()
+	h.start()
+	h.state(moved, s.url(), Off, 30*time.Second)
+	time.Sleep(time.Second)
+	if s.count("") != asked || s.has(queued) || s.ended() != 0 {
+		t.Fatalf("%d requests", s.count("")-asked)
+	}
+}
+
+func TestServeCloneSendsBesideADamagedFolder(t *testing.T) { // AC10, point 3
+	t.Parallel()
+	h, s := setup(t)
+	app := h.unrecorded("app", origin("app"))
+	h.cloneID(app, s)
+	damaged := h.copyRepo(app, "damaged", origin("damaged"))
+	write(t, state.ClaimPath(damaged.commonDir), "{", 0o600)
+	damaged.record(h.home)
+	app.record(h.home)
+	h.start()
+	h.arrives(s, app.event(), 30*time.Second)
+}
+
+// Before each request the claim is read again; nothing else wakes the pair.
+func TestServeCloneGateReadsTheClaim(t *testing.T) { // AC2
+	for name, c := range map[string]struct {
+		state string
+		spoil func(h *harness, common string)
+	}{
+		"held": {Held, func(h *harness, common string) {
+			must(h.t, state.WriteClaim(common, state.Claim{ID: h.idOf(common), Path: filepath.Join(common, "elsewhere")}))
+		}},
+		"cannot tell": {Retrying, func(h *harness, common string) {
+			must(h.t, os.Remove(state.ClaimPath(common)))
+			must(h.t, os.Mkdir(state.ClaimPath(common), 0o700))
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, s := setup(t)
+			app := h.repo("app", origin("app"))
+			h.start()
+			h.arrives(s, app.event(), 30*time.Second)
+			claim, err := os.ReadFile(state.ClaimPath(app.commonDir))
+			must(t, err)
+			c.spoil(h, app.commonDir)
+			queued := app.event()
+			p := h.state(app, s.url(), c.state, 30*time.Second)
+			time.Sleep(time.Second)
+			if s.has(queued) || s.ended() != 0 {
+				t.Fatal("sent")
+			}
+			if c.state != Retrying {
+				return
+			}
+			eventually(t, 30*time.Second, "the file is named; status "+h.dump(), func() bool {
+				p, _ = h.pair(app, s.url())
+				return p.State == Retrying && strings.Contains(p.Reason, state.ClaimPath(app.commonDir))
+			})
+			// Tried again by itself.
+			must(t, os.Remove(state.ClaimPath(app.commonDir)))
+			write(t, state.ClaimPath(app.commonDir), string(claim), 0o600)
+			h.arrives(s, queued, 30*time.Second)
+		})
+	}
+}
+
+// movedApp is an app that delivered, was set up by arrange, and was moved.
+func movedApp(t *testing.T, arrange func(h *harness, s, other *hq, app *testRepo)) (h *harness, s, other *hq, app, moved *testRepo) {
+	t.Helper()
+	h, s = setup(t)
+	h.cfg.ConfigPath = h.configFile()
+	other = h.second()
+	app = h.repo("app", origin("app"))
+	app.git("remote", "add", "upstream", origin("up"))
+	h.start()
+	first := app.event()
+	h.arrives(s, first, 30*time.Second)
+	h.arrives(other, first, 30*time.Second)
+	h.stop()
+	if arrange != nil {
+		arrange(h, s, other, app)
+	}
+	moved = h.mv(app, "moved")
+	moved.record(h.home)
+	return h, s, other, app, moved
+}
+
+func (h *harness) records(common string) map[string]machine.Repo {
+	h.t.Helper()
+	f, err := machine.Load(h.machine)
+	must(h.t, err)
+	out := map[string]machine.Repo{}
+	for _, r := range f.Repos {
+		if r.CommonDir == common {
+			out[r.Server] = r
+		}
+	}
+	return out
+}
+
+func (h *harness) savedRemote(id string) string {
+	h.t.Helper()
+	saved, err := relayconf.ReadSaved(h.configFile(), "")
+	must(h.t, err)
+	return saved.Clones[id].Remote
+}
+
+func (h *harness) saveClone(id string, c relayconf.Clone) {
+	h.t.Helper()
+	must(h.t, relayconf.UpdateSaved(h.configFile(), "", func(s *relayconf.Saved) error {
+		if s.Clones == nil {
+			s.Clones = map[string]relayconf.Clone{}
+		}
+		s.Clones[id] = c
+		return nil
+	}))
+}
+
+// setRemote chooses remote in the record of app for every server, or for s.
+func (h *harness) setRecords(common string, change func(*machine.Repo)) {
+	h.update(func(f *machine.File) error {
+		for i := range f.Repos {
+			if f.Repos[i].CommonDir == common {
+				change(&f.Repos[i])
+			}
+		}
+		return nil
+	})
+}
+
+func TestServeCloneNewIDCarriesTheChosenRemote(t *testing.T) { // AC7
+	for name, c := range map[string]struct {
+		configAt, record string // the path config.json has for the id: "moved" or "app"
+		want             string
+	}{
+		"config.json, for this folder":   {configAt: "moved", record: "origin", want: "upstream"},
+		"the record at the claimed path": {configAt: "app", record: "origin", want: "origin"},
+		"config.json, for another path":  {configAt: "app", want: "upstream"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, s, _, app, moved := movedApp(t, func(h *harness, _, _ *hq, app *testRepo) {
+				h.setRecords(app.commonDir, func(r *machine.Repo) { r.Remote = c.record })
+			})
+			id := h.idOf(moved.commonDir)
+			path := map[string]string{"app": app.path, "moved": moved.path}[c.configAt]
+			h.saveClone(id, relayconf.Clone{Path: path, Remote: "upstream"})
+			original := h.records(app.commonDir)[s.url()]
+			must(t, h.newID(moved))
+			got := h.idOf(moved.commonDir)
+			if h.savedRemote(got) != c.want || h.records(moved.commonDir)[s.url()].Remote != c.want {
+				t.Fatalf("config %q, record %+v", h.savedRemote(got), h.records(moved.commonDir)[s.url()])
+			}
+			// The original's entry does not change, and no login is carried.
+			if h.savedRemote(id) != "upstream" || h.records(app.commonDir)[s.url()] != original ||
+				h.records(moved.commonDir)[s.url()].Account != "" {
+				t.Fatalf("original %+v", h.records(app.commonDir)[s.url()])
+			}
+		})
+	}
+}
+
+func TestServeCloneNewIDCarriesOff(t *testing.T) { // AC7
+	for name, c := range map[string]struct {
+		remote        string
+		offAtTheFirst bool
+		offAtBoth     bool
+	}{
+		"off at one of two":                      {},
+		"off at one of two with a chosen remote": {remote: "upstream", offAtBoth: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, s, other, _, moved := movedApp(t, func(h *harness, _, other *hq, app *testRepo) {
+				h.setRecords(app.commonDir, func(r *machine.Repo) {
+					r.Remote, r.On = c.remote, r.Server != other.url()
+				})
+			})
+			must(t, h.newID(moved))
+			r := h.records(moved.commonDir)
+			if rec, has := r[other.url()]; !has || rec.On {
+				t.Fatalf("records %+v", r)
+			}
+			if rec, has := r[s.url()]; c.offAtBoth && (!has || rec.On) || !c.offAtBoth && has && !rec.On {
+				t.Fatalf("records %+v", r)
+			}
+			asked, askedOther := s.count(""), other.count("")
+			h.start()
+			h.state(moved, other.url(), Off, 30*time.Second)
+			if c.offAtBoth {
+				h.state(moved, s.url(), Off, 30*time.Second)
+				if s.count("") != asked {
+					t.Fatal("sent while off")
+				}
+			} else {
+				h.arrives(s, moved.event(), 30*time.Second)
+			}
+			if other.count("") != askedOther {
+				t.Fatal("sent while off")
+			}
+		})
+	}
+}
+
+func TestServeCloneNewIDWithNoRecordOfTheOriginal(t *testing.T) { // AC7
+	t.Parallel()
+	h, s, app := original(t)
+	two := h.copyRepo(app, "app2", origin("app2"))
+	must(t, os.Remove(h.machine))
+	h.allow(rule, s, "t1")
+	h.login(s, "dev-token")
+	done, err := NewID(context.Background(), h.machine, h.configFile(), two.path)
+	must(t, err)
+	if !strings.Contains(strings.Join(done.Notes, "\n"), "no record of the original") || len(h.records(two.commonDir)) != 0 {
+		t.Fatalf("notes %q, records %+v", done.Notes, h.records(two.commonDir))
+	}
+}
+
+func TestServeCloneNewIDKilledAndRunAgain(t *testing.T) { // AC7
+	for n := 1; n <= 4; n++ {
+		t.Run(fmt.Sprintf("after write %d", n), func(t *testing.T) {
+			h, s, other, _, moved := movedApp(t, func(h *harness, _, other *hq, app *testRepo) {
+				h.setRecords(app.commonDir, func(r *machine.Repo) {
+					r.Remote, r.On = "upstream", r.Server != other.url()
+				})
+			})
+			id := h.idOf(moved.commonDir)
+			killed := errors.New("killed")
+			afterNewIDWrite = func(i int) error {
+				if i == n {
+					return killed
+				}
+				return nil
+			}
+			t.Cleanup(func() { afterNewIDWrite = func(int) error { return nil } })
+			if err := h.newID(moved); !errors.Is(err, killed) {
+				t.Fatalf("new-id: %v", err)
+			}
+			afterNewIDWrite = func(int) error { return nil }
+			if n < 4 {
+				must(t, h.newID(moved))
+			} else if err := h.newID(moved); err == nil || !strings.Contains(err.Error(), "nothing to do") {
+				t.Fatalf("new-id again: %v", err)
+			}
+			got := h.idOf(moved.commonDir)
+			claim, err := os.ReadFile(state.ClaimPath(moved.commonDir))
+			must(t, err)
+			if got == id || !strings.Contains(string(claim), got) || h.savedRemote(got) != "upstream" {
+				t.Fatalf("id %q, claim %s, remote %q", got, claim, h.savedRemote(got))
+			}
+			for _, server := range []string{s.url(), other.url()} {
+				if r := h.records(moved.commonDir)[server]; r.On || r.Remote != "upstream" || r.Account != "" {
+					t.Fatalf("record %+v", r)
+				}
+			}
+		})
+	}
+}
+
+func TestServeCloneNewIDRefusesOrDoesNothing(t *testing.T) { // AC2
+	t.Run("cannot tell", func(t *testing.T) {
+		h, _, app := original(t)
+		id := h.idOf(app.commonDir)
+		must(t, os.Remove(state.ClaimPath(app.commonDir)))
+		must(t, os.Mkdir(state.ClaimPath(app.commonDir), 0o700))
+		err := h.newID(app)
+		if err == nil || !strings.Contains(err.Error(), state.ClaimPath(app.commonDir)) || h.idOf(app.commonDir) != id {
+			t.Fatalf("new-id: %v", err)
+		}
+	})
+	t.Run("a lock of the folder is held", func(t *testing.T) {
+		h, _, _, _, moved := movedApp(t, nil)
+		id := h.idOf(moved.commonDir)
+		d, err := state.Open(moved.commonDir, "https://old.example")
+		must(t, err)
+		unlock, err := d.Lock()
+		must(t, err)
+		defer func() { _ = unlock() }()
+		if err := h.newID(moved); err == nil || !strings.Contains(err.Error(), "holds a lock") || h.idOf(moved.commonDir) != id {
+			t.Fatalf("new-id: %v", err)
+		}
+	})
 }

@@ -75,14 +75,14 @@ func newIDCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		fmt.Fprintf(stderr, "rig-relay: %v\n", err)
 		return 1
 	}
-	folder, err := multi.NewID(ctx, path, confPath, *repo)
+	done, err := multi.NewID(ctx, path, confPath, *repo)
 	if err != nil {
 		fmt.Fprintf(stderr, "rig-relay: new-id: %v\n", err)
 		return 1
 	}
 	// A running serve then looks at its held pairs at once.
 	loginChanged(c, stderr, nil)
-	fmt.Fprintf(stdout, "%s has an id of its own now\n", folder)
+	fmt.Fprintf(stdout, "%s has an id of its own now\n", done.Folder)
 	return 0
 }
 
