@@ -1538,14 +1538,19 @@ func uninstallRepo(ctx context.Context, c common, repo string, getenv func(strin
 			return err == nil
 		})
 	}
-	// moved says whether r is of a clone that went elsewhere and took its login
-	// with it: it is left out here, so nothing turns it off, revokes or names it.
-	// Its git directory is not found, so it never spares itself.
-	moved := func(r machine.Repo) bool {
+	// spared says whether r is of a git directory that is not found, with a login
+	// that a repo still there names, one not of but.
+	spared := func(r machine.Repo, but []machine.Repo) bool {
 		_, err := os.Stat(r.CommonDir)
-		return errors.Is(err, fs.ErrNotExist) && stillNamed(tokenAccount(r), nil)
+		return errors.Is(err, fs.ErrNotExist) && stillNamed(tokenAccount(r), but)
 	}
-	records := slices.DeleteFunc(repoRecords(mf, gitDir, given, absRepo), moved)
+	// moved says whether nothing of r is revoked or named. Its git directory is
+	// not found, so it never spares itself.
+	moved := func(r machine.Repo) bool { return spared(r, nil) }
+	// One whose login a repo of another folder names is not turned off either;
+	// with that repo recorded here too, it is.
+	ofPath := repoRecords(mf, gitDir, given, absRepo)
+	records := slices.DeleteFunc(slices.Clone(ofPath), func(r machine.Repo) bool { return spared(r, ofPath) })
 	// The records of a clone that was at this path, its git directory now gone:
 	// their tokens are revoked too.
 	var gone []machine.Repo
@@ -1615,7 +1620,8 @@ func uninstallRepo(ctx context.Context, c common, repo string, getenv func(strin
 				(saved.Server == "" || a == svcAccount(saved.Server, cid) || a == svcAccount(primary, cid)) &&
 				stillNamed(a, nil)
 		})
-		return named && (r.Path == "" || identify(ctx, r.Path).cloneID != cid)
+		// With no path, nothing says that its git directory is not found.
+		return named && r.Path != "" && identify(ctx, r.Path).cloneID != cid
 	})
 	if merr != nil {
 		fmt.Fprintf(stderr, "rig-relay: uninstall: the repo could not be turned off: %v\n", merr)
@@ -1639,7 +1645,16 @@ func uninstallRepo(ctx context.Context, c common, repo string, getenv func(strin
 			if gitDir == "" {
 				// Last, when it is known which tokens are revoked.
 				defer func() {
-					nameOthers(ctx, stdout, mf, cfgPath, given, records, was, revoked, false)
+					// Not a git directory whose every login moved on.
+					left := func(w machine.Repo) bool {
+						login := func(r machine.Repo) bool {
+							return tokenAccount(r) != "" && filepath.Clean(r.CommonDir) == filepath.Clean(w.CommonDir)
+						}
+						return slices.ContainsFunc(records, login) &&
+							!slices.ContainsFunc(records, func(r machine.Repo) bool { return login(r) && !moved(r) })
+					}
+					named := slices.DeleteFunc(slices.Clone(records), moved)
+					nameOthers(ctx, stdout, mf, cfgPath, given, named, slices.DeleteFunc(was, left), revoked, false)
 				}()
 			}
 		}
@@ -1670,7 +1685,7 @@ func uninstallRepo(ctx context.Context, c common, repo string, getenv func(strin
 	byPath := func() []target {
 		var ts []target
 		for _, r := range slices.Concat(records, gone) {
-			if a := tokenAccount(r); a != "" {
+			if a := tokenAccount(r); a != "" && !moved(r) {
 				cid, _, _ := strings.Cut(strings.TrimPrefix(a, "svc:"), "@")
 				ts = append(ts, target{server: r.Server, id: cid, account: a, rec: saved.Clones[cid].ServiceTokenID})
 			}
