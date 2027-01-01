@@ -39,8 +39,11 @@ type entry struct {
 	unread bool
 	// mentions is set when what is in the file names rig-relay, its own name
 	// aside.
-	mentions  bool
-	scheduled bool
+	mentions bool
+	// opaque is set when the file, or a line of it, could not be read or parsed;
+	// inText when what could be read of it names rig-relay.
+	opaque, inText bool
+	scheduled      bool
 	// shared is set when another file has this one's label. The file may be
 	// plain, so it is still resolved.
 	shared bool
@@ -103,7 +106,14 @@ func describe(ctx context.Context, goos string, env install.Env, e entry) (Servi
 		r, ok := command(argv, own)
 		runs, found = append(runs, r...), found || ok
 	}
-	if !found && (!e.unread || serves(e.argvs, own) || another(goos, e)) {
+	// Row 12: such a file is asked about if it has install's prefix or names
+	// rig-relay. Look does not name one that has neither.
+	if !found && e.opaque {
+		prefixed := strings.HasPrefix(filepath.Base(e.file), namePrefix(goos))
+		s.Unread = (prefixed || e.inText) && !oneService(goos, e.name) && !serves(e.argvs, own)
+		s.passedOver = !s.Unread
+	}
+	if !found && !s.Unread && (!e.unread || serves(e.argvs, own) || another(goos, e)) {
 		return Service{}, nil, false
 	}
 	first := invocation{wrapped: true}
@@ -128,7 +138,8 @@ func describe(ctx context.Context, goos string, env install.Env, e entry) (Servi
 
 	s.ReviewHeads, s.WorkflowChecks = f.set["review-heads"], f.set["workflow-checks"]
 	s.Partial = len(e.problems) > 0 || len(runs) == 0
-	s.Mention = len(runs) == 0
+	s.Mention = len(runs) == 0 && !s.Unread
+	s.RepoUnread = s.Unread
 	for i, r := range runs {
 		o := &s
 		if i > 0 {

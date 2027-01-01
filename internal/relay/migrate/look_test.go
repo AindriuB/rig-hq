@@ -77,7 +77,6 @@ func TestOldServiceRow10OnlyMentionsIt(t *testing.T) {
 	for name, c := range map[string]struct{ goos, file, text string }{
 		"a unit with no relay": {"linux", own, "[Service]\nExecStart=/bin/true\nNice=1\n"},
 		"a log that is tailed": {"linux", "tail.service", unit([]string{"/bin/sh", "-c", "tail -f /h/rig-relay.log"}, nil, "")},
-		"a plist not parsed":   {"darwin", "b.plist", "bplist00 rig-relay"},
 		"a command in a variable": {"linux", "v.service", "[Service]\nExecStart=/bin/sh -c '$CMD'\n" +
 			"Environment=\"CMD=/opt/bin/rig-relay run --repo /src/a\"\n"},
 	} {
@@ -202,6 +201,75 @@ func TestOldServiceRow10PrefixedFileNamingItOnALineNotRead(t *testing.T) {
 			write(t, b.file("rig-relay-work"), text, 0o644)
 			m := &manager{can: true}
 			if old := b.look(t, m); len(old) != 1 || old[0].Standing != Mentions || len(m.asked) != 0 {
+				t.Errorf("%+v, asked %q", old, m.asked)
+			}
+		})
+	}
+}
+
+// Row 12, and each place where the reader gives up on a file: it is asked about
+// by the name its file gives, or it is not named. None only mentions.
+func TestOldServiceRow12AFileNotRead(t *testing.T) {
+	const (
+		mac  = "io.github.aindriub.rig-relay.0123456789ab"
+		own  = "rig-relay-0123456789ab.service"
+		open = "[Service]\nExecStart=/opt/bin/rig-relay run --repo \"/src/a\n"
+	)
+	text := func(s string, mode os.FileMode) func(*testing.T, string) {
+		return func(t *testing.T, path string) { write(t, path, s, mode) }
+	}
+	dangling := func(t *testing.T, path string) {
+		write(t, filepath.Join(filepath.Dir(path), "other"), "", 0o644)
+		if err := os.Symlink(path+".gone", path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	noStat := func(t *testing.T, path string) {
+		write(t, path, "", 0o644)
+		if err := os.Chmod(filepath.Dir(path), 0o400); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.Chmod(filepath.Dir(path), 0o755) })
+	}
+	for name, c := range map[string]struct {
+		goos, file string
+		put        func(*testing.T, string)
+		asked      string // "" is not named
+	}{
+		"mac: lstat fails, install's prefix":       {"darwin", mac + ".plist", noStat, mac},
+		"mac: no permission, install's prefix":     {"darwin", mac + ".plist", text("x", 0), mac},
+		"mac: a dead link, install's prefix":       {"darwin", mac + ".plist", dangling, mac},
+		"mac: binary, install's prefix":            {"darwin", mac + ".plist", text("bplist00", 0o644), mac},
+		"mac: binary, another's prefixed name":     {"darwin", "io.github.aindriub.rig-relay.exporter.plist", text("bplist00", 0o644), "io.github.aindriub.rig-relay.exporter"},
+		"mac: binary that names it":                {"darwin", "b.plist", text("bplist00 rig-relay", 0o644), "b"},
+		"mac: binary that names it in UTF-16":      {"darwin", "b.plist", text("bplist00 r\x00i\x00g\x00-\x00r\x00e\x00l\x00a\x00y\x00", 0o644), "b"},
+		"mac: arguments not parsed":                {"darwin", "b.plist", text(plist("l", nil, nil, "\t<key>ProgramArguments</key>\n\t<string>rig-relay</string>\n"), 0o644), "b"},
+		"mac: no permission, named only by name":   {"darwin", "my-rig-relay.plist", text("rig-relay", 0), ""},
+		"mac: binary, neither":                     {"darwin", "b.plist", text("bplist00", 0o644), ""},
+		"mac: the one service":                     {"darwin", "io.github.aindriub.rig-relay.machine.plist", text("bplist00", 0o644), ""},
+		"linux: lstat fails, install's prefix":     {"linux", own, noStat, own},
+		"linux: no permission, install's prefix":   {"linux", own, text("x", 0), own},
+		"linux: a dead link, install's prefix":     {"linux", own, dangling, own},
+		"linux: a line not parsed, prefix":         {"linux", own, text("[Service]\nExecStart=/bin/true \"\n", 0o644), own},
+		"linux: a line not parsed that names it":   {"linux", "v.service", text(open, 0o644), "v.service"},
+		"linux: a variable line not parsed":        {"linux", "v.service", text("[Service]\nExecStart=/bin/true\nEnvironment=\"A=rig-relay\n", 0o644), "v.service"},
+		"linux: a line not parsed, neither":        {"linux", "my-rig-relay.service", text("[Service]\nExecStart=/bin/true \"\n", 0o644), ""},
+		"linux: no permission, named only by name": {"linux", "my-rig-relay.service", text("rig-relay", 0), ""},
+		"linux: the one service":                   {"linux", "rig-relay-machine.service", text("x", 0), ""},
+		"linux: a timer is no service":             {"linux", "rig-relay-0123456789ab.timer", text("x", 0), ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := newBox(t, c.goos)
+			c.put(t, filepath.Join(b.dir(), c.file))
+			m := &manager{can: true}
+			old := b.look(t, m)
+			if c.asked == "" {
+				if len(old) != 0 || len(m.asked) != 0 {
+					t.Errorf("%+v, asked %q", old, m.asked)
+				}
+				return
+			}
+			if len(old) != 1 || old[0].Standing != CanRun || !old[0].Unread || !old[0].RepoUnread || !slices.Equal(m.asked, []string{c.asked}) {
 				t.Errorf("%+v, asked %q", old, m.asked)
 			}
 		})

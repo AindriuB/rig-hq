@@ -48,6 +48,9 @@ func Look(ctx context.Context, goos string, env install.Env, m Manager) ([]Old, 
 	}
 	var out []Old
 	for i, s := range services {
+		if s.passedOver {
+			continue
+		}
 		o := Old{Service: s, Kept: kept[i], Standing: Mentions}
 		switch {
 		case s.Mention:

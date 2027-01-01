@@ -78,7 +78,9 @@ func systemdEntries(env install.Env) ([]entry, error) {
 		}
 		named := namesRelay(data, path)
 		e.mentions = textNamesRelay(data, name)
+		e.inText = textNamesRelay(data)
 		if err != nil {
+			e.opaque = true
 			e.unread, e.problems = named, append(e.problems, namesRig)
 			out = append(out, e)
 			continue
@@ -366,6 +368,7 @@ func serviceEntry(u []setting, e *entry) {
 		words, quoted, err := unitWords(s.value)
 		if err != nil {
 			refuse(fmt.Sprintf("line %d cannot be read or parsed", s.line))
+			e.opaque = true
 			continue
 		}
 		if key == "Environment" {

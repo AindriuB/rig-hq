@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -502,33 +503,49 @@ type fakeMac struct {
 	install.Platform
 	install.Machine
 	asked *[]string
+	units string
 }
 
 func (m fakeMac) Install(ctx context.Context, s install.Spec, env install.Env) error {
 	return m.Platform.Install(ctx, s, env)
 }
 
-// AskOld answers as for a label that is disabled and not loaded.
+// AskOld answers as for a label that is disabled and not loaded, unless units
+// holds a <label>.on or <label>.err.
 func (m fakeMac) AskOld(_ context.Context, label string, _ []string, _ install.Env) (install.Asked, error) {
 	*m.asked = append(*m.asked, label)
-	return install.Asked{}, nil
+	out := install.Asked{Stop: [][]string{{"launchctl", "disable", "gui/501/" + label}}}
+	if _, err := os.Stat(filepath.Join(m.units, label+".err")); err == nil {
+		return out, errors.New("Failed to connect to bus")
+	}
+	_, err := os.Stat(filepath.Join(m.units, label+".on"))
+	out.CanRun = err == nil
+	return out, nil
+}
+
+// onMac has the commands read macOS's old services and ask fakeMac about them.
+func (e oldBox) onMac() *[]string {
+	e.t.Helper()
+	linux, err := install.For("linux")
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	mac, err := install.For("darwin")
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	asked := new([]string)
+	install.Register("darwin", fakeMac{linux, linux.(install.Machine), asked, e.units})
+	goos := installGOOS
+	e.t.Cleanup(func() { install.Register("darwin", mac); installGOOS = goos })
+	installGOOS = "darwin"
+	return asked
 }
 
 func TestMoveThisMac14DisabledServices(t *testing.T) { // AC1, row 3
 	e := newOldBox(t)
 	e.login()
-	linux, err := install.For("linux")
-	if err != nil {
-		t.Fatal(err)
-	}
-	mac, err := install.For("darwin")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var asked []string
-	install.Register("darwin", fakeMac{linux, linux.(install.Machine), &asked})
-	t.Cleanup(func() { install.Register("darwin", mac) })
-	installGOOS = "darwin"
+	asked := e.onMac()
 	agents := filepath.Join(e.home, "Library", "LaunchAgents")
 	if err := os.MkdirAll(agents, 0o755); err != nil {
 		t.Fatal(err)
@@ -550,10 +567,10 @@ func TestMoveThisMac14DisabledServices(t *testing.T) { // AC1, row 3
 	if code != 0 {
 		t.Fatalf("exit %d %s %s", code, out, errOut)
 	}
-	slices.Sort(asked)
+	slices.Sort(*asked)
 	slices.Sort(want)
-	if !slices.Equal(asked, want) {
-		t.Errorf("asked %q", asked)
+	if !slices.Equal(*asked, want) {
+		t.Errorf("asked %q", *asked)
 	}
 	if got := printed(out, "old relay, stopped: "); len(got) != 14 {
 		t.Errorf("listed %d:\n%s", len(got), out)
@@ -816,5 +833,101 @@ func TestMoveShownInstallCommandTakesOnlyItsOwnValues(t *testing.T) {
 		if !strings.Contains(lost, want) {
 			t.Errorf("%s is not named as not kept:\n%s", want, out)
 		}
+	}
+}
+
+// unreadable writes an old service of another repo that cannot be read for its
+// permissions, or is not parsed, and marks how it stands.
+func (e oldBox) unreadable(goos, kind, standing string) (file string) {
+	e.t.Helper()
+	name := "rig-relay-0123456789ab.service"
+	file = filepath.Join(e.unitDir(), name)
+	text := "[Service]\nExecStart=/opt/bin/rig-relay run --repo \"/src/a\n"
+	if goos == "darwin" {
+		name = "io.github.aindriub.rig-relay.0123456789ab"
+		file = filepath.Join(e.home, "Library", "LaunchAgents", name+".plist")
+		text = "bplist00"
+	}
+	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+		e.t.Fatal(err)
+	}
+	e.write(file, text)
+	if kind == "no permission" {
+		if err := os.Chmod(file, 0); err != nil {
+			e.t.Fatal(err)
+		}
+	}
+	switch standing {
+	case "can run":
+		e.mark(name + ".on")
+	case "cannot tell":
+		e.mark(name + ".err")
+	}
+	return file
+}
+
+// Row 12: each cell, for a file that cannot be read or parsed.
+func TestMoveAFileThatIsNotRead(t *testing.T) {
+	for _, goos := range []string{"linux", "darwin"} {
+		for _, kind := range []string{"no permission", "not parsed"} {
+			for _, standing := range []string{"can run", "cannot run", "cannot tell"} {
+				for _, cmd := range []string{"install", "install --repo", "status", "uninstall"} {
+					t.Run(goos+", "+kind+", "+standing+", "+cmd, func(t *testing.T) {
+						notReadCell(t, goos, kind, standing, cmd)
+					})
+				}
+			}
+		}
+	}
+}
+
+func notReadCell(t *testing.T, goos, kind, standing, cmd string) {
+	var e oldBox
+	installing := strings.HasPrefix(cmd, "install")
+	if installing {
+		e = newOldBox(t)
+		e.login()
+	} else {
+		e = added(t)
+	}
+	if goos == "darwin" {
+		e.onMac()
+	}
+	file := e.unreadable(goos, kind, standing)
+	args := []string{cmd, "--repo", e.repo}
+	switch cmd {
+	case "install":
+		args = []string{"install", "--rig", filepath.Join(e.bin, "rig")}
+	case "install --repo":
+		args = []string{"install", "--rig", filepath.Join(e.bin, "rig"), "--repo", e.repo}
+	}
+	before, asked, deletes := e.snapshot(), e.hq.paths(), len(e.deletes())
+	code, out, errOut := e.cli(args[0], args[1:]...)
+	all := out + errOut
+	if strings.Contains(all, "no relay command") {
+		t.Errorf("says that no command was read:\n%s", all)
+	}
+	if standing == "cannot run" {
+		if code != 0 {
+			t.Fatalf("exit %d %s", code, all)
+		}
+		switch {
+		case installing && (!strings.Contains(all, "old relay, stopped: "+file) || !strings.Contains(all, "could not be read")):
+			t.Errorf("not listed:\n%s", all)
+		case cmd == "uninstall" && !strings.Contains(out, "turned off"):
+			t.Errorf("not turned off:\n%s", all)
+		}
+		return
+	}
+	for _, want := range []string{file, "could not be read"} {
+		if !strings.Contains(all, want) {
+			t.Errorf("no %q in:\n%s", want, all)
+		}
+	}
+	if code != 1 || standing == "cannot tell" && !strings.Contains(all, "Failed to connect to bus") {
+		t.Errorf("exit %d %s", code, all)
+	}
+	if !mapsEqual(before, e.snapshot()) || len(e.deletes()) != deletes || installing && e.hq.paths() != asked {
+		t.Errorf("something changed, was requested or a login ended")
 	}
 }

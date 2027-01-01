@@ -47,6 +47,12 @@ func installName(goos, name string) bool {
 	return ok && installID.MatchString(rest)
 }
 
+// oneService reports the label or unit name of the one service, which is no old
+// one.
+func oneService(goos, name string) bool {
+	return installName(goos, name) && strings.TrimSuffix(strings.TrimPrefix(name, namePrefix(goos)), ".service") == "machine"
+}
+
 // another says that every command of e is another program's, so its file is
 // never named for the rig-relay in its path or name: a script that an
 // interpreter runs from a folder named rig-relay, or a program in a file that

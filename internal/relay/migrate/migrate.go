@@ -45,6 +45,12 @@ type Service struct {
 	Mention bool
 	// RepoUnread means that the repo of some command was not read.
 	RepoUnread bool
+	// Unread means that the file could not be read or parsed, and no relay
+	// command was taken from it.
+	Unread bool
+	// passedOver is a file that could not be read or parsed and that row 12
+	// does not cover: Look does not name it.
+	passedOver bool
 }
 
 // Understood reports whether the service is one as install writes it.

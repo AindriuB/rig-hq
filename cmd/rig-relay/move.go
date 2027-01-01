@@ -51,6 +51,9 @@ func describeOld(w io.Writer, title string, o migrate.Old) {
 	if len(o.Pairs) == 0 {
 		fmt.Fprintln(w, "  repo: not read")
 	}
+	if o.Unread {
+		fmt.Fprintln(w, "  the file could not be read or parsed")
+	}
 	if o.Partial {
 		fmt.Fprintln(w, "  its list of repos may be incomplete")
 	}
@@ -171,6 +174,9 @@ func sends(ctx context.Context, o migrate.Old, gitDir, given string) (is livenes
 	}
 	if why == nil && (o.RepoUnread || len(o.Pairs) == 0) {
 		why = errors.New("its repo cannot be read")
+		if o.Unread {
+			why = errors.New("its file could not be read or parsed")
+		}
 	}
 	if why == nil && o.Partial {
 		why = errors.New("its list of repos may be incomplete")

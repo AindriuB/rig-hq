@@ -57,7 +57,11 @@ func launchdEntries(env install.Env) ([]entry, error) {
 		}
 		named := namesRelay(data, path)
 		e.mentions = textNamesRelay(data, e.name, name)
+		e.inText = textNamesRelay(data)
 		if err != nil {
+			// Asked about by the label its file name gives.
+			e.name = strings.TrimSuffix(name, ".plist")
+			e.opaque = true
 			e.unread, e.problems = named, append(e.problems, namesRig)
 			out, parsed = append(out, e), append(parsed, false)
 			continue
