@@ -6,11 +6,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/AindriuB/rig-hq/internal/relay/machine"
@@ -19,6 +21,98 @@ import (
 
 // lookLimit is how long another folder has to answer.
 const lookLimit = 2 * time.Second
+
+// statFile is os.Stat; tests make it hang.
+var statFile = os.Stat
+
+// flights holds the one stat running for each path, so that a folder that hangs
+// keeps one goroutine, however often it is asked.
+var flights sync.Map // path -> *flight
+
+type flight struct {
+	done chan struct{}
+	info os.FileInfo
+	err  error
+}
+
+// looker reads folders that may hang, each within lookLimit, and does not ask a
+// second time about one that did not answer.
+type looker struct {
+	ctx  context.Context
+	dead map[string]error // by path, or "git:" and path for what git was asked
+	bad  map[string]bool  // the folders that do not count
+}
+
+func newLooker(ctx context.Context) looker {
+	return looker{ctx: ctx, dead: map[string]error{}, bad: map[string]bool{}}
+}
+
+func (l looker) stat(path string) (os.FileInfo, error) {
+	if err := l.dead[path]; err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(l.ctx, lookLimit)
+	defer cancel()
+	f := &flight{done: make(chan struct{})}
+	if running, ok := flights.LoadOrStore(path, f); ok {
+		f = running.(*flight)
+	} else {
+		stat := statFile
+		go func() {
+			f.info, f.err = stat(path)
+			flights.Delete(path)
+			close(f.done)
+		}()
+	}
+	select {
+	case <-f.done:
+		return f.info, f.err
+	case <-ctx.Done():
+		l.dead[path] = fmt.Errorf("%s does not answer: %w", path, ctx.Err())
+		return nil, l.dead[path]
+	}
+}
+
+func (l looker) same(a, b string) bool {
+	if filepath.Clean(a) == filepath.Clean(b) {
+		return true
+	}
+	x, err := l.stat(a)
+	if err != nil {
+		return false
+	}
+	y, err := l.stat(b)
+	return err == nil && os.SameFile(x, y)
+}
+
+// commonDir asks git through ask. A path it failed for is not asked again.
+func (l looker) commonDir(ask func(context.Context, string) (string, error), path string) (string, error) {
+	key := "git:" + path
+	if err := l.dead[key]; err != nil {
+		return "", err
+	}
+	ctx, cancel := context.WithTimeout(l.ctx, lookLimit)
+	defer cancel()
+	type answer struct {
+		dir string
+		err error
+	}
+	done := make(chan answer, 1)
+	go func() {
+		dir, err := ask(ctx, path)
+		done <- answer{dir, err}
+	}()
+	var a answer
+	select {
+	case a = <-done:
+	case <-ctx.Done():
+		a.err = ctx.Err()
+	}
+	if a.err != nil {
+		l.dead[key] = a.err
+	}
+	return a.dir, a.err
+}
 
 // Places is where the known folders are listed.
 type Places struct {
@@ -33,7 +127,7 @@ type Places struct {
 // Look says whose the id of common is, and writes nothing.
 func Look(ctx context.Context, p Places, common string) Verdict {
 	f, merr := machine.Load(p.MachinePath)
-	return Rule(p.facts(ctx, common, f, merr, map[string]bool{}))
+	return Rule(p.facts(newLooker(ctx), common, f, merr))
 }
 
 var errKeep = errors.New("machine.json stays as it is")
@@ -41,14 +135,14 @@ var errKeep = errors.New("machine.json stays as it is")
 // Settle is Look that writes what the rule says, under the lock of
 // machine.json. Other folders are first read without the lock.
 func Settle(ctx context.Context, p Places, common string) Verdict {
-	bad := map[string]bool{}
+	l := newLooker(ctx)
 	f, merr := machine.Load(p.MachinePath)
-	v := Rule(p.facts(ctx, common, f, merr, bad))
+	v := Rule(p.facts(l, common, f, merr))
 	if v.Write == nil && !v.SetID {
 		return v
 	}
 	err := machine.Update(p.MachinePath, func(f *machine.File) error {
-		v = Rule(p.facts(ctx, common, *f, nil, bad))
+		v = Rule(p.facts(l, common, *f, nil))
 		if err := apply(common, &v); err != nil {
 			return err
 		}
@@ -87,9 +181,9 @@ func apply(common string, v *Verdict) error {
 	return nil
 }
 
-// facts gathers for Rule. bad are the folders that did not answer before.
-func (p Places) facts(ctx context.Context, common string, f machine.File, merr error, bad map[string]bool) Facts {
-	out := readOwn(common)
+// facts gathers for Rule.
+func (p Places) facts(l looker, common string, f machine.File, merr error) Facts {
+	out := readOwn(l, common)
 	out.MachineErr = merr
 	if merr != nil || out.IDErr != nil || out.ClaimErr != nil || out.Claim != nil || out.Damaged || out.ID == "" {
 		return out
@@ -99,41 +193,51 @@ func (p Places) facts(ctx context.Context, common string, f machine.File, merr e
 		// A config.json that cannot be read names no folder.
 		saved, _ = relayconf.ReadSaved(p.ConfigPath, "")
 	}
-	named := saved.Clones[out.ID].Path
-	out.On = isOn(f, common)
-	out.Fits = namesLogin(f, common, out.ID) || p.isAt(ctx, named, common)
-	out.Named = NamedElsewhere(f, common, out.ID, "")
-
+	// The git directory of every folder config.json names is asked for once,
+	// outside the time of any other folder.
+	named, namedDir := saved.Clones[out.ID].Path, ""
 	dirs := listed(p.Home)
+	for _, c := range saved.Clones {
+		if c.Path == "" || p.CommonDir == nil {
+			continue
+		}
+		asked := l.dead["git:"+c.Path] != nil
+		dir, err := l.commonDir(p.CommonDir, c.Path)
+		switch {
+		case err == nil:
+			dirs = append(dirs, dir)
+			if c.Path == named {
+				namedDir = dir
+			}
+		case !asked && errors.Is(err, context.DeadlineExceeded) && p.Skipped != nil:
+			p.Skipped(c.Path, err)
+		}
+	}
+	isNamed := func(dir string) bool {
+		return named != "" && (l.same(named, dir) || l.same(filepath.Join(named, ".git"), dir) ||
+			namedDir != "" && l.same(namedDir, dir))
+	}
+	out.On = l.isOn(f, common)
+	out.Fits = l.namesLogin(f, common, out.ID) || isNamed(common)
+	out.Named = l.namedElsewhere(f, common, out.ID, "")
+
 	for _, r := range f.Repos {
 		dirs = append(dirs, filepath.Clean(r.CommonDir))
 	}
-	for _, c := range saved.Clones {
-		if c.Path == "" || p.CommonDir == nil || bad[c.Path] {
-			continue
-		}
-		lctx, cancel := context.WithTimeout(ctx, lookLimit)
-		if dir, err := p.CommonDir(lctx, c.Path); err == nil {
-			dirs = append(dirs, dir)
-		} else {
-			bad[c.Path] = true // it is not asked a second time
-		}
-		cancel()
-	}
 	slices.Sort(dirs)
-	here, err := os.Stat(common)
+	here, err := l.stat(common)
 	if err != nil {
 		out.ClaimedErr = err
 		return out
 	}
 	seen := []os.FileInfo{here}
 	for _, dir := range slices.Compact(dirs) {
-		if bad[dir] {
+		if l.bad[dir] {
 			continue
 		}
-		o, info, err := p.other(ctx, dir, common, named, out.ID, f)
+		own, info, err := l.other(dir)
 		if err != nil {
-			bad[dir] = true
+			l.bad[dir] = true
 			if p.Skipped != nil {
 				p.Skipped(dir, err)
 			}
@@ -143,6 +247,12 @@ func (p Places) facts(ctx context.Context, common string, f machine.File, merr e
 			continue
 		}
 		seen = append(seen, info)
+		o := Other{Common: dir, ID: own.ID, Claim: own.Claim, On: l.isOn(f, dir),
+			Fits: l.namesLogin(f, dir, out.ID) || isNamed(dir)}
+		if own.Claim != nil {
+			// A claimed path that cannot be read still holds the id.
+			o.Leads, _ = l.leads(own.Claim.Path, common)
+		}
 		out.Others = append(out.Others, o)
 	}
 	return out
@@ -150,18 +260,23 @@ func (p Places) facts(ctx context.Context, common string, f machine.File, merr e
 
 var errDamaged = errors.New("its claim file is damaged")
 
-// other reads another folder, within lookLimit. info is nil for one that is gone.
-func (p Places) other(ctx context.Context, dir, common, named, id string, f machine.File) (Other, os.FileInfo, error) {
-	ctx, cancel := context.WithTimeout(ctx, lookLimit)
+// other reads the files of another folder, within lookLimit. info is nil for one
+// that is gone.
+func (l looker) other(dir string) (Facts, os.FileInfo, error) {
+	if err := l.dead[dir]; err != nil {
+		return Facts{}, nil, err
+	}
+	ctx, cancel := context.WithTimeout(l.ctx, lookLimit)
 	defer cancel()
 	type answer struct {
-		o    Other
+		own  Facts
 		info os.FileInfo
 		err  error
 	}
 	done := make(chan answer, 1)
+	stat := statFile
 	go func() {
-		info, err := os.Stat(dir)
+		info, err := stat(dir)
 		if errors.Is(err, fs.ErrNotExist) {
 			done <- answer{}
 			return
@@ -170,42 +285,20 @@ func (p Places) other(ctx context.Context, dir, common, named, id string, f mach
 			done <- answer{err: err}
 			return
 		}
-		own := readOwn(dir)
+		own := readFiles(dir)
 		if err := errors.Join(own.IDErr, own.ClaimErr); err != nil || own.Damaged {
 			done <- answer{err: errors.Join(err, errDamaged)}
 			return
 		}
-		o := Other{Common: dir, ID: own.ID, Claim: own.Claim, On: isOn(f, dir),
-			Fits: namesLogin(f, dir, id) || p.isAt(ctx, named, dir)}
-		if own.Claim != nil {
-			// A claimed path that cannot be read still holds the id.
-			o.Leads, _ = leads(own.Claim.Path, common)
-		}
-		done <- answer{o: o, info: info}
+		done <- answer{own: own, info: info}
 	}()
 	select {
 	case a := <-done:
-		return a.o, a.info, a.err
+		return a.own, a.info, a.err
 	case <-ctx.Done():
-		return Other{}, nil, ctx.Err()
+		l.dead[dir] = ctx.Err()
+		return Facts{}, nil, ctx.Err()
 	}
-}
-
-// isAt says whether the folder path has the git directory common.
-func (p Places) isAt(ctx context.Context, path, common string) bool {
-	if path == "" {
-		return false
-	}
-	if SameDir(path, common) || SameDir(filepath.Join(path, ".git"), common) {
-		return true
-	}
-	if p.CommonDir == nil {
-		return false
-	}
-	ctx, cancel := context.WithTimeout(ctx, lookLimit)
-	defer cancel()
-	dir, err := p.CommonDir(ctx, path)
-	return err == nil && SameDir(dir, common)
 }
 
 // listed are the git directories in the files rig writes. Unlike repos.List it
@@ -230,32 +323,26 @@ func listed(home string) (out []string) {
 }
 
 // SameDir says whether a and b are one directory that is there, or one path.
-func SameDir(a, b string) bool {
-	if filepath.Clean(a) == filepath.Clean(b) {
-		return true
-	}
-	x, err := os.Stat(a)
-	if err != nil {
-		return false
-	}
-	y, err := os.Stat(b)
-	return err == nil && os.SameFile(x, y)
-}
+func SameDir(a, b string) bool { return newLooker(context.Background()).same(a, b) }
 
-func isOn(f machine.File, common string) bool {
-	return slices.ContainsFunc(f.Repos, func(r machine.Repo) bool { return r.On && SameDir(r.CommonDir, common) })
+func (l looker) isOn(f machine.File, common string) bool {
+	return slices.ContainsFunc(f.Repos, func(r machine.Repo) bool { return r.On && l.same(r.CommonDir, common) })
 }
 
 func loginOf(account, id string) bool { return strings.HasPrefix(account, "svc:"+id+"@") }
 
 // namesLogin says whether a record of common names a login of id.
-func namesLogin(f machine.File, common, id string) bool {
-	return slices.ContainsFunc(f.Repos, func(r machine.Repo) bool { return loginOf(r.Account, id) && SameDir(r.CommonDir, common) })
+func (l looker) namesLogin(f machine.File, common, id string) bool {
+	return slices.ContainsFunc(f.Repos, func(r machine.Repo) bool { return loginOf(r.Account, id) && l.same(r.CommonDir, common) })
 }
 
 // NamedElsewhere is the git directory of a record of another folder than common
 // that names the login of id at server, or at any server with "".
 func NamedElsewhere(f machine.File, common, id, server string) string {
+	return newLooker(context.Background()).namedElsewhere(f, common, id, server)
+}
+
+func (l looker) namedElsewhere(f machine.File, common, id, server string) string {
 	if id == "" {
 		return ""
 	}
@@ -264,7 +351,7 @@ func NamedElsewhere(f machine.File, common, id, server string) string {
 		if server != "" {
 			is = r.Account == "svc:"+id+"@"+server
 		}
-		if is && !SameDir(r.CommonDir, common) {
+		if is && !l.same(r.CommonDir, common) {
 			return filepath.Clean(r.CommonDir)
 		}
 	}
@@ -274,9 +361,10 @@ func NamedElsewhere(f machine.File, common, id, server string) string {
 // CountOff is f with each off record that names common by another path counted
 // for common, for the decision of what is sent.
 func CountOff(f machine.File, common string) machine.File {
+	l := newLooker(context.Background())
 	var more []machine.Repo
 	for _, r := range f.Repos {
-		if !r.On && filepath.Clean(r.CommonDir) != filepath.Clean(common) && SameDir(r.CommonDir, common) {
+		if !r.On && filepath.Clean(r.CommonDir) != filepath.Clean(common) && l.same(r.CommonDir, common) {
 			r.CommonDir = common
 			more = append(more, r)
 		}

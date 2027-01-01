@@ -4,6 +4,7 @@ package state
 // the git common directory it belongs to, and Rule alone says whose an id is.
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/base32"
 	"encoding/json"
@@ -154,7 +155,16 @@ func claimRoot(common string) string { return filepath.Join(common, "rig-relay")
 func ClaimPath(common string) string { return filepath.Join(claimRoot(common), "claim") }
 
 // readOwn is the facts a folder's own files give. It runs no process.
-func readOwn(common string) Facts {
+func readOwn(l looker, common string) Facts {
+	f := readFiles(common)
+	if f.Claim != nil {
+		f.Leads, f.ClaimedErr = l.leads(f.Claim.Path, common)
+	}
+	return f
+}
+
+// readFiles is what the id file and the claim file of common say.
+func readFiles(common string) Facts {
 	f := Facts{Common: common}
 	id, err := NewReader(common, "").CloneID()
 	switch {
@@ -180,20 +190,19 @@ func readOwn(common string) Facts {
 		return f
 	}
 	f.Claim = &c
-	f.Leads, f.ClaimedErr = leads(c.Path, common)
 	return f
 }
 
 // leads says whether path is the directory common, by any path.
-func leads(path, common string) (bool, error) {
-	there, err := os.Stat(path)
+func (l looker) leads(path, common string) (bool, error) {
+	there, err := l.stat(path)
 	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
-	here, err := os.Stat(common)
+	here, err := l.stat(common)
 	if err != nil {
 		return false, err
 	}
@@ -206,7 +215,7 @@ var ErrNotOwner = errors.New("the clone id is no longer this folder's")
 // Still is the question before each request: whether common still owns id. It
 // reads the id and the claim again and runs no process.
 func Still(common, id string) error {
-	v := Rule(readOwn(common))
+	v := Rule(readOwn(newLooker(context.Background()), common))
 	switch {
 	case v.Standing == Unknown:
 		return v.Err

@@ -3,12 +3,18 @@ package state
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/AindriuB/rig-hq/internal/relay/machine"
+	"github.com/AindriuB/rig-hq/internal/relay/relayconf"
 )
 
 type claimEnv struct {
@@ -366,6 +372,93 @@ func TestClaimDamagedFolderDoesNotCount(t *testing.T) {
 			e.want(x, Owner, "", x)
 			if len(skipped) != 1 || skipped[0] != y {
 				t.Fatalf("skipped %v", skipped)
+			}
+		})
+	}
+}
+
+// A config.json path that git does not answer for must not make another folder
+// run out of its time.
+func TestClaimSlowNamedFolderDoesNotHideOthers(t *testing.T) {
+	e := newClaimEnv(t)
+	x, y := e.folder("x", "c-one"), e.folder("y", "c-one")
+	ok(t, WriteClaim(x, Claim{ID: "c-one", Path: x}))
+	e.record(x, "", true)
+	slow := filepath.Join(e.root, "slow")
+	ok(t, relayconf.UpdateSaved(e.p.ConfigPath, "", func(s *relayconf.Saved) error {
+		s.Clones["c-one"] = relayconf.Clone{Path: slow}
+		return nil
+	}))
+	e.p.CommonDir = func(ctx context.Context, path string) (string, error) {
+		<-ctx.Done()
+		return "", ctx.Err()
+	}
+	var skipped []string
+	e.p.Skipped = func(dir string, _ error) { skipped = append(skipped, dir) }
+	e.want(y, Held, x, x)
+	if !slices.Equal(skipped, []string{slow}) {
+		t.Fatalf("skipped %v", skipped)
+	}
+}
+
+// hang makes every stat at or under dir block, as on a dead mount.
+func hang(t *testing.T, dir string) {
+	t.Helper()
+	release := make(chan struct{})
+	var left sync.RWMutex // held while a stat hangs
+	statFile = func(path string) (os.FileInfo, error) {
+		if path == dir || strings.HasPrefix(path, dir+string(filepath.Separator)) {
+			left.RLock()
+			defer left.RUnlock()
+			select {
+			case <-release:
+			case <-time.After(6 * time.Second):
+			}
+			return nil, errors.New("no answer")
+		}
+		return os.Stat(path)
+	}
+	t.Cleanup(func() {
+		close(release)
+		left.Lock()
+		defer left.Unlock()
+		statFile = os.Stat
+	})
+}
+
+func TestClaimSlowPathIsBounded(t *testing.T) {
+	for name, c := range map[string]struct {
+		setup    func(e *claimEnv, x, y, slow string)
+		standing Standing
+		holder   string // "x" or "slow"
+	}{
+		"the folder of another record": {func(e *claimEnv, x, y, slow string) {
+			ok(e.t, WriteClaim(x, Claim{ID: "c-one", Path: x}))
+			e.record(x, "", true)
+			e.record(slow, "", true)
+		}, Held, "x"},
+		"the claimed path of another folder": {func(e *claimEnv, x, y, slow string) {
+			ok(e.t, WriteClaim(x, Claim{ID: "c-one", Path: slow}))
+			e.record(x, "", true)
+		}, Held, "slow"},
+		"the folder's own claimed path": {func(e *claimEnv, x, y, slow string) {
+			ok(e.t, WriteClaim(y, Claim{ID: "c-one", Path: slow}))
+		}, Unknown, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newClaimEnv(t)
+			x, y := e.folder("x", "c-one"), e.folder("y", "c-one")
+			slow := filepath.Join(e.root, "slow", ".git")
+			c.setup(e, x, y, slow)
+			hang(t, slow)
+			start := time.Now()
+			v := e.settle(y)
+			if took := time.Since(start); took > 4*time.Second {
+				t.Errorf("took %v", took)
+			}
+			holder := map[string]string{"x": x, "slow": slow}[c.holder]
+			if v.Standing != c.standing || v.Holder != holder || v.Standing == Unknown && v.Err == nil {
+				t.Fatalf("%+v, want standing %d holder %q", v, c.standing, holder)
 			}
 		})
 	}
