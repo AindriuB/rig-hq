@@ -1,0 +1,648 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/AindriuB/rig-hq/internal/relay/install"
+	"github.com/AindriuB/rig-hq/internal/relay/machine"
+	"github.com/AindriuB/rig-hq/internal/relay/secret"
+	"github.com/AindriuB/rig-hq/internal/relay/state"
+)
+
+// oldBox is an ienv whose fake systemctl keeps the state of old units: a file
+// <unit>.on, <unit>.err or <unit>.by (its triggers) in units.
+type oldBox struct {
+	*ienv
+	units string
+}
+
+func newOldBox(t *testing.T) oldBox {
+	t.Helper()
+	e := oldBox{newIenv(t), t.TempDir()}
+	e.write(filepath.Join(e.bin, "systemctl"), `#!/bin/sh
+echo "systemctl $*" >> '`+e.calls+`'
+S='`+e.units+`'
+case "$2" in
+is-active) echo active;;
+show) for u; do :; done
+  [ -f "$S/$u.err" ] && { echo 'Failed to connect to bus' >&2; exit 1; }
+  if [ -f "$S/$u.on" ]; then echo ActiveState=active; echo UnitFileState=enabled; else echo ActiveState=inactive; echo UnitFileState=disabled; fi
+  [ -f "$S/$u.by" ] && echo "TriggeredBy=$(/bin/cat "$S/$u.by")";;
+disable) shift 3; for u; do /bin/rm -f "$S/$u.on"; done;;
+esac
+exit 0
+`)
+	return e
+}
+
+func (e oldBox) mark(name string) {
+	e.t.Helper()
+	e.write(filepath.Join(e.units, name), "")
+}
+
+func (e oldBox) unitDir() string { return filepath.Join(e.home, ".config", "systemd", "user") }
+
+// old writes a per-repo service of repo as a relay before the one service had,
+// and returns its unit name and file.
+func (e oldBox) old(repo string, extra ...string) (string, string) {
+	e.t.Helper()
+	canon, err := install.AbsRepo(repo)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	argv := append([]string{"/opt/bin/rig-relay", "run", "--repo", canon, "--server", e.server,
+		"--store", "file", "--store-file", e.store}, extra...)
+	name := "rig-relay-" + install.ID(canon) + ".service"
+	return name, e.oldFile(name, argv)
+}
+
+func (e oldBox) oldFile(name string, argv []string) string {
+	e.t.Helper()
+	var words []string
+	for _, a := range argv {
+		words = append(words, `"`+strings.NewReplacer("%", "%%", "$", "$$").Replace(a)+`"`)
+	}
+	if err := os.MkdirAll(e.unitDir(), 0o755); err != nil {
+		e.t.Fatal(err)
+	}
+	file := filepath.Join(e.unitDir(), name)
+	e.write(file, "[Unit]\nDescription=x\n\n[Service]\nExecStart="+strings.Join(words, " ")+
+		"\nRestart=on-failure\nRestartSec=30\n\n[Install]\nWantedBy=default.target\n")
+	return file
+}
+
+// snapshot is every file under the folders a command could change.
+func (e oldBox) snapshot() map[string]string {
+	e.t.Helper()
+	out := map[string]string{}
+	for _, root := range []string{e.home, e.cfgDir, e.repo} {
+		filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+			if err == nil && d.Type().IsRegular() {
+				b, _ := os.ReadFile(p)
+				out[p] = string(b)
+			}
+			return nil
+		})
+	}
+	return out
+}
+
+// printed is what follows prefix on each line of out that has it.
+func printed(out, prefix string) (got []string) {
+	for _, line := range strings.Split(out, "\n") {
+		if rest, ok := strings.CutPrefix(strings.TrimSpace(line), prefix); ok {
+			got = append(got, rest)
+		}
+	}
+	return got
+}
+
+// shWords is command as sh splits it.
+func shWords(t *testing.T, command string) []string {
+	t.Helper()
+	out, err := exec.Command("/bin/sh", "-c", "set -- "+command+`; for a; do printf '%s\000' "$a"; done`).CombinedOutput()
+	if err != nil {
+		t.Fatalf("sh cannot read %q: %v %s", command, err, out)
+	}
+	return strings.Split(strings.TrimSuffix(string(out), "\x00"), "\x00")
+}
+
+func TestMoveInstallRefusesWhileAnOldRelayCanRun(t *testing.T) { // AC2
+	for name, args := range map[string][]string{
+		"install": nil, "install --repo": {"--repo"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newOldBox(t)
+			e.login()
+			two, three := e.newRepo(t.TempDir(), "Two"), e.newRepo(t.TempDir(), "Three")
+			on, onFile := e.old(e.repo)
+			unsure, unsureFile := e.old(two)
+			off, offFile := e.old(three)
+			mention := e.oldFile("rig-relay-0123456789ab.service", []string{"/bin/sh", "-c", "tail -f /var/log/rig-relay.log"})
+			e.mark(on + ".on")
+			e.mark(unsure + ".err")
+			before, asked := e.snapshot(), e.hq.paths()
+			full := []string{"--rig", filepath.Join(e.bin, "rig"), "--json", "--invite", "-", "--scan", filepath.Dir(two)}
+			if args != nil {
+				full = append(full, "--repo", e.repo)
+			}
+			invite := e.invite("t1")
+			code, out, errOut := e.run(invite+"\n", append(append([]string{"install"}, e.flags()...), full...)...)
+			if code != 1 {
+				t.Fatalf("exit %d %s %s", code, out, errOut)
+			}
+			if after := e.snapshot(); !mapsEqual(before, after) {
+				t.Errorf("files changed")
+			}
+			if got := e.hq.paths(); got != asked {
+				t.Errorf("requests: %s", got)
+			}
+			r := report1(t, out)
+			canon, _ := install.AbsRepo(e.repo)
+			for _, want := range []string{onFile, unsureFile, canon, two, e.server, "Failed to connect to bus",
+				"systemctl --user disable --now " + on, "systemctl --user disable --now " + unsure} {
+				if !strings.Contains(r.Error, want) {
+					t.Errorf("the refusal does not name %q:\n%s", want, r.Error)
+				}
+			}
+			if strings.Contains(r.Error, offFile) || strings.Contains(r.Error, off) {
+				t.Errorf("a service that cannot run is refused:\n%s", r.Error)
+			}
+			if !strings.Contains(errOut, mention) {
+				t.Errorf("no warning about %s:\n%s", mention, errOut)
+			}
+		})
+	}
+}
+
+func mapsEqual(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if w, ok := b[k]; !ok || w != v {
+			return false
+		}
+	}
+	return true
+}
+
+func TestMoveInstallRefusesWhenTheServiceFolderCannotBeRead(t *testing.T) { // row 9
+	e := newOldBox(t)
+	e.login()
+	if err := os.MkdirAll(filepath.Dir(e.unitDir()), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	e.write(e.unitDir(), "not a folder")
+	code, _, errOut := e.add(e.repo)
+	if code != 1 || !strings.Contains(errOut, "cannot be read") || len(e.hq.calls("POST", "/v1/relay-tokens")) != 0 {
+		t.Errorf("exit %d %s", code, errOut)
+	}
+}
+
+func TestMoveInstallGoesOnWithOnlyAMention(t *testing.T) { // row 10
+	e := newOldBox(t)
+	e.login()
+	file := e.oldFile("rig-relay-0123456789ab.service", []string{"/bin/sh", "-c", "tail -f /var/log/rig-relay.log"})
+	code, _, errOut := e.add(e.repo)
+	if code != 0 || !strings.Contains(errOut, "warning") || !strings.Contains(errOut, file) {
+		t.Errorf("exit %d %s", code, errOut)
+	}
+}
+
+// AC3: the printed commands lead to "cannot run", and name the timer.
+func TestMovePrintedStopCommandsStopTheService(t *testing.T) {
+	e := newOldBox(t)
+	e.login()
+	name, _ := e.old(e.repo, "--once")
+	timer := strings.TrimSuffix(name, ".service") + ".timer"
+	e.write(filepath.Join(e.unitDir(), timer), "[Timer]\nOnBootSec=1min\nOnUnitActiveSec=60s\n\n[Install]\nWantedBy=timers.target\n")
+	e.write(filepath.Join(e.units, name+".by"), timer)
+	e.mark(timer + ".on")
+	code, _, errOut := e.add(e.repo)
+	stops := printed(errOut, "stop: ")
+	if code != 1 || len(stops) == 0 || !strings.Contains(strings.Join(stops, "\n"), timer) {
+		t.Fatalf("exit %d %s", code, errOut)
+	}
+	for _, c := range stops {
+		if out, err := exec.Command("/bin/sh", "-c", c).CombinedOutput(); err != nil {
+			t.Fatalf("%s: %v %s", c, err, out)
+		}
+	}
+	if code, _, errOut := e.add(e.repo); code != 0 {
+		t.Errorf("after the commands: exit %d %s", code, errOut)
+	}
+}
+
+// AC4: the command printed for a stopped service keeps what it was told.
+func TestMoveShownInstallCommandKeepsTheSettings(t *testing.T) {
+	e := newOldBox(t)
+	e.login()
+	two := e.newRepo(t.TempDir(), "Two")
+	if out, err := exec.Command("git", "-C", two, "remote", "rename", "origin", "up stream").CombinedOutput(); err != nil {
+		out, err = exec.Command("git", "-C", two, "remote", "rename", "origin", "upstream").CombinedOutput()
+		if err != nil {
+			t.Fatalf("%v %s", err, out)
+		}
+	}
+	e.old(two, "--remote", "upstream", "--environment", "lab $x", "--review-heads", "--interval", "7s", "--from-start")
+	code, out, errOut := e.add(e.repo)
+	if code != 0 {
+		t.Fatalf("exit %d %s %s", code, out, errOut)
+	}
+	var shown []string
+	for _, c := range printed(out, "add it: ") {
+		if slices.Contains(shWords(t, c), two) {
+			shown = append(shown, c)
+		}
+	}
+	if len(shown) != 1 || !strings.Contains(out, "not kept: --from-start, --interval") ||
+		!strings.Contains(out, "script or a terminal is not found") {
+		t.Fatalf("shown %q in:\n%s", shown, out)
+	}
+	w := shWords(t, shown[0])
+	if w[0] != "rig-relay" {
+		t.Fatalf("%q", w)
+	}
+	if code, out, errOut := e.run("", w[1:]...); code != 0 {
+		t.Fatalf("%q: exit %d %s %s", shown[0], code, out, errOut)
+	}
+	f := e.machineFile()
+	var found bool
+	for _, r := range f.Repos {
+		if r.Path == two {
+			found = r.On && r.Server == e.server && r.Remote == "upstream" && r.Environment == "lab $x" && r.ReviewHeads
+		}
+	}
+	if st := f.Stores[e.server]; !found || st.Kind != "file" || filepath.Base(st.File) != "creds.json" {
+		t.Errorf("machine.json %+v", f)
+	}
+	// A repo that a rule now covers gets no command, and the service file stays.
+	_, out, _ = e.add(e.repo)
+	for _, c := range printed(out, "add it: ") {
+		if slices.Contains(shWords(t, c), two) {
+			t.Errorf("shown for a repo a rule covers: %s", c)
+		}
+	}
+	if len(printed(out, "old relay, stopped: ")) != 1 {
+		t.Errorf("the stopped service is not listed:\n%s", out)
+	}
+}
+
+func TestMoveInstallReviewHeadsIsKeptWithoutTheFlag(t *testing.T) {
+	e := newOldBox(t)
+	e.login()
+	for _, c := range []struct {
+		args []string
+		want bool
+	}{{nil, false}, {[]string{"--review-heads"}, true}, {nil, true}, {[]string{"--review-heads=false"}, false}} {
+		if code, _, errOut := e.add(e.repo, c.args...); code != 0 || e.record().ReviewHeads != c.want {
+			t.Fatalf("%v: exit %d, reviewHeads %v %s", c.args, code, e.record().ReviewHeads, errOut)
+		}
+	}
+}
+
+// delivered records when the pair of e.repo last delivered and last failed.
+func (e oldBox) delivered(ack, fail time.Time) {
+	e.t.Helper()
+	d, err := state.Open(filepath.Join(e.repo, ".git"), e.server)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	if !ack.IsZero() {
+		if err := d.WriteLastAck(ack); err != nil {
+			e.t.Fatal(err)
+		}
+	}
+	if !fail.IsZero() {
+		if err := d.WriteLastFail(fail); err != nil {
+			e.t.Fatal(err)
+		}
+	}
+}
+
+// standings are the columns of the command table: how e.repo's old service
+// stands.
+func (e oldBox) standing(how string) (name, file string) {
+	e.t.Helper()
+	if how == "only mentions" {
+		return "", e.oldFile("rig-relay-0123456789ab.service", []string{"/bin/sh", "-c", "tail -f /var/log/rig-relay.log"})
+	}
+	name, file = e.old(e.repo)
+	switch how {
+	case "can run":
+		e.mark(name + ".on")
+	case "cannot tell":
+		e.mark(name + ".err")
+	case "cannot tell, its repo is not read":
+		file = e.oldFile(name, []string{"/opt/bin/rig-relay", "run", "--server", e.server})
+		e.mark(name + ".on")
+	}
+	return name, file
+}
+
+func TestMoveStatusOfARepoAnOldRelaySends(t *testing.T) { // AC2
+	now := time.Now()
+	for _, c := range []struct {
+		name      string
+		ack, fail time.Time
+		state     string
+		exit      int
+	}{
+		{"delivered", now, now.Add(-time.Hour), "ready", 0},
+		{"delivered, never failed", now, time.Time{}, "ready", 0},
+		{"failed since", now.Add(-time.Hour), now, "sync_failed", 5},
+		{"never delivered", time.Time{}, time.Time{}, "sync_failed", 5},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := newOldBox(t)
+			e.login()
+			name, file := e.standing("can run")
+			e.delivered(c.ack, c.fail)
+			asked := e.hq.paths()
+			code, out, errOut := e.cli("status", "--repo", e.repo, "--json")
+			r := report1(t, out)
+			if code != c.exit || r.State != c.state {
+				t.Errorf("exit %d state %q %s", code, r.State, errOut)
+			}
+			next := strings.Join(r.NextAction, "\n")
+			canon, _ := install.AbsRepo(e.repo)
+			install := r.NextAction[len(r.NextAction)-1]
+			if !strings.Contains(errOut, file) || !strings.Contains(next, "systemctl --user disable --now "+name) ||
+				!slices.Contains(shWords(t, install), "install") || !slices.Contains(shWords(t, install), canon) {
+				t.Errorf("next %q, named:\n%s", r.NextAction, errOut)
+			}
+			if got := e.hq.paths(); got != asked {
+				t.Errorf("requests: %s", got)
+			}
+		})
+	}
+}
+
+func TestMoveStatusByHowTheOldServiceStands(t *testing.T) { // AC2
+	e := newOldBox(t)
+	e.login()
+	_, wantOut, _ := e.cli("status", "--repo", e.repo, "--json")
+	wantState := report1(t, wantOut).State
+	for _, how := range []string{"cannot run", "only mentions"} {
+		t.Run(how, func(t *testing.T) {
+			e := newOldBox(t)
+			e.login()
+			e.standing(how)
+			_, out, errOut := e.cli("status", "--repo", e.repo, "--json")
+			if got := report1(t, out).State; got != wantState {
+				t.Errorf("state %q, want %q %s", got, wantState, errOut)
+			}
+		})
+	}
+	for _, how := range []string{"cannot tell", "cannot tell, its repo is not read"} {
+		t.Run(how, func(t *testing.T) {
+			e := newOldBox(t)
+			e.login()
+			_, file := e.standing(how)
+			asked := e.hq.paths()
+			code, out, errOut := e.cli("status", "--repo", e.repo, "--json")
+			r := report1(t, out)
+			if code != 1 || r.State != "error" || !strings.Contains(r.Error, file) || e.hq.paths() != asked {
+				t.Errorf("exit %d %s %s", code, out, errOut)
+			}
+			why := "Failed to connect to bus"
+			if how != "cannot tell" {
+				why = "its repo cannot be read"
+			}
+			if !strings.Contains(r.Error, why) {
+				t.Errorf("no %q in %s", why, r.Error)
+			}
+		})
+	}
+}
+
+// added is an installed e.repo, beside which the old service then stands.
+func added(t *testing.T) oldBox {
+	t.Helper()
+	e := newOldBox(t)
+	e.login()
+	if code, _, errOut := e.add(e.repo); code != 0 {
+		t.Fatalf("install: %d %s", code, errOut)
+	}
+	return e
+}
+
+func TestMoveUninstallByHowTheOldServiceStands(t *testing.T) { // AC2
+	for _, how := range []string{"can run", "cannot tell", "cannot tell, its repo is not read"} {
+		t.Run(how, func(t *testing.T) {
+			e := added(t)
+			name, file := e.standing(how)
+			before, deletes := e.snapshot(), len(e.deletes())
+			code, out, errOut := e.cli("uninstall", "--repo", e.repo)
+			if code != 1 || strings.Contains(out+errOut, "turned off") {
+				t.Errorf("exit %d %s %s", code, out, errOut)
+			}
+			if !mapsEqual(before, e.snapshot()) || len(e.deletes()) != deletes {
+				t.Errorf("something changed or a login ended")
+			}
+			for _, want := range []string{file, "systemctl --user disable --now " + name, "rig-relay uninstall --repo "} {
+				if !strings.Contains(errOut, want) {
+					t.Errorf("no %q in:\n%s", want, errOut)
+				}
+			}
+			if how == "cannot tell" && !strings.Contains(errOut, "Failed to connect to bus") {
+				t.Errorf("no error in:\n%s", errOut)
+			}
+		})
+	}
+	for _, how := range []string{"cannot run", "only mentions"} {
+		t.Run(how, func(t *testing.T) {
+			e := added(t)
+			e.standing(how)
+			if code, out, errOut := e.cli("uninstall", "--repo", e.repo); code != 0 || !strings.Contains(out, "turned off") {
+				t.Errorf("exit %d %s %s", code, out, errOut)
+			}
+			e.checkOff()
+		})
+	}
+}
+
+// A linked worktree and a subfolder have the git directory of the repo.
+func TestMoveSendsIsByTheGitDirectory(t *testing.T) {
+	e := added(t)
+	sub := filepath.Join(e.repo, "sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	name, _ := e.old(sub)
+	e.mark(name + ".on")
+	if code, _, errOut := e.cli("uninstall", "--repo", e.repo); code != 1 {
+		t.Errorf("a service of a subfolder: exit %d %s", code, errOut)
+	}
+	// The repo is gone: its folder is what the service names.
+	if err := os.Remove(filepath.Join(e.unitDir(), name)); err != nil {
+		t.Fatal(err)
+	}
+	name, _ = e.old(e.repo)
+	e.mark(name + ".on")
+	if err := os.RemoveAll(e.repo); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, errOut := e.cli("uninstall", "--repo", e.repo); code != 1 || !strings.Contains(errOut, name) {
+		t.Errorf("a gone folder: exit %d %s", code, errOut)
+	}
+}
+
+func TestMoveAnotherReposServiceChangesNothing(t *testing.T) { // AC2
+	e := added(t)
+	two := e.newRepo(t.TempDir(), "Two")
+	name, _ := e.old(two)
+	e.mark(name + ".on")
+	if code, out, errOut := e.cli("status", "--repo", e.repo, "--json"); code != 0 || report1(t, out).State != "ready" {
+		t.Errorf("status: %d %s %s", code, out, errOut)
+	}
+	unsure, _ := e.old(e.newRepo(t.TempDir(), "Three"))
+	e.mark(unsure + ".err")
+	if code, out, errOut := e.cli("uninstall", "--repo", e.repo); code != 0 || !strings.Contains(out, "turned off") {
+		t.Errorf("uninstall: %d %s %s", code, out, errOut)
+	}
+}
+
+// fakeMac is the platform of macOS with a fake answer for each old label: a
+// test of cmd/rig-relay has no fake launchctl. The one service is Linux's.
+type fakeMac struct {
+	install.Platform
+	install.Machine
+	asked *[]string
+}
+
+func (m fakeMac) Install(ctx context.Context, s install.Spec, env install.Env) error {
+	return m.Platform.Install(ctx, s, env)
+}
+
+// AskOld answers as for a label that is disabled and not loaded.
+func (m fakeMac) AskOld(_ context.Context, label string, _ []string, _ install.Env) (install.Asked, error) {
+	*m.asked = append(*m.asked, label)
+	return install.Asked{}, nil
+}
+
+func TestMoveThisMac14DisabledServices(t *testing.T) { // AC1, row 3
+	e := newOldBox(t)
+	e.login()
+	linux, err := install.For("linux")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mac, err := install.For("darwin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var asked []string
+	install.Register("darwin", fakeMac{linux, linux.(install.Machine), &asked})
+	t.Cleanup(func() { install.Register("darwin", mac) })
+	installGOOS = "darwin"
+	agents := filepath.Join(e.home, "Library", "LaunchAgents")
+	if err := os.MkdirAll(agents, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const labels = "io.github.aindriub.rig-relay."
+	var want []string
+	for i := range 14 {
+		repo := e.newRepo(t.TempDir(), "R"+string(rune('a'+i)))
+		label := labels + install.ID(repo)
+		want = append(want, label)
+		args := ""
+		for _, a := range []string{"/opt/bin/rig-relay", "run", "--repo", repo, "--server", e.server} {
+			args += "<string>" + a + "</string>"
+		}
+		e.write(filepath.Join(agents, label+".plist"), "<plist version=\"1.0\"><dict><key>Label</key><string>"+label+
+			"</string><key>ProgramArguments</key><array>"+args+"</array><key>RunAtLoad</key><true/></dict></plist>\n")
+	}
+	code, out, errOut := e.cli("install", "--repo", e.repo, "--rig", filepath.Join(e.bin, "rig"))
+	if code != 0 {
+		t.Fatalf("exit %d %s %s", code, out, errOut)
+	}
+	slices.Sort(asked)
+	slices.Sort(want)
+	if !slices.Equal(asked, want) {
+		t.Errorf("asked %q", asked)
+	}
+	if got := printed(out, "old relay, stopped: "); len(got) != 14 {
+		t.Errorf("listed %d:\n%s", len(got), out)
+	}
+}
+
+// AC5: serve goes on from what v0.11.2 left.
+func TestMoveServeGoesOnFromWhatTheOldRelayLeft(t *testing.T) {
+	for _, mode := range []string{"builtin", "oidc"} {
+		t.Run(mode, func(t *testing.T) {
+			e := newOldBox(t)
+			e.hq.mode = mode
+			// The feed after the position c1 holds e2 only.
+			e.write(filepath.Join(e.bin, "rig"), `#!/bin/sh
+case "$1" in
+workflow) echo '{"workflow":{"name":"kit-loop","version":3}}';;
+events) while [ $# -gt 0 ]; do [ "$1" = --cursor-file ] && CF="$2"; shift; done
+  P=; [ -f "$CF" ] && read -r P < "$CF"
+  case "$P" in
+  c2) ;;
+  c1) echo c2 > "$CF"; echo '{"format":1,"event":{"id":"e2","kind":"note"},"task":{"id":"t-1"}}';;
+  *) echo c2 > "$CF"; echo '{"format":1,"event":{"id":"e1","kind":"note"},"task":{"id":"t-1"}}';;
+  esac;;
+esac
+exit 0
+`)
+			e.login()
+			e.allow(orgRepo)
+			common := filepath.Join(e.repo, ".git")
+			d, err := state.Open(common, e.server)
+			if err != nil {
+				t.Fatal(err)
+			}
+			clone, err := d.CloneID()
+			if err != nil {
+				t.Fatal(err)
+			}
+			e.write(state.NewReader(common, e.server).CursorPath(), "c1\n")
+			// The login entry as v0.11.2 writes it: it names no repo.
+			account := svcAccount(e.server, clone)
+			e.hq.mu.Lock()
+			e.hq.svc["old-secret"], e.hq.svcKey["old-id"] = "old-id", orgRepo+"|"+clone
+			e.hq.mu.Unlock()
+			entry := `{"kind":"bearer","token":"old-secret","id":"old-id","expires_at":"2099-01-01T00:00:00Z"}`
+			if err := secret.File(e.store).Set(context.Background(), account, entry); err != nil {
+				t.Fatal(err)
+			}
+			// The repo is recorded as on: under a temporary folder a rule alone
+			// adds none. The record names no key, team or login.
+			real, err := filepath.EvalSymlinks(common)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := machine.Update(filepath.Join(e.cfgDir, "machine.json"), func(f *machine.File) error {
+				f.Repos = append(f.Repos, machine.Repo{CommonDir: real, Server: e.server, On: true})
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			stop := e.serve()
+			e.until("the next event", func() bool { return len(e.hq.calls("POST", "/v1/events")) > 0 })
+			stop()
+			posts := e.hq.calls("POST", "/v1/events")
+			all := ""
+			for _, p := range posts {
+				all += p.Body
+			}
+			if strings.Contains(all, `"e1"`) || !strings.Contains(all, `"e2"`) {
+				t.Errorf("sent %s", all)
+			}
+			mints := len(e.hq.calls("POST", "/v1/relay-tokens"))
+			now, err := secret.File(e.store).Get(context.Background(), account)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got struct{ Token string }
+			if err := json.Unmarshal([]byte(now), &got); err != nil {
+				t.Fatal(err)
+			}
+			e.hq.mu.Lock()
+			ended := e.hq.revoked["old-id"]
+			e.hq.mu.Unlock()
+			switch mode {
+			case "builtin":
+				if mints != 1 || got.Token == "old-secret" || !ended {
+					t.Errorf("%d new tokens, entry changed %v, old ended %v", mints, got.Token != "old-secret", ended)
+				}
+			default:
+				if mints != 0 || now != entry || ended {
+					t.Errorf("%d new tokens, entry %s", mints, now)
+				}
+			}
+		})
+	}
+}

@@ -105,6 +105,20 @@ func statusCmd(ctx context.Context, args []string, getenv func(string) string, s
 	if err != nil {
 		return fail("%v", err)
 	}
+	old, err := oldServices(ctx, svc, env)
+	if err != nil {
+		return fail("the old relay services cannot be read, so it is not known whether one sends this repo: %v", err)
+	}
+	switch running, unsure := senders(ctx, old, gitDir, absRepo, nil); {
+	case len(running) > 0:
+		cfgPath, err := configPath(c)
+		if err != nil {
+			return fail("--config: %v", err)
+		}
+		return oldStatus(ctx, svc, env, running, cfgPath, absRepo, gitDir, *asJSON, stdout, stderr)
+	case len(unsure) > 0:
+		return fail("it cannot be told whether an old relay sends %s:\n%s", absRepo, unsureText(unsure))
+	}
 	serverFor(&c, getenv, mf, gitDir)
 	var lerr bytes.Buffer
 	cfg, code := loadConf(c, relayconf.Overrides{Rig: *rigBin}, getenv, &lerr)
