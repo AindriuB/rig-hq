@@ -13,22 +13,6 @@ import (
 	"github.com/AindriuB/rig-hq/internal/relay/machine"
 )
 
-// calls records what Stop and Start ask of the platform.
-type calls []string
-
-func (c *calls) StopService(_ context.Context, n string, _ install.Env) error {
-	*c = append(*c, "stop "+n)
-	return nil
-}
-func (c *calls) DisableService(_ context.Context, n string, _ install.Env) error {
-	*c = append(*c, "disable "+n)
-	return nil
-}
-func (c *calls) StartService(_ context.Context, n string, _ install.Env) error {
-	*c = append(*c, "start "+n)
-	return nil
-}
-
 type snapshot struct {
 	data string
 	mode os.FileMode
@@ -50,7 +34,7 @@ func snap(t *testing.T, path string) snapshot {
 	return s
 }
 
-// leftAlone checks s is reported with every reason, and that Stop and Backup
+// leftAlone checks s is reported with every reason, and that reading it
 // change nothing about it.
 func (b box) leftAlone(t *testing.T, s Service, reasons ...string) {
 	t.Helper()
@@ -67,14 +51,6 @@ func (b box) leftAlone(t *testing.T, s Service, reasons ...string) {
 		t.Errorf("problems %q, want only %q", all, reasons)
 	}
 	before := snap(t, s.File)
-	var c calls
-	if err := Stop(context.Background(), &c, s, b.env); err == nil || len(c) != 0 {
-		t.Errorf("Stop: %v, calls %v", err, c)
-	}
-	bk := NewBackup(filepath.Join(b.home, "m", "machine.json"))
-	if err := bk.Move(s); err == nil || bk.Dir() != "" {
-		t.Errorf("Move: %v, folder %q", err, bk.Dir())
-	}
 	if after := snap(t, s.File); after != before {
 		t.Errorf("file changed: %+v to %+v", before, after)
 	}
@@ -521,4 +497,31 @@ func TestOldServiceConfigBehindALink(t *testing.T) {
 			t.Errorf("%s: %q", goos, s.Config)
 		}
 	}
+}
+
+func tree(t *testing.T, dir string) map[string]snapshot {
+	t.Helper()
+	out := map[string]snapshot{}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		out[e.Name()] = snap(t, filepath.Join(dir, e.Name()))
+	}
+	return out
+}
+
+func mode(t *testing.T, path string) os.FileMode {
+	t.Helper()
+	st, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st.Mode().Perm()
+}
+
+func gone(path string) bool {
+	_, err := os.Lstat(path)
+	return os.IsNotExist(err)
 }

@@ -1,17 +1,9 @@
-// Package migrate reads, stops, backs up and restores the per-repo relay
-// services that the one machine service replaces. It makes no request and reads
-// no login.
+// Package migrate reads the per-repo relay services that the one machine
+// service replaces, and says which can still run. It changes nothing, makes no
+// request and reads no login.
 package migrate
 
-import (
-	"context"
-	"fmt"
-	"slices"
-	"strings"
-
-	"github.com/AindriuB/rig-hq/internal/relay/install"
-	"github.com/AindriuB/rig-hq/internal/relay/machine"
-)
+import "github.com/AindriuB/rig-hq/internal/relay/machine"
 
 // Service is one old per-repo service, as `rig-relay run` would resolve it.
 type Service struct {
@@ -50,46 +42,9 @@ type Service struct {
 	Partial bool
 }
 
-// Understood reports whether the service may be moved.
+// Understood reports whether the service is one as install writes it.
 func (s Service) Understood() bool { return len(s.Problems) == 0 }
 
 // Pair is a repo and the server it is sent to. In a service left alone either
 // may be "", when that half was not read.
 type Pair struct{ Repo, Server string }
-
-// Stop stops and disables the service and its timers. A service that is not
-// understood is refused.
-func Stop(ctx context.Context, m install.Services, s Service, env install.Env) error {
-	if err := s.movable(); err != nil {
-		return err
-	}
-	// Timers first, so that none starts the service again.
-	for _, unit := range append(slices.Clone(s.Timers), s.Name) {
-		if err := m.DisableService(ctx, unit, env); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// Start enables and starts the service again. A service a timer runs is left
-// to its timer.
-func Start(ctx context.Context, m install.Services, s Service, env install.Env) error {
-	units := slices.Clone(s.Timers)
-	if len(units) == 0 {
-		units = append(units, s.Name)
-	}
-	for _, unit := range units {
-		if err := m.StartService(ctx, unit, env); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (s Service) movable() error {
-	if !s.Understood() {
-		return fmt.Errorf("%s is left alone: %s", s.File, strings.Join(s.Problems, "; "))
-	}
-	return nil
-}
