@@ -912,3 +912,38 @@ func TestServeCloneNewIDAddsNoServerWhoseRulesDoNotAllowTheRepo(t *testing.T) {
 		})
 	}
 }
+
+// An oidc server records its URL as the account, so no record names the id of
+// app: a copy that is looked at first must not take it.
+func TestServeCloneOnRecordKeepsTheID(t *testing.T) { // AC3
+	t.Parallel()
+	h, s := setup(t)
+	s.mode = "oidc"
+	h.oidcLogin(s, "access-1")
+	h.cfg.ConfigPath = h.configFile()
+	app := h.unrecorded("app", origin("app"))
+	id := h.cloneID(app, s)
+	h.record(s, app, func(r *machine.Repo) { r.Account = s.url() })
+	app.record(h.home)
+	two := h.copyRepo(app, "app2", origin("app2"))
+	two.record(h.home)
+	v := state.Settle(context.Background(), Places(h.home, h.machine, h.configFile(), nil), two.commonDir)
+	if v.Standing != state.Held || v.Holder != app.commonDir {
+		t.Fatalf("the copy, settled first: %+v", v)
+	}
+	queued := two.event()
+	for range 2 {
+		// So that held is not read from the run before.
+		_ = os.Remove(StatusPath(h.machine))
+		h.start()
+		h.arrives(s, app.event(), 30*time.Second)
+		h.heldFor(two, s, app.path)
+		h.stop()
+	}
+	if s.has(queued) || len(s.carrying("acme/app2")) != 0 {
+		t.Fatalf("sent for the copy: %v", s.carrying("acme/app2"))
+	}
+	if h.idOf(app.commonDir) != id || len(s.carrying(id)) == 0 || s.ended() != 0 {
+		t.Fatalf("id %q then %q, %d tokens ended", id, h.idOf(app.commonDir), s.ended())
+	}
+}
