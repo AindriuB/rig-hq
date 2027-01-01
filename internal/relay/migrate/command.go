@@ -59,8 +59,7 @@ func oneService(goos, name string) bool {
 // interpreter runs from a folder named rig-relay, or a program in a file that
 // only has the prefix of install's names and names rig-relay nowhere else.
 func another(goos string, e entry) bool {
-	unparsed := func(p string) bool { return strings.HasSuffix(p, "cannot be read or parsed") }
-	if len(e.argvs) == 0 || slices.ContainsFunc(e.problems, unparsed) {
+	if len(e.argvs) == 0 {
 		return false
 	}
 	prefixOnly := strings.HasPrefix(e.name, namePrefix(goos)) && !installName(goos, e.name) && !e.mentions
@@ -81,6 +80,18 @@ func interpreterScript(argv []string) bool {
 	for _, w := range argv[1:] {
 		if !strings.HasPrefix(w, "-") {
 			return slices.Contains(strings.Split(filepath.Dir(w), "/"), binary) && !isRelay(w)
+		}
+	}
+	return false
+}
+
+// shellVariable reports a variable in a text that a shell runs: what it stands
+// for is not read.
+func shellVariable(argv []string) bool {
+	shell := func(w string) bool { return slices.Contains(shells, filepath.Base(w)) }
+	for i, w := range argv {
+		if strings.Contains(w, "$") && isText(argv[:i]) && slices.ContainsFunc(argv[:i], shell) {
+			return true
 		}
 	}
 	return false

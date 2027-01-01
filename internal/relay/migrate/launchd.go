@@ -61,7 +61,7 @@ func launchdEntries(env install.Env) ([]entry, error) {
 		if err != nil {
 			// Asked about by the label its file name gives.
 			e.name = strings.TrimSuffix(name, ".plist")
-			e.opaque = true
+			e.opaque, e.hides = true, true
 			e.unread, e.problems = named, append(e.problems, namesRig)
 			out, parsed = append(out, e), append(parsed, false)
 			continue

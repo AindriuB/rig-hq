@@ -272,13 +272,12 @@ func TestOldServiceNamesItButIsNotPlain(t *testing.T) {
 		return string(out)
 	}
 	for name, c := range map[string]struct{ goos, text, reason string }{
-		"binary, UTF-16":  {"darwin", "bplist00\x00" + wide("/é/rig-relay"), namesRig},
-		"continued line":  {"linux", "[Service]\nExecStart=/bin/sh -c \\\n\"rig-relay run\"\n", "continued with a backslash"},
-		"last line":       {"linux", "[Service]\nExecStart=/opt/bin/rig-relay \\", "continued with a backslash"},
-		"byte order mark": {"linux", "\ufeff" + service, "line 1 is not a setting"},
-		"other program":   {"linux", "[Service]\nNice=1\nExecStart=/usr/bin/tail /var/log/rig-relay/x\n", "[Service] Nice" + noWrite},
-		"a variable":      {"linux", "[Service]\nExecStart=$CMD\nEnvironment=CMD=rig-relay\n", "it sets the variable CMD"},
-		"renamed by @":    {"linux", "[Service]\nExecStart=@/h/relay rig-relay run\n", "has a prefix"},
+		"binary, UTF-16": {"darwin", "bplist00\x00" + wide("/é/rig-relay"), namesRig},
+		"continued line": {"linux", "[Service]\nExecStart=/bin/sh -c \\\n\"rig-relay run\"\n", "continued with a backslash"},
+		"last line":      {"linux", "[Service]\nExecStart=/opt/bin/rig-relay \\", "continued with a backslash"},
+		"other program":  {"linux", "[Service]\nNice=1\nExecStart=/usr/bin/tail /var/log/rig-relay/x\n", "[Service] Nice" + noWrite},
+		"a variable":     {"linux", "[Service]\nExecStart=$CMD\nEnvironment=CMD=rig-relay\n", "it sets the variable CMD"},
+		"renamed by @":   {"linux", "[Service]\nExecStart=@/h/relay rig-relay run\n", "has a prefix"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			b := newBox(t, c.goos)

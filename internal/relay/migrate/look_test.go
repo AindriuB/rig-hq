@@ -77,8 +77,6 @@ func TestOldServiceRow10OnlyMentionsIt(t *testing.T) {
 	for name, c := range map[string]struct{ goos, file, text string }{
 		"a unit with no relay": {"linux", own, "[Service]\nExecStart=/bin/true\nNice=1\n"},
 		"a log that is tailed": {"linux", "tail.service", unit([]string{"/bin/sh", "-c", "tail -f /h/rig-relay.log"}, nil, "")},
-		"a command in a variable": {"linux", "v.service", "[Service]\nExecStart=/bin/sh -c '$CMD'\n" +
-			"Environment=\"CMD=/opt/bin/rig-relay run --repo /src/a\"\n"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			b := newBox(t, c.goos)
@@ -188,25 +186,6 @@ func TestOldServiceRepoIsResolvedAsTheSystemDoes(t *testing.T) {
 	}
 }
 
-// f-2exy: the prefix alone does not hide a relay named on a line that is not
-// read.
-func TestOldServiceRow10PrefixedFileNamingItOnALineNotRead(t *testing.T) {
-	const command = "/opt/bin/rig-relay run --repo /src/a --server https://hq.example"
-	for name, text := range map[string]string{
-		"a continued line": "[Service]\nExecStart=/usr/bin/env \\\n " + command + "\n",
-		"a variable":       "[Service]\nExecStart=/bin/sh -c $CMD\nEnvironment=\"CMD=" + command + "\"\n",
-	} {
-		t.Run(name, func(t *testing.T) {
-			b := newBox(t, "linux")
-			write(t, b.file("rig-relay-work"), text, 0o644)
-			m := &manager{can: true}
-			if old := b.look(t, m); len(old) != 1 || old[0].Standing != Mentions || len(m.asked) != 0 {
-				t.Errorf("%+v, asked %q", old, m.asked)
-			}
-		})
-	}
-}
-
 // Row 12, and each place where the reader gives up on a file: it is asked about
 // by the name its file gives, or it is not named. None only mentions.
 func TestOldServiceRow12AFileNotRead(t *testing.T) {
@@ -285,5 +264,127 @@ func TestOldServiceRow6TimersOfAUnitThatIsNotRead(t *testing.T) {
 	write(t, filepath.Join(b.dir(), "rig-relay-old.timer"), "[Timer]\nOnBootSec=1min\n", 0o644)
 	if old := b.look(t, &manager{}); len(old) != 1 || !slices.Equal(old[0].Timers, []string{"rig-relay-old.timer"}) {
 		t.Errorf("%+v", old)
+	}
+}
+
+// Row 12: a file that names rig-relay, gave no relay command and was not read
+// whole is asked about, whatever else is in it (f-hkfx, f-2rkh, f-9mw3). Read
+// whole, the same file stands by row 10 or 11.
+func TestOldServiceRow12AFileReadInPart(t *testing.T) {
+	const (
+		command = "/opt/bin/rig-relay run --repo /src/a --server https://hq.example"
+		script  = "/usr/bin/python3 /h/src/rig-relay/sup.py"
+		mkdir   = `/bin/sh -c "mkdir -p /h/.local/state/rig-relay"`
+		own     = "rig-relay-0123456789ab"
+		prefix  = "io.github.aindriub.rig-relay."
+	)
+	type file struct{ goos, name, text, dropIn, want string } // want: "asked", "mentions" or ""
+	cases := map[string]file{}
+
+	// What else a unit has; named is what in its text names rig-relay.
+	others := map[string]struct{ name, lines, named, whole string }{
+		"nothing":            {"x", "", "# rig-relay\nNice=1\n", "mentions"},
+		"another command":    {"x", "ExecStartPre=" + mkdir + "\n", "", "mentions"},
+		"an interpreter":     {"x", "ExecStartPre=" + script + "\n", "", ""},
+		"only the prefix":    {"rig-relay-work", "", "", ""},
+		"a server not a run": {"x", "ExecStart=/opt/bin/rig-relay serve\n", "", ""},
+	}
+	ways := map[string]struct{ lines, dropIn string }{
+		"a line that is no setting": {"oops\n", ""},
+		"a continued line":          {"Nice=1 \\\n", ""},
+		"a control character":       {"# \x01\n", ""},
+		"a quote not closed":        {"Environment=\"A=1\n", ""},
+		"a variable":                {"ExecStartPost=/bin/true $X\n", ""},
+		"a variable of a shell":     {"ExecStartPost=/bin/sh -c \"$$X\"\n", ""},
+		"a drop-in":                 {"", "[Service]\nExecStart=" + command + "\n"},
+	}
+	for name, o := range others {
+		text := "[Service]\n" + o.named + o.lines
+		cases["linux whole, "+name] = file{"linux", o.name, text, "", o.whole}
+		for way, w := range ways {
+			cases["linux "+way+", "+name] = file{"linux", o.name, text + w.lines, w.dropIn, "asked"}
+		}
+	}
+
+	// A plist has one command.
+	macPlist := func(label string, argv []string, cmd string) string {
+		env := map[string]string{}
+		if cmd != "" {
+			env["CMD"] = cmd
+		}
+		return plist(label, argv, env, "")
+	}
+	sh := func(text string) []string { return []string{"/bin/sh", "-c", text} }
+	for name, c := range map[string]struct {
+		label, cmd, whole string
+		argv              []string
+		read              string // the shell text, read whole
+	}{
+		"nothing":         {"x", command, "mentions", sh("$CMD"), "true"},
+		"another command": {"x", "", "mentions", sh("mkdir -p /h/rig-relay; $CMD"), "mkdir -p /h/rig-relay"},
+		"only the prefix": {prefix + "work", "", "", sh("$CMD"), "true"},
+	} {
+		cases["mac a variable of a shell, "+name] = file{"darwin", c.label, macPlist(c.label, c.argv, c.cmd), "", "asked"}
+		cases["mac whole, "+name] = file{"darwin", c.label, macPlist(c.label, sh(c.read), c.cmd), "", c.whole}
+	}
+	cases["mac whole, an interpreter"] = file{"darwin", "x", macPlist("x", strings.Fields(script), ""), "", ""}
+	cases["mac not parsed, an interpreter"] = file{"darwin", "x", "bplist00 " + script, "", "asked"}
+
+	// The inputs of the findings.
+	for way, line := range map[string]string{
+		"a continued line": "ExecStart=/usr/bin/env \\\n " + command + "\n",
+		"a variable":       "ExecStart=/bin/sh -c $CMD\nEnvironment=\"CMD=" + command + "\"\n",
+		"a quoted one":     "ExecStart=/bin/sh -c '$CMD'\nEnvironment=\"CMD=" + command + "\"\n",
+	} {
+		cases["f-2exy "+way] = file{"linux", "rig-relay-work", "[Service]\n" + line, "", "asked"}
+	}
+	mk := "[Service]\nExecStartPre=" + mkdir + "\nExecStart=/opt/bin/rig-relay run --repo /src/my\\x20repo --server s\n"
+	for _, name := range []string{"x", own} {
+		cases["f-hkfx "+name] = file{"linux", name, mk, "", "asked"}
+		cases["f-2rkh a "+name] = file{"linux", name, "[Service]\nExecStart=/opt/bin/rig-relay \\\n run --repo /src/a --server s\n", "", "asked"}
+		cases["f-2rkh b "+name] = file{"linux", name, "[Service]\nExecStart=/opt/bin/rig-relay $ARGS\nEnvironment=\"ARGS=run --repo /src/a\"\n", "", "asked"}
+		cases["f-9mw3 "+name] = file{"linux", name, "[Service]\nExecStart=" + script + " \\\n " + command + "\n", "", "asked"}
+	}
+
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			b := newBox(t, c.goos)
+			write(t, b.file(c.name), c.text, 0o644)
+			if c.dropIn != "" {
+				write(t, filepath.Join(b.dir(), c.name+".service.d", "a.conf"), c.dropIn, 0o644)
+			}
+			asked := c.name
+			if c.goos == "linux" {
+				asked += ".service"
+			}
+			m := &manager{can: true}
+			old := b.look(t, m)
+			ok := false
+			switch c.want {
+			case "":
+				ok = len(old) == 0 && len(m.asked) == 0
+			case "mentions":
+				ok = len(old) == 1 && old[0].Standing == Mentions && !old[0].Unread && len(m.asked) == 0
+			default:
+				ok = len(old) == 1 && old[0].Standing == CanRun && old[0].Unread && old[0].RepoUnread && !old[0].Mention &&
+					slices.Equal(m.asked, []string{asked})
+			}
+			if !ok {
+				t.Errorf("want %q: %+v, asked %q", c.want, old, m.asked)
+			}
+		})
+	}
+
+	// f-2rkh c: a byte order mark is skipped, so the unit is read.
+	b := newBox(t, "linux")
+	write(t, b.file(own), "\ufeff[Service]\nExecStart="+command+"\n", 0o644)
+	old := b.look(t, &manager{can: true})
+	if len(old) != 1 || old[0].Standing != CanRun || old[0].Unread || old[0].Repo != "/src/a" {
+		t.Errorf("byte order mark: %+v", old)
+	}
+	// A command that was read is asked about as before, whatever else is not.
+	write(t, b.file(own), "[Service]\noops\nExecStart="+command+"\n", 0o644)
+	if old := b.look(t, &manager{can: true}); len(old) != 1 || old[0].Unread || !old[0].MayHideRepos || old[0].Repo != "/src/a" {
+		t.Errorf("a command and a line not read: %+v", old)
 	}
 }

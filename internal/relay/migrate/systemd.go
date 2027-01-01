@@ -92,7 +92,7 @@ func systemdEntries(env install.Env) ([]entry, error) {
 			}
 		}
 		if err != nil {
-			e.opaque = true
+			e.opaque, e.hides = true, true
 			e.unread, e.problems = named, append(e.problems, namesRig)
 			out = append(out, e)
 			continue
@@ -275,6 +275,8 @@ func readUnit(text string, w written, refused *[]string) (out []setting, notRead
 		refuse("it has a control character")
 		notRead = true
 	}
+	// systemd skips a byte order mark.
+	text = strings.TrimPrefix(text, "\ufeff")
 	section, seen := "", map[string]bool{}
 	for i, line := range strings.Split(text, "\n") {
 		line = strings.Trim(line, " \t\r")

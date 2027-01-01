@@ -44,8 +44,8 @@ type entry struct {
 	// inText when what could be read of it names rig-relay.
 	opaque, inText bool
 	scheduled      bool
-	// hides is set where the reader sees a drop-in, a variable in a command or
-	// a line that it does not read.
+	// hides is set where something is not read: the file, a line, a variable in
+	// a command or a drop-in.
 	hides bool
 	// shared is set when another file has this one's label. The file may be
 	// plain, so it is still resolved.
@@ -109,14 +109,14 @@ func describe(ctx context.Context, goos string, env install.Env, e entry) (Servi
 		r, ok := command(argv, own)
 		runs, found = append(runs, r...), found || ok
 	}
-	// Row 12: such a file is asked about if its file name or its text names
-	// rig-relay. Look does not name the one service's file, or one that names
-	// rig-relay only by what it links to.
-	if !found && e.opaque {
-		named := strings.Contains(filepath.Base(e.file), binary)
-		s.Unread = (named || e.inText) && !oneService(goos, e.name) && !serves(e.argvs, own)
-		s.passedOver = !s.Unread
-	}
+	// Row 12: a file that names rig-relay, gave no relay command and was not
+	// read whole is asked about, whatever else was found in it.
+	unreadPart := e.hides || slices.ContainsFunc(e.argvs, shellVariable)
+	named := e.inText || strings.Contains(filepath.Base(e.file), binary)
+	s.Unread = len(runs) == 0 && unreadPart && named && !oneService(goos, e.name)
+	// Look does not name the one service's file, or one that names rig-relay
+	// only by what it links to.
+	s.passedOver = e.opaque && !found && !s.Unread
 	if !found && !s.Unread && (!e.unread || serves(e.argvs, own) || another(goos, e)) {
 		return Service{}, nil, false
 	}
