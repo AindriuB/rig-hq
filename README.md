@@ -101,8 +101,8 @@ adds the subject to the team and issues a **developer token**.
   `rig.repos:register` and `rig.teams:join`. It lasts 90 days and is not
   renewed: when it expires, the admin issues a new invite. Revoke it with
   `rig-hq admin token revoke ID`.
-- A **service token** is minted for one clone with `POST /v1/relay-tokens`
-  (needs `rig.repos:register`) and is used by the relay for that clone.
+- The relay uses `POST /v1/relay-tokens` to mint a **service token** for
+  a specific clone. This requires `rig.repos:register`.
   It carries only `rig.events:write`, is bound to one repo key, and lasts 366
   days. It can write events for that repo and revoke itself
   (`DELETE /v1/relay-tokens/{id}`); every other route answers 403
@@ -379,8 +379,8 @@ Deny rules ignore letter case.
 The service rechecks before sending. With no rule, no remote or an unusable
 remote, it holds the repo locally. Even the repo name stays on the machine.
 
-Use `rig-relay status` to see what is held and why. Rule changes take effect
-without a restart. To delete a rule, repeat the command with `--remove`.
+Use `rig-relay status` to see what is held and why. The running service picks
+up rule changes. To delete a rule, repeat the command with `--remove`.
 Check for other matching allow rules before removing a deny rule.
 
     rig-relay allow 'github.com/acme/*' --server https://hq.example --team tools --remove
@@ -422,19 +422,25 @@ credentials and event positions stay in place.
 
 1. Unset `RIGHQ_RELAY_INVITE` before running `rig-relay install` so it
    cannot redeem an invite. It lists old services and exits 1 before making
-   changes if any can run or their state is uncertain. Check each file it
-   names. A command containing `rig-relay` followed by the word `run` can
-   trigger this check even if the command is unrelated.
+   changes if any can run or their state is uncertain. It names each one
+   and prints the commands to stop it and keep it off.
 2. Stop each old service and keep it off with the commands printed for it.
    Save the names and file paths if you may want to switch back. Stop any
    relay you started from a script or terminal yourself. The search misses
-   those. While another sender holds the lock, the service waits.
+   those. While another sender holds the lock, the repo shows as
+   `waiting_for_lock`. The service waits to avoid sending it twice.
 3. Run `rig-relay install` again. It lists stopped services and leaves their
    files in place. Check the settings and run the suggested `install --repo`
    commands for repos you want to add. Check `rig-relay status`.
 
-Use the actual label or units from the output. On macOS, for a loaded agent
-with label `LABEL`, disable it for future logins and unload it now.
+**Why an unrelated job can block installation.** If the relay cannot parse
+a command as a relay invocation but finds `rig-relay` followed anywhere by
+the word `run`, it asks the service manager about the job. Even `/run/app.pid`
+counts. A job that can run blocks installation. A readable file that merely
+mentions `rig-relay` may produce a warning or no output.
+
+Use the actual label or units from the output. On macOS, disable the old
+agent for future logins. Run the second command if it is loaded.
 
     launchctl disable "gui/$(id -u)/LABEL"
     launchctl bootout "gui/$(id -u)/LABEL"
@@ -446,12 +452,14 @@ omit the timer here if the service ran continuously.
 
 Each repo resumes at its saved position. Where the server issues tokens per
 repo, the relay requests one new token for each repo. A shared OIDC login
-needs no new service token. The relay refuses
-`uninstall --repo` if an old service still sends that repo or might send it.
-`status --repo` reports a known old sender from local delivery records. If
-it cannot tell whether an old service sends the repo, it exits 1. For a known
-sender, a delivery newer than the last failure means `ready` (0). Otherwise
-it reports `sync_failed` (5).
+needs no new service token.
+
+If the relay cannot tell whether an old service sends the repo, both
+`status --repo DIR` and `uninstall --repo DIR` exit 1. For a confirmed sender,
+`uninstall --repo DIR` also exits 1. In either case it changes nothing and
+ends no login. For a confirmed sender, `status --repo DIR` reads local delivery
+records. It reports `ready` (0) if the last delivery succeeded and
+`sync_failed` (5) if it has no delivery more recent than the last failure.
 
 **To switch back**, run `rig-relay uninstall` first. Restore the old binary
 at the path in each saved service file if you replaced it. On macOS, use the
@@ -473,24 +481,27 @@ for both paths and the reason. A held copy also makes `install --repo` and
 
     rig-relay new-id --repo DIR
 
-The command makes no server request. It keeps the event position and leaves
-the original login alone. Open tasks show no workflow checks until their next
-event. If two folders share an ID with no recorded owner and only one is on,
-that one keeps the ID. The off folder needs `new-id` before you reinstall it.
+If `new-id` is interrupted, run it again. It makes no server request.
+It keeps the event position and leaves the original login alone. Open tasks
+show no workflow checks until their next event. If two folders share an ID
+with no recorded owner and only one is on, that one keeps the ID. The off
+folder needs `new-id` before you reinstall it.
 
 - Each server record keeps its own chosen remote. For missing choices, the
   relay first checks the old ID in `config.json` if it names this folder.
   Next it uses this folder's saved remotes if they agree, then the original
   folder's record, then the old ID's remote in `config.json`.
-- Off settings carry over. With a chosen remote, off at one server can keep
-  the copy off at all of them. The command prints how to turn it on. If the
-  original has no local record, as with a copy from another machine, the
-  command says it inherited no off setting. Check the allow rules first.
+- Off settings carry over. If a remote was chosen and the original was off
+  at one of two servers, the copy is off at both. `new-id` prints the command
+  to turn it on. If the original has no local record, as with a copy from
+  another machine, `new-id` says the copy inherited no off setting. Check the
+  allow rules first.
 
+**Stop old relays first, including those in other worktrees.** For a gone or
+replaced folder recorded only in `config.json`, uninstall can miss an old
+relay using the same Git directory from another worktree and revoke its login.
 If the original folder is gone for good, run `rig-relay uninstall --repo OLD_DIR`
-to end its old login. **Check other worktrees first.** For a gone or replaced
-folder recorded only in `config.json`, uninstall can miss an old relay using
-the same Git directory from another worktree and revoke its login.
+to end its old login.
 
 ### Service files and settings
 
