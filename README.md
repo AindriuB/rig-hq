@@ -336,7 +336,8 @@ After signing in, add the clone and check its first delivery.
 `install --repo` adds an exact rule, registers the repo with the team, syncs
 and sets up the service. It asks before allowing uncovered remotes. If approval
 is needed, follow the printed admin instructions. Run the same install command
-without the invite to retry. Use `--from-start` only to replay the whole feed.
+without the invite to retry. Clear `RIGHQ_RELAY_INVITE` if you set it.
+Use `--from-start` only to replay the whole feed.
 
 - `--remote NAME` chooses the repo key. Otherwise the relay uses the saved
   remote or `origin`. Choosing a remote does not exempt the others from the rules.
@@ -350,7 +351,10 @@ without the invite to retry. Use `--from-start` only to replay the whole feed.
 
 ### Choose which repos to send
 
-Plain `rig-relay install` sets up the service without adding the current folder.
+To set up just the service, unset `RIGHQ_RELAY_INVITE` and run
+`rig-relay install`. An invite, even from the environment, tells install
+to add the current folder when you omit `--repo`. Clear it before scanning.
+
 With rig 1.6.0 or later, rig records repos in `~/.rig/repos/` when it writes
 tasks or notes. The service watches that directory. To find older repos that
 already use rig, run `rig-relay install --scan DIR` once over their parent
@@ -400,7 +404,9 @@ apply when adding or checking a repo.
 | `not_visible` | The repo's events are not yet visible to you | 6 |
 | `not_installed` | The repo is off, held or has no installation | 7 |
 
-Follow `next_action` when present. Usage errors exit 2. Other errors exit 1.
+Usage errors exit 2. Other errors exit 1. Follow `next_action` when present.
+If a suggestion spells `rig-relay` as two words, use the hyphenated executable
+and keep the arguments.
 
 `rig-relay uninstall --repo DIR` turns the repo off at its known servers and
 revokes its service tokens where safe. It keeps the service, developer login,
@@ -414,7 +420,8 @@ credentials and event positions stay in place.
 
 ### Switch from older relays
 
-1. Run `rig-relay install`. It lists old services and exits 1 before making
+1. Unset `RIGHQ_RELAY_INVITE` before running `rig-relay install` so it
+   cannot redeem an invite. It lists old services and exits 1 before making
    changes if any can run or their state is uncertain. Check each file it
    names. A command containing `rig-relay` followed by the word `run` can
    trigger this check even if the command is unrelated.
