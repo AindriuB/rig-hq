@@ -77,6 +77,7 @@ func systemdEntries(env install.Env) ([]entry, error) {
 			e.problems = append(e.problems, isSymlink)
 		}
 		named := namesRelay(data, path)
+		e.mentions = textNamesRelay(data, name)
 		if err != nil {
 			e.unread, e.problems = named, append(e.problems, namesRig)
 			out = append(out, e)

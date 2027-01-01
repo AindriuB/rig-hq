@@ -56,6 +56,7 @@ func launchdEntries(env install.Env) ([]entry, error) {
 			err = launchdEntry(d, &e)
 		}
 		named := namesRelay(data, path)
+		e.mentions = textNamesRelay(data, e.name, name)
 		if err != nil {
 			e.unread, e.problems = named, append(e.problems, namesRig)
 			out, parsed = append(out, e), append(parsed, false)
@@ -139,6 +140,19 @@ func readEntry(path string) (data []byte, link bool, err error) {
 	}
 	data, err = readRegular(path)
 	return data, st.Mode()&os.ModeSymlink != 0, err
+}
+
+// textNamesRelay reports whether data names rig-relay other than as own, the
+// names of the file and of its label or unit.
+func textNamesRelay(data []byte, own ...string) bool {
+	text := strings.ReplaceAll(string(data), "\x00", "")
+	for _, name := range own {
+		name = strings.TrimSuffix(name, ".plist")
+		if name != "" {
+			text = strings.ReplaceAll(text, name, "")
+		}
+	}
+	return strings.Contains(text, binary)
 }
 
 // namesRelay reports whether a file, its name or the name it links to names

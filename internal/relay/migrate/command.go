@@ -50,16 +50,15 @@ func installName(goos, name string) bool {
 // another says that every command of e is another program's, so its file is
 // never named for the rig-relay in its path or name: a script that an
 // interpreter runs from a folder named rig-relay, or a program in a file that
-// only has the prefix of install's names.
+// only has the prefix of install's names and names rig-relay nowhere else.
 func another(goos string, e entry) bool {
 	unparsed := func(p string) bool { return strings.HasSuffix(p, "cannot be read or parsed") }
 	if len(e.argvs) == 0 || slices.ContainsFunc(e.problems, unparsed) {
 		return false
 	}
-	prefixed := strings.HasPrefix(e.name, namePrefix(goos)) && !installName(goos, e.name)
-	names := func(w string) bool { return strings.Contains(w, binary) }
+	prefixOnly := strings.HasPrefix(e.name, namePrefix(goos)) && !installName(goos, e.name) && !e.mentions
 	for _, argv := range e.argvs {
-		if !interpreterScript(argv) && !(prefixed && len(argv) > 0 && !slices.ContainsFunc(argv, names)) {
+		if !interpreterScript(argv) && !(prefixOnly && len(argv) > 0) {
 			return false
 		}
 	}

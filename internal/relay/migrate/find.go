@@ -36,7 +36,10 @@ type entry struct {
 	timerFiles []string
 	// unread is set when the file, or its name, names rig-relay and it is not in
 	// the plain form, so what it runs may not be what it seems.
-	unread    bool
+	unread bool
+	// mentions is set when what is in the file names rig-relay, its own name
+	// aside.
+	mentions  bool
 	scheduled bool
 	// shared is set when another file has this one's label. The file may be
 	// plain, so it is still resolved.

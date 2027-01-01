@@ -188,3 +188,22 @@ func TestOldServiceRepoIsResolvedAsTheSystemDoes(t *testing.T) {
 		t.Errorf("repo %q", s.Repo)
 	}
 }
+
+// f-2exy: the prefix alone does not hide a relay named on a line that is not
+// read.
+func TestOldServiceRow10PrefixedFileNamingItOnALineNotRead(t *testing.T) {
+	const command = "/opt/bin/rig-relay run --repo /src/a --server https://hq.example"
+	for name, text := range map[string]string{
+		"a continued line": "[Service]\nExecStart=/usr/bin/env \\\n " + command + "\n",
+		"a variable":       "[Service]\nExecStart=/bin/sh -c $CMD\nEnvironment=\"CMD=" + command + "\"\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := newBox(t, "linux")
+			write(t, b.file("rig-relay-work"), text, 0o644)
+			m := &manager{can: true}
+			if old := b.look(t, m); len(old) != 1 || old[0].Standing != Mentions || len(m.asked) != 0 {
+				t.Errorf("%+v, asked %q", old, m.asked)
+			}
+		})
+	}
+}
