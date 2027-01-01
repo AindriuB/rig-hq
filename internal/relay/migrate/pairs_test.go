@@ -53,8 +53,8 @@ func TestOldServiceGivesEveryPair(t *testing.T) {
 				b.put(t, svc{name: "x", argv: []string{"/bin/sh", "-c", text}})
 				s := b.one(t)
 				b.leftAlone(t, s, "wrapper script or shell")
-				if !slices.Equal(s.Pairs, both) || !s.Partial {
-					t.Errorf("%v partial %v", s.Pairs, s.Partial)
+				if !slices.Equal(s.Pairs, both) || !s.MayHideRepos {
+					t.Errorf("%v may hide %v", s.Pairs, s.MayHideRepos)
 				}
 			})
 		}
@@ -62,8 +62,8 @@ func TestOldServiceGivesEveryPair(t *testing.T) {
 			os.RemoveAll(b.dir())
 			b.put(t, svc{name: "x", argv: run()})
 			s := b.one(t)
-			if !slices.Equal(s.Pairs, pairs("/src/app", hq)) || s.Partial {
-				t.Errorf("%v partial %v %v", s.Pairs, s.Partial, s.Problems)
+			if !slices.Equal(s.Pairs, pairs("/src/app", hq)) || s.MayHideRepos {
+				t.Errorf("%v may hide %v %v", s.Pairs, s.MayHideRepos, s.Problems)
 			}
 		})
 	}
@@ -72,8 +72,8 @@ func TestOldServiceGivesEveryPair(t *testing.T) {
 		write(t, b.file("x"), "[Service]\nType=oneshot\nExecStart="+a+"\nExecStart="+c+"\n", 0o644)
 		s := b.one(t)
 		b.leftAlone(t, s, "[Service] ExecStart twice", "writes only with a timer", "it has no [Install]")
-		if !slices.Equal(s.Pairs, both) || !s.Partial {
-			t.Errorf("%v partial %v", s.Pairs, s.Partial)
+		if !slices.Equal(s.Pairs, both) || s.MayHideRepos {
+			t.Errorf("%v may hide %v", s.Pairs, s.MayHideRepos)
 		}
 	})
 }
@@ -104,8 +104,8 @@ func TestOldServiceSaysWhenItsPairsAreNotComplete(t *testing.T) {
 				os.RemoveAll(b.dir())
 				b.put(t, svc{name: "x", argv: []string{"/bin/sh", "-c", a + "; " + c.line}})
 				s := b.one(t)
-				if !slices.Equal(s.Pairs, c.want) || !s.Partial {
-					t.Errorf("%v partial %v", s.Pairs, s.Partial)
+				if !slices.Equal(s.Pairs, c.want) || !s.MayHideRepos {
+					t.Errorf("%v may hide %v", s.Pairs, s.MayHideRepos)
 				}
 			})
 		}
@@ -117,20 +117,20 @@ func TestOldServiceSaysWhenItsPairsAreNotComplete(t *testing.T) {
 			t.Run(goos+" "+name, func(t *testing.T) {
 				os.RemoveAll(b.dir())
 				b.put(t, svc{name: "x", argv: argv})
-				if s := b.one(t); !slices.Equal(s.Pairs, one) || !s.Partial {
-					t.Errorf("%v partial %v", s.Pairs, s.Partial)
+				if s := b.one(t); !slices.Equal(s.Pairs, one) || !s.MayHideRepos {
+					t.Errorf("%v may hide %v", s.Pairs, s.MayHideRepos)
 				}
 			})
 		}
 		t.Run(goos+" nothing read", func(t *testing.T) {
 			os.RemoveAll(b.dir())
 			b.put(t, svc{name: "x", argv: []string{"/opt/bin/rig-relay.sh", "run"}})
-			if s := b.one(t); len(s.Pairs) != 0 || !s.Partial {
-				t.Errorf("%v partial %v", s.Pairs, s.Partial)
+			if s := b.one(t); len(s.Pairs) != 0 || !s.MayHideRepos {
+				t.Errorf("%v may hide %v", s.Pairs, s.MayHideRepos)
 			}
 			write(t, b.file("x"), "[Service]\nExecStart=\"rig-relay\n<", 0o644)
-			if s := b.one(t); len(s.Pairs) != 0 || !s.Partial {
-				t.Errorf("%v partial %v", s.Pairs, s.Partial)
+			if s := b.one(t); len(s.Pairs) != 0 || !s.MayHideRepos {
+				t.Errorf("%v may hide %v", s.Pairs, s.MayHideRepos)
 			}
 		})
 	}
@@ -153,8 +153,9 @@ func TestOldServiceSaysWhenItsPairsAreNotComplete(t *testing.T) {
 				write(t, filepath.Join(b.dir(), "x.service.d", "o.conf"), "[Service]\n", 0o644)
 			}
 			s := b.one(t)
-			if !slices.Equal(s.Pairs, c.want) || !s.Partial || s.Understood() {
-				t.Errorf("%v partial %v %v", s.Pairs, s.Partial, s.Problems)
+			// An environment file changes no word of the command.
+			if !slices.Equal(s.Pairs, c.want) || s.MayHideRepos != (name != "environment file") || s.Understood() {
+				t.Errorf("%v may hide %v %v", s.Pairs, s.MayHideRepos, s.Problems)
 			}
 		})
 	}

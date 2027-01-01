@@ -34,12 +34,11 @@ type Service struct {
 	// service sends it, that it sends nothing else, or that a "" half means no
 	// repo or server.
 	Pairs []Pair
-	// Partial means something was not read, so Pairs must not be taken as all
-	// the service sends. It is set for every wrapped service, for one whose
-	// program could not be seen and for one whose file is not as install writes
-	// it. A caller must not assume that false means nothing else on the machine
-	// sends for the repo.
-	Partial bool
+	// MayHideRepos means that the file may send a repo that Pairs lacks: a
+	// wrapped command, a drop-in, a variable in the command, a command or line
+	// that was not read, or a repo that was not read. A caller must not assume
+	// that false means nothing else on the machine sends for the repo.
+	MayHideRepos bool
 	// Mention means that no relay command was read: the file only names
 	// rig-relay.
 	Mention bool

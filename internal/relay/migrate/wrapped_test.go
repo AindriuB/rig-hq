@@ -55,8 +55,8 @@ func TestOldServiceWrappedIsReportedAndNeverComplete(t *testing.T) {
 				b.put(t, svc{name: "x", argv: c.argv})
 				s := b.one(t)
 				b.leftAlone(t, s, "wrapper script or shell")
-				if !slices.Equal(s.Pairs, c.want) || !s.Partial {
-					t.Errorf("%q partial %v", s.Pairs, s.Partial)
+				if !slices.Equal(s.Pairs, c.want) || !s.MayHideRepos {
+					t.Errorf("%q may hide %v", s.Pairs, s.MayHideRepos)
 				}
 			})
 		}
@@ -73,8 +73,8 @@ func TestOldServiceRelayOnAnotherExecLine(t *testing.T) {
 			write(t, b.file("x"), "[Service]\n"+key+"=-"+c+"\nExecStart="+a+"\n[Install]\nWantedBy=default.target\n", 0o644)
 			s := b.one(t)
 			b.leftAlone(t, s, "[Service] "+key+noWrite, "its [Service] "+key+" has a prefix")
-			if !slices.Equal(s.Pairs, both) || !s.Partial || s.Repo != "/src/a" {
-				t.Errorf("%v partial %v repo %q", s.Pairs, s.Partial, s.Repo)
+			if !slices.Equal(s.Pairs, both) || s.MayHideRepos || s.Repo != "/src/a" {
+				t.Errorf("%v may hide %v repo %q", s.Pairs, s.MayHideRepos, s.Repo)
 			}
 		})
 	}
@@ -85,7 +85,7 @@ func TestOldServiceRelayOnAnotherExecLine(t *testing.T) {
 func TestOldServiceWrappedUnitWithAVariable(t *testing.T) {
 	b := newBox(t, "linux")
 	write(t, b.file("x"), "[Service]\nExecStart=/bin/sh -c 'echo $X; rig-relay run --repo /src/a --server "+hq+"'\n", 0o644)
-	if s := b.one(t); !slices.Equal(s.Pairs, pairs("/src/a", hq)) || !s.Partial {
-		t.Errorf("%q partial %v", s.Pairs, s.Partial)
+	if s := b.one(t); !slices.Equal(s.Pairs, pairs("/src/a", hq)) || !s.MayHideRepos {
+		t.Errorf("%q may hide %v", s.Pairs, s.MayHideRepos)
 	}
 }

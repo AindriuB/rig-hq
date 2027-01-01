@@ -109,7 +109,7 @@ func roundTrip(t *testing.T, goos, bin string, every time.Duration) {
 			odd := map[string]string{"c\u0085d": "it has a control character", `e\`: "line 2 is continued with a backslash"}
 			if why := odd[names[i]]; why != "" {
 				w := Service{File: s.want.File, Name: s.want.Name, Timers: s.want.Timers, TimerFiles: s.want.TimerFiles,
-					Repo: repo, Server: hq, NotKept: s.want.NotKept, Pairs: s.want.Pairs, Partial: true, Problems: []string{why}}
+					Repo: repo, Server: hq, NotKept: s.want.NotKept, Pairs: s.want.Pairs, MayHideRepos: true, Problems: []string{why}}
 				if spec.TimerMode() {
 					w.Problems = []string{"in its timer, " + why, why}
 				}

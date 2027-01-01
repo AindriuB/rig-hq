@@ -54,11 +54,15 @@ func describeOld(w io.Writer, title string, o migrate.Old) {
 	if o.Unread {
 		fmt.Fprintln(w, "  the file could not be read or parsed")
 	}
-	if o.Partial {
+	if o.MayHideRepos {
 		fmt.Fprintln(w, "  its list of repos may be incomplete")
 	}
-	if o.Err != nil {
-		fmt.Fprintf(w, "  not known whether it can run or what it sends: %v\n", o.Err)
+	switch {
+	case o.Err == nil:
+	case o.Standing == migrate.CannotTell:
+		fmt.Fprintf(w, "  not known whether it can run: %v\n", o.Err)
+	default:
+		fmt.Fprintf(w, "  not known whether it sends this repo: %v\n", o.Err)
 	}
 }
 
@@ -178,7 +182,7 @@ func sends(ctx context.Context, o migrate.Old, gitDir, given string) (is livenes
 			why = errors.New("its file could not be read or parsed")
 		}
 	}
-	if why == nil && o.Partial {
+	if why == nil && o.MayHideRepos {
 		why = errors.New("its list of repos may be incomplete")
 	}
 	if why != nil {

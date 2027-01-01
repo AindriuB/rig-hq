@@ -919,6 +919,10 @@ func notReadCell(t *testing.T, goos, kind, standing, cmd string) {
 		}
 		return
 	}
+	// Said only where it is so.
+	if got := strings.Contains(all, "not known whether it can run"); got != (standing == "cannot tell") {
+		t.Errorf("not known whether it can run: %v in:\n%s", got, all)
+	}
 	for _, want := range []string{file, "could not be read"} {
 		if !strings.Contains(all, want) {
 			t.Errorf("no %q in:\n%s", want, all)
@@ -955,5 +959,142 @@ func TestMoveStopCommandsStopATimerSystemdHasNotLoaded(t *testing.T) {
 	}
 	if code, out, errOut := e.cli("install", args...); code != 0 {
 		t.Errorf("after the commands: exit %d %s %s", code, out, errOut)
+	}
+}
+
+// Another repo's service that can run blocks status and uninstall only when its
+// file may hide another repo.
+func TestMoveAnotherReposFileBlocksOnlyIfItMayHideARepo(t *testing.T) {
+	edit := func(old, new string) func(oldBox, string) {
+		return func(e oldBox, file string) {
+			b, err := os.ReadFile(file)
+			if err != nil {
+				e.t.Fatal(err)
+			}
+			e.write(file, strings.Replace(string(b), old, new, 1))
+		}
+	}
+	line := func(s string) func(oldBox, string) { return edit("[Service]\n", "[Service]\n"+s+"\n") }
+	dropIn := func(e oldBox, file string) {
+		if err := os.MkdirAll(file+".d", 0o755); err != nil {
+			e.t.Fatal(err)
+		}
+		e.write(filepath.Join(file+".d", "x.conf"), "[Service]\nNice=1\n")
+	}
+	timerDropIn := func(e oldBox, file string) {
+		timer := strings.TrimSuffix(file, ".service") + ".timer"
+		e.write(timer, "[Timer]\nOnBootSec=1min\nOnUnitActiveSec=30s\n\n[Install]\nWantedBy=timers.target\n")
+		if err := os.MkdirAll(timer+".d", 0o755); err != nil {
+			e.t.Fatal(err)
+		}
+		e.write(filepath.Join(timer+".d", "x.conf"), "[Timer]\nOnBootSec=2min\n")
+	}
+	for _, c := range []struct {
+		name  string
+		hides bool
+		// argv replaces the words of the command, which end in the repo.
+		argv func(program, repo, server string) []string
+		then func(oldBox, string)
+	}{
+		{name: "as install writes it"},
+		{name: "Nice", then: line("Nice=10")},
+		{name: "an EnvironmentFile", then: line("EnvironmentFile=/h/env")},
+		{name: "a variable that is set", then: line(`Environment="A=b"`)},
+		{name: "a drop-in of its timer", then: timerDropIn},
+		{name: "a server that is not read", argv: func(p, repo, _ string) []string {
+			return []string{p, "run", "--repo", repo, "--server", "not a server"}
+		}},
+		{name: "a program that is not there", argv: func(_, repo, server string) []string {
+			return []string{"/nonexistent/rig-relay", "run", "--repo", repo, "--server", server}
+		}},
+		{name: "a wrapped command", hides: true, argv: func(p, repo, server string) []string {
+			return []string{"/bin/sh", "-c", p + " run --repo '" + repo + "' --server " + server}
+		}},
+		{name: "a drop-in", hides: true, then: dropIn},
+		{name: "a variable in the command", hides: true, then: edit(` "run"`, ` "run" $MORE`)},
+		{name: "a line that is not a setting", hides: true, then: line("what")},
+		{name: "a continued line", hides: true, then: line(`Nice=10 \`)},
+		{name: "a control character", hides: true, then: line("Nice=10\r")},
+		{name: "a line that is not parsed", hides: true, then: line(`ExecStartPre=/bin/true "`)},
+		{name: "a repo that is not read", hides: true, argv: func(p, _, server string) []string {
+			return []string{p, "run", "--repo", "x", "--server", server}
+		}},
+		{name: "a program by name", hides: true, argv: func(_, repo, server string) []string {
+			return []string{"rig-relay", "run", "--repo", repo, "--server", server}
+		}},
+		{name: "a program that cannot be read", hides: true, argv: func(p, repo, server string) []string {
+			if err := os.Chmod(p, 0); err != nil {
+				t.Fatal(err)
+			}
+			return []string{p, "run", "--repo", repo, "--server", server}
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := added(t)
+			two := e.newRepo(t.TempDir(), "Two")
+			canon, _ := install.AbsRepo(two)
+			program := filepath.Join(e.units, "rig-relay")
+			e.write(program, "\x7fELF")
+			argv := []string{program, "run", "--repo", canon, "--server", e.server}
+			if c.argv != nil {
+				argv = c.argv(program, canon, e.server)
+			}
+			name := "rig-relay-0123456789ab.service"
+			file := e.oldFile(name, argv)
+			if c.then != nil {
+				c.then(e, file)
+			}
+			e.mark(name + ".on")
+			e.checkAnotherRepo(c.hides, name)
+		})
+	}
+	t.Run("no RunAtLoad", func(t *testing.T) {
+		e := added(t)
+		e.onMac()
+		two := e.newRepo(t.TempDir(), "Two")
+		label := "io.github.aindriub.rig-relay.0123456789ab"
+		args := ""
+		for _, a := range []string{"/opt/bin/rig-relay", "run", "--repo", two, "--server", e.server} {
+			args += "<string>" + a + "</string>"
+		}
+		agents := filepath.Join(e.home, "Library", "LaunchAgents")
+		if err := os.MkdirAll(agents, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		e.write(filepath.Join(agents, label+".plist"), "<plist version=\"1.0\"><dict><key>Label</key><string>"+label+
+			"</string><key>ProgramArguments</key><array>"+args+"</array></dict></plist>\n")
+		e.mark(label + ".on")
+		e.checkAnotherRepo(false, label)
+	})
+}
+
+// checkAnotherRepo runs status and uninstall of e.repo beside a service of
+// another repo that can run.
+func (e oldBox) checkAnotherRepo(hides bool, name string) {
+	e.t.Helper()
+	code, out, errOut := e.cli("status", "--repo", e.repo, "--json")
+	r := report1(e.t, out)
+	if !hides {
+		if code != 0 || r.State != "ready" {
+			e.t.Errorf("status: %d %s %s", code, out, errOut)
+		}
+		if code, out, errOut := e.cli("uninstall", "--repo", e.repo); code != 0 || !strings.Contains(out, "turned off") {
+			e.t.Errorf("uninstall: %d %s %s", code, out, errOut)
+		}
+		return
+	}
+	before, deletes := e.snapshot(), len(e.deletes())
+	ucode, uout, uerr := e.cli("uninstall", "--repo", e.repo)
+	for cmd, got := range map[string]struct {
+		code int
+		text string
+	}{"status": {code, r.Error}, "uninstall": {ucode, uout + uerr}} {
+		if got.code != 1 || !strings.Contains(got.text, name) || !strings.Contains(got.text, "may be incomplete") ||
+			strings.Contains(got.text, "turned off") || strings.Contains(got.text, "not known whether it can run") {
+			e.t.Errorf("%s: exit %d %s", cmd, got.code, got.text)
+		}
+	}
+	if !mapsEqual(before, e.snapshot()) || len(e.deletes()) != deletes {
+		e.t.Errorf("something changed or a login ended")
 	}
 }

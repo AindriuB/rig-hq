@@ -18,6 +18,7 @@ type invocation struct {
 	args    []string // the words after `run`
 	wrapped bool     // argv does not start rig-relay itself, or it is a script
 	unseen  bool     // the start of the program could not be read
+	absent  bool     // there is no program at its path
 }
 
 // isRelay takes release files and kept versions too, such as rig-relay-0.11.1.
@@ -108,7 +109,9 @@ func command(argv []string, own bool) (runs []invocation, ok bool) {
 			return nil, false
 		}
 		script, unseen := programStart(argv[0])
-		return []invocation{{args: argv[2:], wrapped: script, unseen: unseen}}, true
+		_, err := os.Stat(argv[0])
+		absent := filepath.IsAbs(argv[0]) && errors.Is(err, os.ErrNotExist)
+		return []invocation{{args: argv[2:], wrapped: script, unseen: unseen, absent: absent}}, true
 	}
 	add := func(words []string) {
 		if args, found := afterRun(words); found {

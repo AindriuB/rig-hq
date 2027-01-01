@@ -97,13 +97,15 @@ func systemdEntries(env install.Env) ([]entry, error) {
 			out = append(out, e)
 			continue
 		}
-		u := readUnit(string(data), writtenService, &e.problems)
+		u, lineNotRead := readUnit(string(data), writtenService, &e.problems)
+		e.hides = lineNotRead
 		serviceEntry(u, &e)
 		if strings.Contains(name, "@") {
 			e.problems = append(e.problems, "it is a template or instance unit")
 		}
 		if hasDropIn(dirs, name) {
 			e.problems = append(e.problems, "it has a drop-in")
+			e.hides = true
 		}
 		// What a timer lacks and what checkMode reports say nothing about what
 		// the unit runs.
@@ -165,7 +167,7 @@ func timersIn(dir string, dirs []string) ([]timer, error) {
 			t.problems = append(t.problems, "its timer cannot be read")
 		}
 		var refused []string
-		u := readUnit(string(data), writtenTimer, &refused)
+		u, _ := readUnit(string(data), writtenTimer, &refused)
 		// Without one of these the timer is not enabled again, or does not fire.
 		for _, want := range []string{"[Timer] OnBootSec", "[Timer] OnUnitActiveSec", "[Install] WantedBy"} {
 			if err == nil && !slices.ContainsFunc(u, func(s setting) bool { return s.name == want }) {
@@ -265,11 +267,13 @@ func hasControl(text string) bool {
 }
 
 // readUnit reads each line of a unit as it stands, joining none, and adds to
-// refused what is not as in w.
-func readUnit(text string, w written, refused *[]string) (out []setting) {
+// refused what is not as in w. notRead means that a line may not be what it was
+// read as.
+func readUnit(text string, w written, refused *[]string) (out []setting, notRead bool) {
 	refuse := func(format string, a ...any) { *refused = append(*refused, fmt.Sprintf(format, a...)) }
 	if hasControl(text) {
 		refuse("it has a control character")
+		notRead = true
 	}
 	section, seen := "", map[string]bool{}
 	for i, line := range strings.Split(text, "\n") {
@@ -279,6 +283,7 @@ func readUnit(text string, w written, refused *[]string) (out []setting) {
 		}
 		if strings.HasSuffix(line, `\`) {
 			refuse("line %d is continued with a backslash", i+1)
+			notRead = true
 		}
 		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
 			section = line
@@ -287,6 +292,7 @@ func readUnit(text string, w written, refused *[]string) (out []setting) {
 		k, v, ok := strings.Cut(line, "=")
 		if !ok {
 			refuse("line %d is not a setting", i+1)
+			notRead = true
 			continue
 		}
 		s := setting{section + " " + strings.TrimSpace(k), strings.TrimSpace(v), i + 1}
@@ -303,7 +309,7 @@ func readUnit(text string, w written, refused *[]string) (out []setting) {
 		}
 		seen[s.name] = true
 	}
-	return out
+	return out, notRead
 }
 
 // unitWords splits a value into words, removing quotes and escapes. quoted
@@ -369,7 +375,7 @@ func serviceEntry(u []setting, e *entry) {
 		words, quoted, err := unitWords(s.value)
 		if err != nil {
 			refuse(fmt.Sprintf("line %d cannot be read or parsed", s.line))
-			e.opaque = true
+			e.opaque, e.hides = true, true
 			continue
 		}
 		if key == "Environment" {
@@ -403,6 +409,7 @@ func serviceEntry(u []setting, e *entry) {
 			// systemd takes $$ for $ and expands any other use of it.
 			if strings.Contains(strings.ReplaceAll(w, "$$", ""), "$") {
 				refuse("its " + s.name + " uses a variable")
+				e.hides = true
 			} else {
 				w = strings.ReplaceAll(w, "$$", "$")
 			}

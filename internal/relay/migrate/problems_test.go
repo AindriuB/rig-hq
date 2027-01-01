@@ -256,8 +256,8 @@ func TestOldServiceNotUnderstoodWhenItCannotBeParsed(t *testing.T) {
 				b := newBox(t, goos)
 				write(t, b.file("x"), data, 0o644)
 				s := b.one(t)
-				if s.Understood() || !strings.Contains(strings.Join(s.Problems, "; "), want) || !s.Partial {
-					t.Errorf("%q partial %v", s.Problems, s.Partial)
+				if s.Understood() || !strings.Contains(strings.Join(s.Problems, "; "), want) || !s.MayHideRepos {
+					t.Errorf("%q may hide %v", s.Problems, s.MayHideRepos)
 				}
 				// The same fault in a file that says nothing of rig-relay is not ours.
 				write(t, b.file("x"), strings.ReplaceAll(data, "rig-relay", "other"), 0o644)
@@ -371,8 +371,8 @@ func TestOldServiceNotUnderstoodWhenItCannotBeStoppedOrStarted(t *testing.T) {
 		}
 		for i, want := range [][]Pair{pairs("/src/a", "https://cfg.example"), pairs("/src/app", "https://hq.example")} {
 			b.leftAlone(t, got[i], "another service file has its label")
-			if !slices.Equal(got[i].Pairs, want) || got[i].Partial {
-				t.Errorf("pairs %q partial %v", got[i].Pairs, got[i].Partial)
+			if !slices.Equal(got[i].Pairs, want) || got[i].MayHideRepos {
+				t.Errorf("pairs %q may hide %v", got[i].Pairs, got[i].MayHideRepos)
 			}
 		}
 	})

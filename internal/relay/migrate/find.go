@@ -44,6 +44,9 @@ type entry struct {
 	// inText when what could be read of it names rig-relay.
 	opaque, inText bool
 	scheduled      bool
+	// hides is set where the reader sees a drop-in, a variable in a command or
+	// a line that it does not read.
+	hides bool
 	// shared is set when another file has this one's label. The file may be
 	// plain, so it is still resolved.
 	shared bool
@@ -137,7 +140,7 @@ func describe(ctx context.Context, goos string, env install.Env, e entry) (Servi
 	s.Problems = slices.Compact(s.Problems)
 
 	s.ReviewHeads, s.WorkflowChecks = f.set["review-heads"], f.set["workflow-checks"]
-	s.Partial = len(e.problems) > 0 || len(runs) == 0
+	s.MayHideRepos = e.hides || len(runs) == 0
 	s.Mention = len(runs) == 0 && !s.Unread
 	s.RepoUnread = s.Unread
 	for i, r := range runs {
@@ -162,7 +165,9 @@ func describe(ctx context.Context, goos string, env install.Env, e entry) (Servi
 		p := Pair{o.Repo, o.Server}
 		k := kept(f, r, o, e)
 		s.RepoUnread = s.RepoUnread || p.Repo == ""
-		s.Partial = s.Partial || r.wrapped || r.unseen || p.Repo == "" || p.Server == ""
+		// A program that is not there hides nothing; one that cannot be seen
+		// may be a wrapper.
+		s.MayHideRepos = s.MayHideRepos || r.wrapped || r.unseen && !r.absent || p.Repo == ""
 		if p == (Pair{}) {
 			continue
 		}
