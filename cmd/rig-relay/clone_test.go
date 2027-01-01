@@ -178,6 +178,23 @@ func TestMachineCmdCloneInstall(t *testing.T) { // AC2
 			t.Fatalf("exit %d, %d requests: %s %s", code, e.asked()-asked, out, errOut)
 		}
 	})
+	// A join would write into the entry that the other record names.
+	t.Run("another record names the login it would join", func(t *testing.T) {
+		e, x, account := installedClone(t)
+		e.editMachine(func(f *machine.File) {
+			other := f.Repos[0]
+			other.CommonDir = filepath.Join(filepath.Dir(x), "gone", ".git")
+			f.Repos[0].Account = ""
+			f.Repos = append(f.Repos, other)
+		})
+		asked := e.asked()
+		if code, out, errOut := e.add(x); code != 7 || e.asked() != asked || !e.hasK(account) {
+			t.Fatalf("install: exit %d, %d requests: %s %s", code, e.asked()-asked, out, errOut)
+		}
+		if code, out, errOut := e.statusOf(x); code != 7 || e.asked() != asked {
+			t.Fatalf("status: exit %d: %s %s", code, out, errOut)
+		}
+	})
 	t.Run("owner", func(t *testing.T) {
 		e, x, account := installedClone(t)
 		if code, out, errOut := e.add(x); code != 0 || e.record().Account != account {
