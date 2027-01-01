@@ -482,6 +482,47 @@ func TestMoveSendsIsByTheGitDirectory(t *testing.T) {
 	}
 }
 
+// Each stop of uninstall that no service's repo spelled as the folder reaches.
+func TestMoveUninstallStopsWhereTheRepoIsNotReadAsTheFolder(t *testing.T) {
+	for name, c := range map[string]struct {
+		disk install.Case // of a gone folder; unset where git fails on the folder
+		git  bool
+		want string
+	}{
+		"git fails on the folder":      {git: true, want: "bad config"},
+		"gone, in another letter case": {disk: install.CaseIgnored, want: "still sent by"},
+		"gone, the case is not known":  {disk: install.CaseUnknown, want: "disk ignores letter case"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := added(t)
+			var repo string
+			if c.git {
+				repo = filepath.Join(e.repo, "sub")
+				if err := os.MkdirAll(repo, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				e.write(filepath.Join(e.repo, ".git", "config"), "[\n")
+			} else {
+				diskAnswers(t, c.disk)
+				repo = filepath.Join(filepath.Dir(e.repo), strings.ToUpper(filepath.Base(e.repo)))
+				if err := os.RemoveAll(e.repo); err != nil {
+					t.Fatal(err)
+				}
+			}
+			unit, _ := e.old(repo)
+			e.mark(unit + ".on")
+			before, deletes := e.snapshot(), len(e.deletes())
+			code, out, errOut := e.cli("uninstall", "--repo", e.repo)
+			if code != 1 || strings.Contains(out+errOut, "turned off") || !strings.Contains(errOut, unit) || !strings.Contains(errOut, c.want) {
+				t.Errorf("exit %d %s %s", code, out, errOut)
+			}
+			if !mapsEqual(before, e.snapshot()) || len(e.deletes()) != deletes {
+				t.Errorf("something changed or a login ended")
+			}
+		})
+	}
+}
+
 func TestMoveAnotherReposServiceChangesNothing(t *testing.T) { // AC2
 	e := added(t)
 	two := e.newRepo(t.TempDir(), "Two")
