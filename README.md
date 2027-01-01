@@ -333,11 +333,12 @@ After signing in, add the clone and check its first delivery.
     rig-relay install --repo DIR --server URL --team TEAM
     rig-relay status --repo DIR
 
-`install --repo` adds an exact rule, registers the repo with the team, syncs
-and sets up the service. It asks before allowing uncovered remotes. If approval
-is needed, follow the printed admin instructions. Run the same install command
-without the invite to retry. Clear `RIGHQ_RELAY_INVITE` if you set it.
-Use `--from-start` only to replay the whole feed.
+`install --repo` adds an exact rule for the selected repo. It asks before
+allowing other uncovered remote URLs. If you decline, the selected rule stays
+but the repo is held. Once allowed, the relay registers the repo with the
+team, syncs and sets up the service. If approval is needed, follow the printed
+admin instructions. Retry without the invite. Clear `RIGHQ_RELAY_INVITE` if
+you set it. Use `--from-start` only to replay the whole feed.
 
 - `--remote NAME` chooses the repo key. Otherwise the relay uses the saved
   remote or `origin`. Choosing a remote does not exempt the others from the rules.
@@ -511,8 +512,9 @@ Linux. With `--config FILE`, the other settings files sit beside that file.
 
 - `machine.json` holds rules, repo settings and the choice of login store
   for each server. `status.json` holds the last service snapshot. Neither
-  contains tokens. The only addition to `config.json` is the remote that
-  `new-id` saves under the new ID for older relays.
+  contains tokens. Only `new-id` adds to `config.json`. When there is a
+  chosen remote, it saves that remote with the folder path under the new
+  ID so older relays can find it.
 - On macOS the LaunchAgent is
   `~/Library/LaunchAgents/io.github.aindriub.rig-relay.machine.plist`.
   Read `~/Library/Logs/rig-relay/machine.log`. Leave rig-relay allowed in
@@ -525,8 +527,9 @@ Linux. With `--config FILE`, the other settings files sit beside that file.
 `install --timer` was removed. Use `rig-relay install --interval 30s` to
 change the scan interval for all repos. For a single foreground sender,
 use `rig-relay run --repo DIR` with a stored login. Add `--once` for one cycle.
-A foreground `run` with an explicit `--server` bypasses the service rules.
-Check the destination before starting it.
+Foreground `run` does not require an allow rule. It checks deny rules and
+off settings only when `machine.json` supplies the server. A server from
+`--server`, `RIGHQ_RELAY_SERVER` or `config.json` bypasses those checks.
 
 **Shared login.** Repos on one server can share an OIDC login. If the relay
 cannot save a renewal, it retries. If it stops before the save succeeds,
@@ -539,13 +542,11 @@ by default (LocalHostName on macOS). To override it, set
 The variable takes precedence. An explicit label must be 1 to 128 bytes
 of valid UTF-8 with no NUL.
 
-**When the relay reads.** Every `--interval` the relay looks at the modified
-time and size of a few files: rig's refs, the branches, and the workflow file,
-`~/.rig/config.json` and the repository's git config. A change triggers a scan.
-The relay also scans for events on its first cycle, with
-`--once` or `--from-start`, while no cursor is saved, five minutes after the
-last scan, and after the machine has slept. A scan whose rig prints nothing for
-60 seconds is stopped and retried.
+**When the relay reads.** Each cycle checks for changes to rig refs, branch
+tips and settings. The relay scans for events on the first cycle, when the
+rig refs change, when there is no saved position or when it detects sleep.
+It also scans on the first cycle after five minutes without a scan. If rig
+prints nothing for 60 seconds during a scan, the relay stops it and retries.
 
 **Workflow definition.** At start, and again when the workflow file,
 `~/.rig/config.json` or the git config changes, the relay runs
@@ -553,8 +554,8 @@ last scan, and after the machine has slept. A scan whose rig prints nothing for
 definition (`initial`, `transitions`, final states) in the ingest envelope's
 `source.workflow`. rig's `$` pseudo-states, such as `$previous`, are left out.
 It logs `workflow ... definition=sent`, or `definition=none reason=...` when
-rig gives no usable definition. A missing or unusable definition never stops
-the relay. A missing workflow name or version stops that repo. rig-hq drops an
+rig gives no usable definition. The relay needs a workflow name and version
+to start sending, but the definition is optional. rig-hq drops an
 invalid definition with a warning and still commits the events. When one event
 fits a batch only without the definition, it goes alone in a batch without it
 and the relay logs a warning with `definition=none`.
@@ -704,11 +705,13 @@ Use the command again to request review of a different revision.
 Upgrade HQ first (migration 0016). Run `rig-hq admin reproject` once for
 pre-existing requests to bind them to their field event IDs. For the service, run
 `rig-relay install --repo DIR --review-heads`. For a foreground sender, use
-`rig-relay run --repo DIR --review-heads`. This is opt-in. The relay reads
-`rig task list --all --format json` when one of the files above changes and
-at least every five minutes. In between it sends the last result again
-every 30 seconds, as long as those files are unchanged. A one-shot run reports once. Use an interval shorter than 90
-seconds to maintain coverage.
+`rig-relay run --repo DIR --review-heads`. This is opt-in.
+
+The relay reads `rig task list --all --format json`. A change to rig refs,
+branches or settings makes a new read due, as does five minutes since the
+last read. With no change, the last observations are due for a resend after
+30 seconds. The relay checks these times on each cycle. A one-shot run
+reports once. Use an interval well below 90 seconds to maintain coverage.
 
 Each separate empty-event batch carries task IDs, request fingerprints, local
 branch tips and sample times. HQ requires the originating clone ID and writer
@@ -722,11 +725,10 @@ A report failure never rewinds the event cursor.
 
 After migration 0017, the service sends workflow checks by default.
 For a foreground sender, use `rig-relay run --repo DIR --workflow-checks`.
-It works alongside `--review-heads`. The relay samples
-`rig next --json`, without executing command gates, when one of the files above
-changes and at least every five minutes, and sends the last result again every
-30 seconds while they are unchanged. After a check that used much CPU, the next
-waits 20 times as long, up to five minutes, so a change in a large repository
+It works alongside `--review-heads`. The relay reads `rig next --json`
+without executing command gates. It uses the same read and resend schedule
+as branch observations. For both, the relay delays the next read by 20 times
+the CPU time of the last one, up to five minutes. Changes in a large repo
 can take a while to show.
 
 Only the latest event's clone and writer can report guidance for that task
