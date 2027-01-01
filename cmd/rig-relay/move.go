@@ -163,40 +163,50 @@ func installCommand(cfgPath string, o migrate.Old, repo, server string, first bo
 // it is gone. When that is not known, why says so.
 func sends(ctx context.Context, o migrate.Old, gitDir, given string) (is liveness, why error) {
 	for _, p := range o.Pairs {
-		switch {
-		case p.Repo == "":
-		case gitDir != "":
-			dir, err := migrate.GitDir(ctx, p.Repo)
-			if err != nil {
-				why = err
-			} else if sameDir(dir, gitDir) {
-				return liveYes, nil
-			}
-		case sameDir(p.Repo, given):
+		is, err := pairSends(ctx, p, gitDir, given)
+		if is == liveYes {
 			return liveYes, nil
-		default:
-			// A folder that is gone, typed in another letter case.
-			x, xok := install.Resolve(p.Repo)
-			y, yok := install.Resolve(given)
-			if !xok || !yok {
-				continue
-			}
-			if _, err := os.Stat(x); !errors.Is(err, fs.ErrNotExist) {
-				continue
-			}
-			switch install.SameGone(x, y) {
-			case install.CaseIgnored:
-				return liveYes, nil
-			case install.CaseUnknown:
-				why = errors.New("it is not known whether the disk ignores letter case")
-			}
 		}
+		why = cmp.Or(err, why)
 	}
 	if why == nil && (o.RepoUnread || len(o.Pairs) == 0) {
 		why = errors.New("its repo cannot be read")
 	}
 	if why != nil {
 		return liveUnknown, why
+	}
+	return liveNo, nil
+}
+
+// pairSends is sends for one pair; a repo that is not read is not the folder.
+func pairSends(ctx context.Context, p migrate.Pair, gitDir, given string) (liveness, error) {
+	switch {
+	case p.Repo == "":
+	case gitDir != "":
+		dir, err := migrate.GitDir(ctx, p.Repo)
+		if err != nil {
+			return liveUnknown, err
+		} else if sameDir(dir, gitDir) {
+			return liveYes, nil
+		}
+	case sameDir(p.Repo, given):
+		return liveYes, nil
+	default:
+		// A folder that is gone, typed in another letter case.
+		x, xok := install.Resolve(p.Repo)
+		y, yok := install.Resolve(given)
+		if !xok || !yok {
+			break
+		}
+		if _, err := os.Stat(x); !errors.Is(err, fs.ErrNotExist) {
+			break
+		}
+		switch install.SameGone(x, y) {
+		case install.CaseIgnored:
+			return liveYes, nil
+		case install.CaseUnknown:
+			return liveUnknown, errors.New("it is not known whether the disk ignores letter case")
+		}
 	}
 	return liveNo, nil
 }
@@ -235,12 +245,22 @@ func oldStatus(ctx context.Context, svc install.Machine, env install.Env, runnin
 	var next []string
 	var last time.Time
 	delivers := true
+	// All that is said of the repo comes from its own pairs. A service in
+	// running has one.
+	var from migrate.Old
+	var pair migrate.Pair
 	for _, o := range running {
 		describeOld(text, "an old relay still sends this repo", o)
 		for _, c := range o.Stop {
 			next = append(next, commandLine(c))
 		}
 		for _, p := range o.Pairs {
+			if is, _ := pairSends(ctx, p, gitDir, repo); is != liveYes {
+				continue
+			}
+			if pair.Server == "" {
+				from, pair = o, p
+			}
 			ps := state.NewReader(gitDir, p.Server)
 			ack, acked := ps.LastAck()
 			failed, hasFail := ps.LastFail()
@@ -249,11 +269,10 @@ func oldStatus(ctx context.Context, svc install.Machine, env install.Env, runnin
 				last = ack
 			}
 		}
-		delivers = delivers && len(o.Pairs) > 0
 	}
-	first := running[0]
-	next = append(next, installCommand(cfgPath, first, repo, first.Server, len(first.Pairs) == 1 || sameDir(first.Repo, repo)))
-	r := onboard.Report{State: onboard.StateReady, Server: first.Server, Credential: onboard.Credential{State: "unknown"}, NextAction: next}
+	next = append(next, installCommand(cfgPath, from, repo, pair.Server,
+		pair == migrate.Pair{Repo: from.Repo, Server: from.Server}))
+	r := onboard.Report{State: onboard.StateReady, Server: pair.Server, Credential: onboard.Credential{State: "unknown"}, NextAction: next}
 	code := onboard.ExitOK
 	if !delivers {
 		r.State, r.Error, code = onboard.StateSyncFailed, "the old relay has delivered nothing since it last failed", onboard.ExitSyncFailed

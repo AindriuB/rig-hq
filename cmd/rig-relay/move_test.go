@@ -688,3 +688,34 @@ func TestMoveInstallByHowTheOldServiceStands(t *testing.T) { // AC2
 		}
 	}
 }
+
+// f-mwnd: status of a repo is read only from the pairs of that repo.
+func TestMoveStatusReadsOnlyThePairsOfTheRepo(t *testing.T) {
+	for _, otherFirst := range []bool{true, false} {
+		e := newOldBox(t)
+		e.login()
+		// A repo written out in a shell command has no $ in its path.
+		e.repo = e.newRepo(t.TempDir(), "One")
+		two := e.newRepo(t.TempDir(), "Two")
+		canon, _ := install.AbsRepo(e.repo)
+		one := "/opt/bin/rig-relay run --repo '" + canon + "' --server " + e.server
+		other := "/opt/bin/rig-relay run --repo '" + two + "' --server https://other.example"
+		text := one + " & " + other
+		if otherFirst {
+			text = other + " & " + one
+		}
+		name := "rig-relay-0123456789ab.service"
+		e.oldFile(name, []string{"/bin/sh", "-c", text})
+		e.mark(name + ".on")
+		e.delivered(time.Now(), time.Time{})
+		code, out, errOut := e.cli("status", "--repo", e.repo, "--json")
+		r := report1(t, out)
+		if code != 0 || r.State != "ready" || r.Server != e.server {
+			t.Errorf("other first %v: exit %d state %q server %q %s", otherFirst, code, r.State, r.Server, errOut)
+		}
+		w := shWords(t, r.NextAction[len(r.NextAction)-1])
+		if i := slices.Index(w, "--server"); i < 0 || w[i+1] != e.server || slices.Contains(w, "https://other.example") {
+			t.Errorf("other first %v: next %q", otherFirst, w)
+		}
+	}
+}
