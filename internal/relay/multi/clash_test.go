@@ -300,6 +300,21 @@ func shell(t *testing.T, name string, args ...string) {
 	}
 }
 
+// copyLive is cp -R of a folder that serve may be writing to. A file renamed
+// away under cp fails it, so the partial copy is removed and made again.
+func copyLive(t *testing.T, from, to string) {
+	t.Helper()
+	var out []byte
+	var err error
+	for range 50 {
+		if out, err = exec.Command("cp", "-R", from, to).CombinedOutput(); err == nil {
+			return
+		}
+		must(t, os.RemoveAll(to))
+	}
+	t.Fatalf("cp -R %s %s: %v %s", from, to, err, out)
+}
+
 // mv is the real mv of the folder, which keeps what it holds.
 func (h *harness) mv(r *testRepo, name string) *testRepo {
 	h.t.Helper()
@@ -434,7 +449,7 @@ func TestServeCloneRaceReplacedByACopy(t *testing.T) { // AC5
 				h.stop()
 			}
 			// app's folder is now a copy of lib's.
-			shell(t, "cp", "-R", lib.path, app.path+".new")
+			copyLive(t, lib.path, app.path+".new")
 			shell(t, "mv", app.path, app.path+".away")
 			shell(t, "mv", app.path+".new", app.path)
 			before := len(s.carrying("acme/app"))

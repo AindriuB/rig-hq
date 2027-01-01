@@ -935,13 +935,34 @@ func TestServeRegistersARenamedRepoUnderItsNewKey(t *testing.T) {
 	h, s := setup(t)
 	h.allow(owner+"/new-name", s, "t2")
 	r := h.repo("app", origin("app"))
+	// The loop can be held between two cycles, with no request on its way.
+	var hold atomic.Bool
+	held, release := make(chan struct{}, 1), make(chan time.Time)
+	h.cfg.sleep = func(d time.Duration) <-chan time.Time {
+		if !hold.Load() {
+			return time.After(d)
+		}
+		select {
+		case held <- struct{}{}:
+		default:
+		}
+		return release
+	}
 	h.start()
 	first := r.event()
 	h.arrives(s, first, 30*time.Second)
 	old := s.count("/v1/relay-tokens")
+	hold.Store(true)
+	select {
+	case <-held:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the loop did not wait")
+	}
 	r.git("remote", "set-url", "origin", origin("new-name"))
 	// Nothing under the old key from here.
 	at := len(s.requests())
+	hold.Store(false)
+	close(release)
 	// Registered without waiting for an event to be refused.
 	eventually(t, 5*time.Second, "the new key is registered", func() bool {
 		s.mu.Lock()
