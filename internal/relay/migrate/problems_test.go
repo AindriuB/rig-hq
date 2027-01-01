@@ -32,8 +32,8 @@ func snap(t *testing.T, path string) snapshot {
 	return s
 }
 
-// leftAlone checks s is reported with every reason, and that reading it
-// change nothing about it.
+// leftAlone checks s is reported with every reason, and that reading it asked
+// the service manager nothing.
 func (b box) leftAlone(t *testing.T, s Service, reasons ...string) {
 	t.Helper()
 	if s.Understood() {
@@ -47,10 +47,6 @@ func (b box) leftAlone(t *testing.T, s Service, reasons ...string) {
 	}
 	if len(s.Problems) != len(reasons) {
 		t.Errorf("problems %q, want only %q", all, reasons)
-	}
-	before := snap(t, s.File)
-	if after := snap(t, s.File); after != before {
-		t.Errorf("file changed: %+v to %+v", before, after)
 	}
 	if calls, _ := os.ReadFile(b.log); len(calls) != 0 {
 		t.Errorf("service manager called: %s", calls)
