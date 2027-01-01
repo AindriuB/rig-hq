@@ -172,6 +172,9 @@ func sends(ctx context.Context, o migrate.Old, gitDir, given string) (is livenes
 	if why == nil && (o.RepoUnread || len(o.Pairs) == 0) {
 		why = errors.New("its repo cannot be read")
 	}
+	if why == nil && o.Partial {
+		why = errors.New("its list of repos may be incomplete")
+	}
 	if why != nil {
 		return liveUnknown, why
 	}

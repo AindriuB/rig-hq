@@ -59,7 +59,10 @@ func (e oldBox) old(repo string, extra ...string) (string, string) {
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	argv := append([]string{"/opt/bin/rig-relay", "run", "--repo", canon, "--server", e.server,
+	// A program that can be seen and is no script, so the list is complete.
+	program := filepath.Join(e.units, "rig-relay")
+	e.write(program, "\x7fELF")
+	argv := append([]string{program, "run", "--repo", canon, "--server", e.server,
 		"--store", "file", "--store-file", e.store}, extra...)
 	name := "rig-relay-" + install.ID(canon) + ".service"
 	return name, e.oldFile(name, argv)
@@ -717,5 +720,32 @@ func TestMoveStatusReadsOnlyThePairsOfTheRepo(t *testing.T) {
 		if i := slices.Index(w, "--server"); i < 0 || w[i+1] != e.server || slices.Contains(w, "https://other.example") {
 			t.Errorf("other first %v: next %q", otherFirst, w)
 		}
+	}
+}
+
+// f-k87g: a service whose list of repos may be incomplete may send this one.
+func TestMoveAnIncompleteListCannotBeTold(t *testing.T) {
+	e := added(t)
+	two := e.newRepo(t.TempDir(), "Two")
+	name := "rig-relay-0123456789ab.service"
+	e.oldFile(name, []string{"/bin/sh", "-c", "/opt/bin/rig-relay run --repo '" + two + "' --server " + e.server + "; . /etc/more-relays"})
+	e.mark(name + ".on")
+	before, deletes := e.snapshot(), len(e.deletes())
+	for _, cmd := range []string{"status", "uninstall"} {
+		code, out, errOut := e.cli(cmd, "--repo", e.repo)
+		if all := out + errOut; code != 1 || !strings.Contains(all, name) || !strings.Contains(errOut, "may be incomplete") ||
+			strings.Contains(all, "turned off") {
+			t.Errorf("%s: exit %d %s", cmd, code, all)
+		}
+	}
+	if !mapsEqual(before, e.snapshot()) || len(e.deletes()) != deletes {
+		t.Errorf("something changed or a login ended")
+	}
+	// One that cannot run changes nothing.
+	if err := os.Remove(filepath.Join(e.units, name+".on")); err != nil {
+		t.Fatal(err)
+	}
+	if code, out, errOut := e.cli("uninstall", "--repo", e.repo); code != 0 || !strings.Contains(out, "turned off") {
+		t.Errorf("stopped: %d %s %s", code, out, errOut)
 	}
 }
