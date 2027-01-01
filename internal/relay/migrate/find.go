@@ -109,11 +109,12 @@ func describe(ctx context.Context, goos string, env install.Env, e entry) (Servi
 		r, ok := command(argv, own)
 		runs, found = append(runs, r...), found || ok
 	}
-	// Row 12: such a file is asked about if it has install's prefix or names
-	// rig-relay. Look does not name one that has neither.
+	// Row 12: such a file is asked about if its file name or its text names
+	// rig-relay. Look does not name the one service's file, or one that names
+	// rig-relay only by what it links to.
 	if !found && e.opaque {
-		prefixed := strings.HasPrefix(filepath.Base(e.file), namePrefix(goos))
-		s.Unread = (prefixed || e.inText) && !oneService(goos, e.name) && !serves(e.argvs, own)
+		named := strings.Contains(filepath.Base(e.file), binary)
+		s.Unread = (named || e.inText) && !oneService(goos, e.name) && !serves(e.argvs, own)
 		s.passedOver = !s.Unread
 	}
 	if !found && !s.Unread && (!e.unread || serves(e.argvs, own) || another(goos, e)) {
