@@ -693,3 +693,35 @@ func TestOldServiceStopCommandsLeadToCannotRun(t *testing.T) {
 		})
 	}
 }
+
+// Row 6: the timers that the reader found are asked too, each unit once, also
+// when systemd has not loaded them.
+func TestOldServiceRow6AsksTheTimersThatWereRead(t *testing.T) {
+	unit := func(by string) string { return shows("a.service", "inactive", "static", by) }
+	for _, c := range []struct {
+		name, body    string
+		canRun, fails bool
+		asked         string
+	}{
+		{"enabled", unit("") + shows("a.timer", "inactive", "enabled", ""), true, false, "a.service a.timer"},
+		{"active", unit("") + shows("a.timer", "active", "disabled", ""), true, false, "a.service a.timer"},
+		{"off", unit("") + shows("a.timer", "inactive", "disabled", ""), false, false, "a.service a.timer"},
+		{"the question fails", unit("") + says(`"--user show "*" a.timer"`, "Failed to connect to bus", 1), false, true, "a.service a.timer"},
+		{"in TriggeredBy too", unit("a.timer") + shows("a.timer", "inactive", "disabled", ""), false, false, "a.service a.timer"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			b := newMachineBox(t, c.body)
+			got, err := ask(t, systemd{}, b.env, "a.service", "a.timer")
+			if got.CanRun != c.canRun || (err != nil) != c.fails {
+				t.Fatalf("can run %v, error %v", got.CanRun, err)
+			}
+			var asked []string
+			for _, call := range b.calls(t) {
+				asked = append(asked, call[strings.LastIndex(call, " ")+1:])
+			}
+			if s := strings.Join(asked, " "); s != c.asked {
+				t.Errorf("asked %q, want %q", s, c.asked)
+			}
+		})
+	}
+}

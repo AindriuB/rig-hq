@@ -79,6 +79,18 @@ func systemdEntries(env install.Env) ([]entry, error) {
 		named := namesRelay(data, path)
 		e.mentions = textNamesRelay(data, name)
 		e.inText = textNamesRelay(data)
+		// Also for a unit that is not read: its timers are asked about.
+		var lacking []string
+		for _, t := range timers {
+			switch {
+			case slices.Contains(t.units, name):
+				e.timers, e.timerFiles = append(e.timers, t.name), append(e.timerFiles, t.file)
+				e.problems = append(e.problems, t.problems...)
+				lacking = append(lacking, t.lacking...)
+			case t.unknown:
+				e.problems = append(e.problems, "a timer may start it, and what that timer starts cannot be read")
+			}
+		}
 		if err != nil {
 			e.opaque = true
 			e.unread, e.problems = named, append(e.problems, namesRig)
@@ -92,17 +104,6 @@ func systemdEntries(env install.Env) ([]entry, error) {
 		}
 		if hasDropIn(dirs, name) {
 			e.problems = append(e.problems, "it has a drop-in")
-		}
-		var lacking []string
-		for _, t := range timers {
-			switch {
-			case slices.Contains(t.units, name):
-				e.timers, e.timerFiles = append(e.timers, t.name), append(e.timerFiles, t.file)
-				e.problems = append(e.problems, t.problems...)
-				lacking = append(lacking, t.lacking...)
-			case t.unknown:
-				e.problems = append(e.problems, "a timer may start it, and what that timer starts cannot be read")
-			}
 		}
 		// What a timer lacks and what checkMode reports say nothing about what
 		// the unit runs.

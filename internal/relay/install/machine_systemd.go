@@ -206,7 +206,8 @@ func showUnit(ctx context.Context, unit string) (p unitProps, err error) {
 }
 
 // AskOld: a unit can run if it, or a timer, path or socket that systemd says
-// triggers it, is active or enabled. No unit file is read for that.
+// triggers it or that timers names, is active or enabled. TriggeredBy has only
+// what systemd has loaded.
 func (systemd) AskOld(ctx context.Context, unit string, timers []string, _ Env) (Asked, error) {
 	p, err := showUnit(ctx, unit)
 	names := slices.Clone(p.triggeredBy)
@@ -217,7 +218,7 @@ func (systemd) AskOld(ctx context.Context, unit string, timers []string, _ Env) 
 	}
 	out := Asked{CanRun: err == nil && p.canRun()}
 	runtime := p.file == "enabled-runtime"
-	for _, t := range p.triggeredBy {
+	for _, t := range names {
 		// For one that can run already, its triggers only say what more to stop.
 		q, qerr := showUnit(ctx, t)
 		out.CanRun = out.CanRun || qerr == nil && q.canRun()

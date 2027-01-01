@@ -275,3 +275,13 @@ func TestOldServiceRow12AFileNotRead(t *testing.T) {
 		})
 	}
 }
+
+// A unit that cannot be read still gives the timers that the reader found.
+func TestOldServiceRow6TimersOfAUnitThatIsNotRead(t *testing.T) {
+	b := newBox(t, "linux")
+	write(t, b.file("rig-relay-old"), "x", 0)
+	write(t, filepath.Join(b.dir(), "rig-relay-old.timer"), "[Timer]\nOnBootSec=1min\n", 0o644)
+	if old := b.look(t, &manager{}); len(old) != 1 || !slices.Equal(old[0].Timers, []string{"rig-relay-old.timer"}) {
+		t.Errorf("%+v", old)
+	}
+}

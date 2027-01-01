@@ -931,3 +931,29 @@ func notReadCell(t *testing.T, goos, kind, standing, cmd string) {
 		t.Errorf("something changed, was requested or a login ended")
 	}
 }
+
+// AC3 for row 6: a timer that only the file reader knows of.
+func TestMoveStopCommandsStopATimerSystemdHasNotLoaded(t *testing.T) {
+	e := newOldBox(t)
+	e.login()
+	name, _ := e.old(e.repo)
+	timer := strings.TrimSuffix(name, ".service") + ".timer"
+	e.write(filepath.Join(e.unitDir(), timer), "[Timer]\nOnBootSec=1min\nOnUnitActiveSec=30s\n\n[Install]\nWantedBy=timers.target\n")
+	e.mark(timer + ".on")
+	args := []string{"--rig", filepath.Join(e.bin, "rig")}
+	code, out, errOut := e.cli("install", args...)
+	stops := printed(out+errOut, "stop: ")
+	if code != 1 || len(stops) == 0 || !strings.Contains(stops[0], timer) {
+		t.Fatalf("exit %d %s %s", code, out, errOut)
+	}
+	for _, c := range stops {
+		cmd := exec.Command("/bin/sh", "-c", c)
+		cmd.Env = append(os.Environ(), "PATH="+e.bin)
+		if o, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%s: %v %s", c, err, o)
+		}
+	}
+	if code, out, errOut := e.cli("install", args...); code != 0 {
+		t.Errorf("after the commands: exit %d %s %s", code, out, errOut)
+	}
+}
