@@ -961,6 +961,9 @@ func (c ownRemotes) make(t *testing.T) (h *harness, servers map[string]*hq, app,
 	t.Helper()
 	h, s := setup(t)
 	servers = map[string]*hq{"s": s, "o": h.second()}
+	if _, third := c.app["t"]; third {
+		servers["t"] = h.second()
+	}
 	app = h.unrecorded("app", origin("app"))
 	for _, name := range []string{"upstream", "fork", "other", "third"} {
 		app.git("remote", "add", name, origin(name))
@@ -1015,6 +1018,12 @@ func TestServeCloneNewIDKeepsItsOwnRemote(t *testing.T) { // AC4
 			printed: map[string]string{"s": "fork", "o": "other"}},
 		"its own, and the original off at one": {ownRemotes: ownRemotes{app: none, own: map[string]string{"s": "fork"}, offAt: "o"},
 			want: map[string]string{"s": "fork", "o": "fork"}, entry: "fork", off: true},
+		"two own remotes, and the original off at one": {ownRemotes: ownRemotes{app: none, own: map[string]string{"s": "fork", "o": "other"}, offAt: "o"},
+			want:    map[string]string{"s": "fork", "o": "other"},
+			printed: map[string]string{"s": "fork", "o": "other"}, off: true},
+		"no record to add where no remote is found": {ownRemotes: ownRemotes{app: map[string]string{"s": "", "o": "", "t": ""}, own: map[string]string{"s": "fork", "o": "other"}},
+			want:    map[string]string{"s": "fork", "o": "other"},
+			printed: map[string]string{"s": "fork", "o": "other"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			h, servers, app, two := c.make(t)
@@ -1028,8 +1037,9 @@ func TestServeCloneNewIDKeepsItsOwnRemote(t *testing.T) { // AC4
 			got := h.idOf(two.commonDir)
 			records := h.records(two.commonDir)
 			for at, server := range servers {
-				if r, has := records[server.url()]; !has || r.Remote != c.want[at] || r.On == c.off {
-					t.Errorf("%s: record %+v, want remote %q", at, r, c.want[at])
+				want, ok := c.want[at] // none: the copy gets no record there
+				if r, has := records[server.url()]; has != ok || ok && (r.Remote != want || r.On == c.off) {
+					t.Errorf("%s: record %+v, want remote %q", at, r, want)
 				}
 				said := slices.ContainsFunc(done.Notes, func(n string) bool {
 					return strings.Contains(n, server.url()) && strings.Contains(n, `"`)
