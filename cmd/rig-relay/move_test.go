@@ -1049,6 +1049,8 @@ func TestMoveAnotherReposFileBlocksOnlyIfItMayHideARepo(t *testing.T) {
 		{name: "a program that is not there", argv: func(_, repo, server string) []string {
 			return []string{"/nonexistent/rig-relay", "run", "--repo", repo, "--server", server}
 		}},
+		{name: "an unrecognised relay command", hides: true, then: line("ExecStartPre=/bin/sh /h/bin/rig-relay.sh run --repo /src/a")},
+		{name: "a shell variable on another line", hides: true, then: line(`ExecStartPre=/bin/sh -c "$$CMD"`)},
 		{name: "a wrapped command", hides: true, argv: func(p, repo, server string) []string {
 			return []string{"/bin/sh", "-c", p + " run --repo '" + repo + "' --server " + server}
 		}},

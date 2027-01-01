@@ -114,10 +114,12 @@ func describe(ctx context.Context, goos string, env install.Env, e entry) (Servi
 		runs = append(runs, r...)
 		mention = mention || mentioned
 		e.possible = e.possible || possible
+		// A separate Exec line can hide a repo even when we read another.
+		e.hides = e.hides || possible || shellExpands(argv)
 	}
 	found := len(runs) > 0 || mention || e.possible
 	// Row 12 applies only when we could not read any relay invocation.
-	unreadPart := e.hides || e.specifier || slices.ContainsFunc(e.argvs, shellExpands)
+	unreadPart := e.hides || e.specifier
 	named := e.inText || strings.Contains(filepath.Base(e.file), binary)
 	s.Unread = len(runs) == 0 && (e.possible || unreadPart && named) && !oneService(goos, e.name)
 	// Look does not name the one service's file, or one that names rig-relay
