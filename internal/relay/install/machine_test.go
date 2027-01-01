@@ -608,6 +608,9 @@ func TestOldServiceRowsOnLinux(t *testing.T) {
 			stop: "systemctl --user disable --now a.timer b.path a.service"},
 		{name: "6 a path is enabled", body: behind + shows("a.timer", "inactive", "disabled", "") + shows("b.path", "inactive", "enabled", ""), canRun: true,
 			stop: "systemctl --user disable --now a.timer b.path a.service"},
+		// One that is known to run a relay outweighs a question that failed.
+		{name: "6 one trigger is on, another cannot be asked", body: behind + shows("a.timer", "active", "enabled", "") + says(`"--user show "*" b.path"`, "Failed to connect to bus", 1), canRun: true,
+			stop: "systemctl --user disable --now a.timer b.path a.service"},
 		{name: "7 none of these", body: off},
 		{name: "7 failed, its triggers off", body: shows("a.service", "failed", "static", "a.timer") + shows("a.timer", "inactive", "disabled", ""),
 			stop: "systemctl --user disable --now a.timer a.service"},
