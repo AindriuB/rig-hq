@@ -646,3 +646,45 @@ exit 0
 		})
 	}
 }
+
+// Each cell of install's row, alone, with and without --repo.
+func TestMoveInstallByHowTheOldServiceStands(t *testing.T) { // AC2
+	for _, c := range []struct {
+		how  string
+		exit int
+		says string // on stdout or stderr
+	}{
+		{"can run", 1, "stop: "},
+		{"cannot tell", 1, "Failed to connect to bus"},
+		{"cannot run", 0, "old relay, stopped: "},
+		{"only mentions", 0, "warning: "},
+	} {
+		for _, withRepo := range []bool{false, true} {
+			name := c.how + ", install"
+			if withRepo {
+				name += " --repo"
+			}
+			t.Run(name, func(t *testing.T) {
+				e := newOldBox(t)
+				e.login()
+				_, file := e.standing(c.how)
+				args := []string{"--rig", filepath.Join(e.bin, "rig")}
+				if withRepo {
+					args = append(args, "--repo", e.repo)
+				}
+				before := e.hq.paths()
+				code, out, errOut := e.cli("install", args...)
+				if all := out + errOut; code != c.exit || !strings.Contains(all, c.says) || !strings.Contains(all, file) {
+					t.Errorf("exit %d %s", code, all)
+				}
+				_, err := os.Stat(e.machineUnit())
+				if went := err == nil; went != (c.exit == 0) {
+					t.Errorf("the one service installed: %v", went)
+				}
+				if c.exit != 0 && e.hq.paths() != before {
+					t.Errorf("requests: %s", e.hq.paths())
+				}
+			})
+		}
+	}
+}
