@@ -415,6 +415,9 @@ history and event positions. An owner rule cannot turn it back on. Use
 `install --repo DIR` or an explicit `allow` for that exact repo and server.
 A deny rule still wins. If revocation fails, retry the command or follow
 the printed instructions for the token ID.
+If an unreadable saved folder leaves token ownership uncertain, uninstall
+keeps the token, names it, exits 1 and suggests retrying
+`rig-relay uninstall --repo OLD_DIR` once the folder is readable.
 
 `rig-relay uninstall` stops and removes the machine service. Settings,
 credentials and event positions stay in place.
