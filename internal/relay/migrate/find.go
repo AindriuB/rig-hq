@@ -29,6 +29,8 @@ type entry struct {
 	file, name string
 	// argvs holds each command of the file; argv[0] is the program.
 	argvs [][]string
+	// A plist with Program may also name a relay in its original argv[0].
+	possible bool
 	// problems says what about the file is not as install writes it, or why the
 	// service cannot be stopped and started. With any, the file is only reported.
 	problems   []string
@@ -105,20 +107,22 @@ func describe(ctx context.Context, goos string, env install.Env, e entry) (Servi
 	var had []Kept
 	s := Service{File: e.file, Name: e.name, Timers: e.timers, TimerFiles: e.timerFiles}
 	var runs []invocation
-	found := false
+	var mention bool
 	own := installName(goos, e.name)
 	for _, argv := range e.argvs {
-		r, ok := command(argv, own)
-		runs, found = append(runs, r...), found || ok
+		r, mentioned, possible := command(argv, own)
+		runs = append(runs, r...)
+		mention = mention || mentioned
+		e.possible = e.possible || possible
 	}
-	// Row 12: a file that names rig-relay, gave no relay command and was not
-	// read whole is asked about, whatever else was found in it.
+	found := len(runs) > 0 || mention || e.possible
+	// Row 12 applies only when we could not read any relay invocation.
 	unreadPart := e.hides || e.specifier || slices.ContainsFunc(e.argvs, shellExpands)
 	named := e.inText || strings.Contains(filepath.Base(e.file), binary)
-	s.Unread = len(runs) == 0 && unreadPart && named && !oneService(goos, e.name)
+	s.Unread = len(runs) == 0 && (e.possible || unreadPart && named) && !oneService(goos, e.name)
 	// Look does not name the one service's file, or one that names rig-relay
 	// only by what it links to.
-	s.passedOver = e.opaque && !found && !s.Unread
+	s.passedOver = oneService(goos, e.name) || e.opaque && !found && !s.Unread
 	if !found && !s.Unread && (!e.unread || serves(e.argvs, own) || another(goos, e)) {
 		return Service{}, nil, false
 	}

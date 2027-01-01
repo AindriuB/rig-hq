@@ -120,25 +120,24 @@ func startsRelay(argv []string, own bool) bool {
 		len(parseArgs(argv[2:]).problems) == 0
 }
 
-// command says what argv runs; ok is false when rig-relay is no part of it. A
-// wrapped command is never read in full: runs holds what is written out. No
-// script is opened to look for rig-relay.
-func command(argv []string, own bool) (runs []invocation, ok bool) {
+// A hyphen is part of a word here: run-parts is not run.
+var possibleRun = regexp.MustCompile(`(?s)rig-relay.*[^\pL\pN_-]run($|[^\pL\pN_-])`)
+
+// command returns the invocations we could read. A mention alone is a
+// warning. A later run can mean a relay even in unfamiliar interpreter text.
+func command(argv []string, own bool) (runs []invocation, mention, possible bool) {
 	if len(argv) == 0 {
-		return nil, false
+		return nil, false, false
 	}
-	base := filepath.Base(argv[0])
 	starts := startsRelay(argv, own)
+	if starts && len(argv) > 1 && argv[1] == "serve" {
+		return nil, false, false
+	}
 	if starts && len(argv) > 1 && argv[1] == "run" {
 		script, unseen := programStart(argv[0])
 		_, err := os.Stat(argv[0])
 		absent := filepath.IsAbs(argv[0]) && errors.Is(err, os.ErrNotExist)
-		return []invocation{{args: argv[2:], wrapped: script, unseen: unseen, absent: absent}}, true
-	}
-	// A wrapper may be named like a release file, such as rig-relay-env, so such
-	// a program is read on for a later run. serve is the new service's.
-	if starts && (len(argv) < 2 || argv[1] == "serve" || !strings.HasPrefix(base, binary+"-")) {
-		return nil, false
+		return []invocation{{args: argv[2:], wrapped: script, unseen: unseen, absent: absent}}, false, false
 	}
 	add := func(words []string) {
 		if args, found := afterRun(words); found {
@@ -146,23 +145,16 @@ func command(argv []string, own bool) (runs []invocation, ok bool) {
 		}
 	}
 	add(argv)
-	// A program named like it, such as rig-relay.sh, that is given `run` counts too.
-	program := strings.HasPrefix(base, binary) && slices.Contains(argv[1:], "run")
-	named := program
 	for i, w := range argv {
-		named = named || isText(argv[:i]) && strings.Contains(w, binary)
+		mention = mention || isText(argv[:i]) && strings.Contains(w, binary)
 		for _, words := range segments(w) {
 			add(words)
 		}
 	}
-	// Such a program runs a relay, though nothing of its command is read.
-	if program && len(runs) == 0 {
-		runs = []invocation{{wrapped: true}}
+	if len(runs) == 0 {
+		possible = possibleRun.MatchString(strings.Join(argv, " "))
 	}
-	if starts && len(runs) == 0 {
-		return nil, false
-	}
-	return runs, named || len(runs) > 0
+	return runs, mention, possible
 }
 
 var (

@@ -1220,3 +1220,20 @@ func TestMoveAWrapperNamedLikeARelayIsAskedAbout(t *testing.T) {
 		t.Errorf("a login ended: %d deletes, want %d", got, deletes)
 	}
 }
+
+func TestMoveUnrecognisedCommandProtectsLogin(t *testing.T) {
+	e := added(t)
+	name := "job.service"
+	e.oldFile(name, []string{"/bin/sh", "/h/bin/rig-relay.sh", "run", "--repo", e.repo, "--server", e.server})
+	e.mark(name + ".on")
+	deletes := len(e.deletes())
+	for _, cmd := range []string{"install", "status", "uninstall"} {
+		code, out, errOut := e.cli(cmd, "--repo", e.repo)
+		if code != 1 || !strings.Contains(out+errOut, name) {
+			t.Errorf("%s: exit %d %s %s", cmd, code, out, errOut)
+		}
+	}
+	if got := len(e.deletes()); got != deletes {
+		t.Errorf("a login ended: %d deletes, want %d", got, deletes)
+	}
+}

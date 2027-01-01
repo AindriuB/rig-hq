@@ -174,6 +174,7 @@ func launchdEntry(d map[string]any, e *entry) error {
 	}
 	// Refused, and followed only to give the pair.
 	if p, ok := d["Program"].(string); ok && len(argv) > 0 {
+		e.possible = possibleRun.MatchString(p + " " + strings.Join(argv, " "))
 		argv[0] = p
 	}
 	e.argvs = [][]string{argv}

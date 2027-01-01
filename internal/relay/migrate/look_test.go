@@ -416,13 +416,66 @@ func TestOldServiceRow12AFileReadInPart(t *testing.T) {
 	}
 }
 
+func TestOldServiceRow12UnrecognisedCommand(t *testing.T) {
+	const tail = "run --repo /src/a --server https://hq.example"
+	const script = "R=/opt/bin/rig-relay; $R " + tail
+	for _, goos := range platforms {
+		for name, argv := range map[string][]string{
+			"sh":          {"/bin/sh", "/h/bin/rig-relay.sh", "run", "--repo", "/src/a", "--server", "https://hq.example"},
+			"nice":        {"/usr/bin/nice", "/h/bin/rig-relay.sh", "run", "--repo", "/src/a", "--server", "https://hq.example"},
+			"same name":   {"/h/bin/rig-relay", "/opt/bin/rig-relay", "run", "--repo", "/src/a", "--server", "https://hq.example"},
+			"verbose":     {"/h/bin/rig-relay", "--verbose", "run"},
+			"rcfile":      {"/bin/bash", "--rcfile", "/h/.bashrc", "-ic", script},
+			"login":       {"/bin/bash", "-c", "-l", script},
+			"exec":        {"/bin/sh", "-c", "exec bash -lc 'rig-relay " + tail + "'"},
+			"eval":        {"/bin/sh", "-c", "eval 'rig-relay " + tail + "'"},
+			"python":      {"/usr/bin/python3", "-c", "import os; os.system('rig-relay run --repo /src/a')"},
+			"osascript":   {"/usr/bin/osascript", "-e", `do shell script "rig-relay run --repo /src/a"`},
+			"punctuation": {"tool", "rig-relay.sh", "[run],x"},
+			"script":      {"python", "-E", "/src/rig-relay/tool.py", "x;run;"},
+		} {
+			t.Run(goos+"/"+name, func(t *testing.T) {
+				b := newBox(t, goos)
+				b.put(t, svc{name: "job", argv: argv})
+				m := &manager{can: true}
+				old := b.look(t, m)
+				if len(old) != 1 || old[0].Standing != CanRun || !old[0].MayHideRepos || len(m.asked) != 1 {
+					t.Errorf("%+v, asked %q", old, m.asked)
+				}
+			})
+		}
+		for _, text := range []string{"backup /h/rig-relay.log", "run backup rig-relay", "backup rig-relay run-parts", "backup rig-relay running", "backup rig-relayrun"} {
+			b := newBox(t, goos)
+			b.put(t, svc{name: "backup", argv: []string{"/bin/sh", "-c", text}})
+			m := &manager{can: true}
+			if old := b.look(t, m); len(old) != 1 || old[0].Standing != Mentions || len(m.asked) != 0 {
+				t.Errorf("%s %q: %+v, asked %q", goos, text, old, m.asked)
+			}
+		}
+	}
+}
+
+func TestOldServiceRow12CommandText(t *testing.T) {
+	b := newBox(t, "darwin")
+	b.put(t, svc{name: "job", argv: []string{"rig-relay.sh", "run"}, extra: "<key>Program</key><string>/bin/sh</string>"})
+	if old := b.look(t, &manager{can: true}); len(old) != 1 || !old[0].Unread || old[0].Standing != CanRun {
+		t.Errorf("ProgramArguments: %+v", old)
+	}
+	b = newBox(t, "linux")
+	write(t, b.file("backup"), "[Unit]\nDescription=rig-relay run\n[Service]\n# rig-relay run\nExecStart=/bin/backup run\nNice=1\n", 0o644)
+	m := &manager{can: true}
+	if old := b.look(t, m); len(old) != 1 || old[0].Standing != Mentions || len(m.asked) != 0 {
+		t.Errorf("description and comment: %+v, asked %q", old, m.asked)
+	}
+}
+
 // A program named like a release file may be a wrapper (f-z5w5).
 func TestOldServiceFirstProgramAndWhatFollows(t *testing.T) {
 	const (
 		none    = "none"
 		read    = "read [--repo /r]"
 		wrapped = "wrapped [--repo /r]"
-		unread  = "wrapped []"
+		unread  = "unread"
 	)
 	follows := [][]string{
 		{"run", "--repo", "/r"},
@@ -437,8 +490,8 @@ func TestOldServiceFirstProgramAndWhatFollows(t *testing.T) {
 	// with it.
 	for name, want := range map[string][2][]string{
 		"rig-relay": {
-			{read, none, none, none, none, none, none},
-			{read, none, none, none, none, none, none},
+			{read, none, none, wrapped, unread, none, none},
+			{read, none, none, wrapped, unread, none, none},
 		},
 		"rig-relay-env": {
 			{read, none, none, wrapped, unread, none, none},
@@ -459,9 +512,11 @@ func TestOldServiceFirstProgramAndWhatFollows(t *testing.T) {
 	} {
 		for at, own := range []bool{false, true} {
 			for i, f := range follows {
-				runs, ok := command(append([]string{"/h/bin/" + name}, f...), own)
+				runs, _, possible := command(append([]string{"/h/bin/" + name}, f...), own)
 				got := none
-				if ok {
+				if possible {
+					got = unread
+				} else if len(runs) > 0 {
 					got = ""
 					for _, r := range runs {
 						how := "read"
