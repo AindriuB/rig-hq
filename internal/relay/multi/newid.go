@@ -167,7 +167,7 @@ type NewIDResult struct {
 
 // carried is what the new id takes over from the claimed folder.
 type carried struct {
-	remote string
+	remote string                  // for config.json and for a record with none
 	found  bool                    // a record of the original
 	off    map[string]machine.Repo // by server, the original's record
 	on     []string                // servers that get a record for the remote
@@ -176,7 +176,11 @@ type carried struct {
 func carry(ctx context.Context, f machine.File, saved relayconf.Saved, p state.Places, common, id, holder string, remotes []machine.Remote) (carried, error) {
 	c := carried{off: map[string]machine.Repo{}}
 	old := map[string]machine.Repo{} // the last record of each server counts
+	own := map[string]bool{}         // the remotes the folder chose itself
 	for _, r := range f.Repos {
+		if r.Remote != "" && state.SameDir(r.CommonDir, common) {
+			own[r.Remote] = true
+		}
 		if holder != "" && !state.SameDir(r.CommonDir, common) && state.SameDir(r.CommonDir, holder) {
 			old[r.Server] = r
 		}
@@ -188,6 +192,9 @@ func carry(ctx context.Context, f machine.File, saved relayconf.Saved, p state.P
 			c.remote = entry.Remote
 		}
 	}
+	if c.remote == "" && len(own) == 1 {
+		c.remote = slices.Collect(maps.Keys(own))[0]
+	}
 	for _, s := range servers {
 		c.remote = cmp.Or(c.remote, old[s].Remote)
 		if !old[s].On {
@@ -196,7 +203,7 @@ func carry(ctx context.Context, f machine.File, saved relayconf.Saved, p state.P
 	}
 	c.remote = cmp.Or(c.remote, saved.Clones[id].Remote)
 	offHere := slices.ContainsFunc(f.Repos, func(r machine.Repo) bool { return !r.On && state.SameDir(r.CommonDir, common) })
-	if c.remote == "" {
+	if c.remote == "" && len(own) == 0 {
 		// An off record holds the folder from each server with no record of its
 		// own, so those the original is on at get one.
 		if len(c.off) > 0 && !offHere {
@@ -229,7 +236,8 @@ func carry(ctx context.Context, f machine.File, saved relayconf.Saved, p state.P
 		}
 		return c, nil
 	}
-	if !offHere {
+	// An on record is added only to give it the remote.
+	if !offHere && c.remote != "" {
 		c.on = servers
 	}
 	return c, nil
@@ -244,7 +252,7 @@ func (c carried) apply(f *machine.File, common, folder string) {
 			continue
 		}
 		has[r.Server] = true
-		r.Account, r.Remote = "", cmp.Or(c.remote, r.Remote)
+		r.Account, r.Remote = "", cmp.Or(r.Remote, c.remote)
 		if _, off := c.off[r.Server]; off {
 			r.On = false
 		}
@@ -359,6 +367,15 @@ func NewID(ctx context.Context, machinePath, configPath, repo string) (NewIDResu
 	note := func(format string, a ...any) { out.Notes = append(out.Notes, fmt.Sprintf(format, a...)) }
 	if c.remote != "" {
 		note("the chosen remote %q is kept", redacted(c.remote))
+	}
+	differs := map[string]string{} // by server, a record's remote unlike config.json's
+	for _, r := range f.Repos {
+		if r.Remote != "" && r.Remote != c.remote && state.SameDir(r.CommonDir, common) {
+			differs[r.Server] = r.Remote
+		}
+	}
+	for _, s := range slices.Sorted(maps.Keys(differs)) {
+		note("at %s the record keeps its own remote %q", s, redacted(differs[s]))
 	}
 	for _, s := range slices.Sorted(maps.Keys(c.off)) {
 		note("off at %s, as the original is; turn it on with:\n%s", s,
