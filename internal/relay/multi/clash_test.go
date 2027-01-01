@@ -443,10 +443,13 @@ func TestServeCloneRaceReplacedByACopy(t *testing.T) { // AC5
 		t.Run(when, func(t *testing.T) {
 			h, s := setup(t)
 			app, lib := h.repo("app", origin("app")), h.repo("lib", origin("lib"))
+			hold, release := h.holdLoops()
 			h.start()
 			h.bothArrive(s, app, lib)
 			if when == "serve stopped" {
 				h.stop()
+			} else {
+				hold(2) // app's and lib's, so nothing of app is on its way
 			}
 			// app's folder is now a copy of lib's.
 			copyLive(t, lib.path, app.path+".new")
@@ -458,6 +461,8 @@ func TestServeCloneRaceReplacedByACopy(t *testing.T) { // AC5
 			queued = copied.event()
 			if when == "serve stopped" {
 				h.start()
+			} else {
+				release()
 			}
 			h.heldFor(app, s, lib.path)
 			h.arrives(s, lib.event(), 30*time.Second)

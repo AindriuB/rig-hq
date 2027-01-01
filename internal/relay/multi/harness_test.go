@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -239,6 +240,36 @@ func (h *harness) onGit(r *testRepo, args, script string) {
 	})
 	write(h.t, filepath.Join(shimDir, "hook"), r.path+args+"\n", 0o600)
 	write(h.t, filepath.Join(shimDir, "hookrun"), script+"\n", 0o700)
+}
+
+// holdLoops lets a test stop the loops between two cycles, with no request of
+// theirs on its way; call it before start. hold returns when n loops wait.
+func (h *harness) holdLoops() (hold func(n int), release func()) {
+	var holding atomic.Bool
+	held, released := make(chan struct{}, 16), make(chan time.Time)
+	h.cfg.sleep = func(d time.Duration) <-chan time.Time {
+		if !holding.Load() {
+			return time.After(d)
+		}
+		held <- struct{}{} // once for each loop: it then waits for release
+		return released
+	}
+	hold = func(n int) {
+		h.t.Helper()
+		holding.Store(true)
+		for range n {
+			select {
+			case <-held:
+			case <-time.After(30 * time.Second):
+				h.t.Fatal("the loop did not wait")
+			}
+		}
+	}
+	release = func() {
+		holding.Store(false)
+		close(released)
+	}
+	return hold, release
 }
 
 func (h *harness) start() {
