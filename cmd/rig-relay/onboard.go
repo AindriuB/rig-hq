@@ -2022,6 +2022,9 @@ func uninstallRepo(ctx context.Context, svc install.Machine, c common, repo stri
 	}
 	slices.Sort(cids)
 	cids = slices.Compact(cids)
+	// Report an inaccessible saved folder only if a token is left to list.
+	// A live entry or an entry named by this folder can settle it first.
+	unreadFolder := map[string]error{}
 	// whose says whether the saved clone cid, one of cids, is of this folder.
 	whose := func(cid string) bool {
 		path := saved.Clones[cid].Path
@@ -2037,7 +2040,13 @@ func uninstallRepo(ctx context.Context, svc install.Machine, c common, repo stri
 		switch {
 		case sameDir(z.common, gitDir): // a subdirectory or a linked worktree
 			return true
-		case z.cause != nil || z.cloneID == cid: // another's, or it cannot be told
+		case z.cause != nil:
+			// Once git found the directory, only the clone-id file failed (V3).
+			if z.common == "" {
+				unreadFolder[cid] = z.cause
+			}
+			return false
+		case z.cloneID == cid:
 			return false
 		}
 		atHome := svcAccount(home, cid)
@@ -2213,8 +2222,12 @@ func uninstallRepo(ctx context.Context, svc install.Machine, c common, repo stri
 		}
 		return uses(svcAccount(home, cid)) == liveYes
 	}
-	// listed names a token of another folder, as information.
+	// listed keeps the retry command for the saved folder in either case.
 	listed := func(cid, id string) {
+		if err := unreadFolder[cid]; err != nil {
+			fmt.Fprintf(stderr, "rig-relay: uninstall: cannot tell who owns the token. Could not read %s: %v\nRetry when the saved folder is readable.\n", saved.Clones[cid].Path, err)
+			exit = 1
+		}
 		what := "a service token of clone " + cid + " may still be live"
 		if id != "" {
 			what = "a service token " + id + " may still be live (clone " + cid + ")"
