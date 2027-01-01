@@ -274,7 +274,7 @@ func (c carried) apply(f *machine.File, common, folder string) {
 
 // NewID gives the clone at repo an id of its own, if it is held. It makes no
 // request and keeps the cursors. It writes config.json, the record, the id and
-// the claim, in that order.
+// the claim, in that order, after the claim of a held folder that has none.
 func NewID(ctx context.Context, machinePath, configPath, repo string) (NewIDResult, error) {
 	var none NewIDResult
 	common, err := source.Runner{Repo: repo}.CommonDir(ctx)
@@ -333,7 +333,13 @@ func NewID(ctx context.Context, machinePath, configPath, repo string) (NewIDResu
 	if err != nil {
 		return none, err
 	}
+	if err := claimHeld(ctx, places, common); err != nil {
+		return none, err
+	}
 	step := 0
+	if err := afterNewIDWrite(step); err != nil {
+		return none, err
+	}
 	for _, write := range []func() error{
 		func() error {
 			// An entry is only for the remote: uninstall lists each one.
@@ -391,6 +397,30 @@ func NewID(ctx context.Context, machinePath, configPath, repo string) (NewIDResu
 		}
 	}
 	return out, nil
+}
+
+var errUnwritten = errors.New("machine.json stays as it is")
+
+// claimHeld writes the claim of a held folder that has none, so that a kill
+// after the record names no login cannot leave it the owner. It asks the rule
+// again, under the lock of machine.json as state.Settle does.
+func claimHeld(ctx context.Context, p state.Places, common string) error {
+	err := machine.Update(p.MachinePath, func(*machine.File) error {
+		v := state.Look(ctx, p, common)
+		if v.Standing == state.Unknown {
+			return v.Err
+		}
+		if v.Standing == state.Held && v.Write != nil {
+			if err := state.WriteClaim(common, *v.Write); err != nil {
+				return err
+			}
+		}
+		return errUnwritten
+	})
+	if errors.Is(err, errUnwritten) {
+		return nil
+	}
+	return err
 }
 
 // lockBriefly takes every lock, waiting out a serve that holds one while it

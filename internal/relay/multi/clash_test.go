@@ -1104,4 +1104,59 @@ func TestServeCloneNewIDOwnRemoteKilledAndRunAgain(t *testing.T) { // AC5
 			})
 		}
 	}
+	// With no claim on the original, and no record or claim on the copy, a kill
+	// must leave the original the id. Write 0 is the claim of the held copy.
+	for name, n := range map[string]int{"after the claim": 0, "after write 1": 1, "after write 2": 2,
+		"after write 3": 3, "after write 4": 4, "unbroken": -1} {
+		t.Run("no claim and no record, "+name, func(t *testing.T) {
+			h, s := setup(t)
+			s.mode = "oidc"
+			app := h.unrecorded("app", origin("app"))
+			app.git("remote", "add", "upstream", origin("upstream"))
+			id := h.cloneID(app, s)
+			h.record(s, app, func(r *machine.Repo) { r.Account, r.Remote = s.url(), "upstream" })
+			app.record(h.home)
+			two := h.copyRepo(app, "app2", origin("app"))
+			two.record(h.home)
+			before := h.records(app.commonDir)
+			places := Places(h.home, h.machine, h.configFile(), nil)
+			if n >= 0 {
+				killed := errors.New("killed")
+				afterNewIDWrite = func(i int) error {
+					if i == n {
+						return killed
+					}
+					return nil
+				}
+				t.Cleanup(func() { afterNewIDWrite = func(int) error { return nil } })
+				if err := h.newID(two); !errors.Is(err, killed) {
+					t.Fatalf("new-id: %v", err)
+				}
+				afterNewIDWrite = func(int) error { return nil }
+				v := state.Settle(context.Background(), places, two.commonDir)
+				if n < 4 && (v.Standing != state.Held || v.Holder != app.commonDir) ||
+					n == 4 && (v.Standing != state.Owner || v.ID == id) {
+					t.Fatalf("the copy, settled first: %+v", v)
+				}
+				if v := state.Settle(context.Background(), places, app.commonDir); v.Standing != state.Owner || v.ID != id {
+					t.Fatalf("the original: %+v", v)
+				}
+			}
+			if n < 4 {
+				must(t, h.newID(two))
+			} else if err := h.newID(two); err == nil || !strings.Contains(err.Error(), "nothing to do") {
+				t.Fatalf("new-id again: %v", err)
+			}
+			got := h.idOf(two.commonDir)
+			if got == id || h.idOf(app.commonDir) != id || h.savedRemote(got) != "upstream" {
+				t.Fatalf("ids %q and %q, config.json has %q", h.idOf(app.commonDir), got, h.savedRemote(got))
+			}
+			if r := h.records(two.commonDir)[s.url()]; r.Remote != "upstream" || !r.On || r.Account != "" {
+				t.Fatalf("record %+v", r)
+			}
+			if !maps.Equal(h.records(app.commonDir), before) {
+				t.Fatalf("the original changed: %+v", h.records(app.commonDir))
+			}
+		})
+	}
 }
