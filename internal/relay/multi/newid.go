@@ -333,8 +333,16 @@ func NewID(ctx context.Context, machinePath, configPath, repo string) (NewIDResu
 	if err != nil {
 		return none, err
 	}
-	if err := claimHeld(ctx, places, common); err != nil {
-		return none, err
+	// A held folder with no claim gets one first, so that a kill after the record
+	// names no login cannot leave it the owner. Settle asks the rule again.
+	if v.Standing == state.Held && v.Write != nil {
+		settled := state.Settle(ctx, places, common)
+		if settled.Standing == state.Unknown {
+			return none, settled.Err
+		}
+		if settled.Standing != state.Held || settled.Holder != v.Holder {
+			return none, errors.New("the folders changed while new-id looked at them; run rig-relay new-id again")
+		}
 	}
 	step := 0
 	if err := afterNewIDWrite(step); err != nil {
@@ -397,30 +405,6 @@ func NewID(ctx context.Context, machinePath, configPath, repo string) (NewIDResu
 		}
 	}
 	return out, nil
-}
-
-var errUnwritten = errors.New("machine.json stays as it is")
-
-// claimHeld writes the claim of a held folder that has none, so that a kill
-// after the record names no login cannot leave it the owner. It asks the rule
-// again, under the lock of machine.json as state.Settle does.
-func claimHeld(ctx context.Context, p state.Places, common string) error {
-	err := machine.Update(p.MachinePath, func(*machine.File) error {
-		v := state.Look(ctx, p, common)
-		if v.Standing == state.Unknown {
-			return v.Err
-		}
-		if v.Standing == state.Held && v.Write != nil {
-			if err := state.WriteClaim(common, *v.Write); err != nil {
-				return err
-			}
-		}
-		return errUnwritten
-	})
-	if errors.Is(err, errUnwritten) {
-		return nil
-	}
-	return err
 }
 
 // lockBriefly takes every lock, waiting out a serve that holds one while it

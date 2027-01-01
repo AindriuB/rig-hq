@@ -1160,3 +1160,82 @@ func TestServeCloneNewIDOwnRemoteKilledAndRunAgain(t *testing.T) { // AC5
 		})
 	}
 }
+
+// askedGit puts a git on PATH that, before it answers for the folder at path,
+// notes whether the lock of machine.json is free, moves swap over machine.json if
+// it is there, and then hangs if told to. It gives what was noted.
+func (h *harness) askedGit(path, swap string, hang bool) func() []string {
+	h.t.Helper()
+	git, err := exec.LookPath("git")
+	must(h.t, err)
+	dir := h.t.TempDir()
+	asked := filepath.Join(dir, "asked")
+	after := ""
+	if hang {
+		after = "exec sleep 60"
+	}
+	write(h.t, filepath.Join(dir, "git"), fmt.Sprintf(`#!/bin/sh
+case "$*" in *'%s'*)
+	perl -MFcntl=:flock -e 'open(F, "+>>", $ARGV[0]) or die; print flock(F, LOCK_EX|LOCK_NB) ? "free\n" : "held\n"' '%s.lock' >> '%s'
+	mv '%s' '%s' 2>/dev/null
+	%s;;
+esac
+exec '%s' "$@"
+`, path, h.machine, asked, swap, h.machine, after, git), 0o700)
+	h.t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return func() []string {
+		b, err := os.ReadFile(asked)
+		must(h.t, err)
+		return strings.Fields(string(b))
+	}
+}
+
+// A copy with no claim, so new-id writes one, and config.json names one more
+// folder, which git is asked about at each look.
+func TestServeCloneNewIDAsksOtherFoldersWithoutTheLock(t *testing.T) {
+	arrange := func(t *testing.T) (h *harness, app, two, far *testRepo) {
+		h, s := setup(t)
+		s.mode = "oidc"
+		app = h.unrecorded("app", origin("app"))
+		h.record(s, app, func(r *machine.Repo) { r.Account = s.url() })
+		h.cloneID(app, s)
+		app.record(h.home)
+		two = h.copyRepo(app, "app2", origin("app"))
+		two.record(h.home)
+		far = h.unrecorded("far", origin("far"))
+		other, err := state.NewCloneID()
+		must(t, err)
+		h.saveClone(other, relayconf.Clone{Path: far.path, Remote: "origin"})
+		return h, app, two, far
+	}
+	t.Run("one that hangs", func(t *testing.T) {
+		h, _, two, far := arrange(t)
+		id := h.idOf(two.commonDir)
+		asked := h.askedGit(far.path, filepath.Join(h.cfgDir, "none"), true)
+		must(t, h.newID(two))
+		if got := asked(); len(got) == 0 || slices.Contains(got, "held") {
+			t.Fatalf("the lock of machine.json when git was asked: %v", got)
+		}
+		if h.idOf(two.commonDir) == id {
+			t.Fatal("the copy has no id of its own")
+		}
+	})
+	t.Run("the folders change after the first look", func(t *testing.T) {
+		h, app, two, far := arrange(t)
+		id := h.idOf(two.commonDir)
+		// The original is turned off once new-id has read machine.json.
+		on, err := os.ReadFile(h.machine)
+		must(t, err)
+		h.setRecords(app.commonDir, func(r *machine.Repo) { r.On = false })
+		off := filepath.Join(h.cfgDir, "off")
+		must(t, os.Rename(h.machine, off))
+		must(t, os.WriteFile(h.machine, on, 0o600))
+		h.askedGit(far.path, off, false)
+		if err := h.newID(two); err == nil || !strings.Contains(err.Error(), "run rig-relay new-id again") {
+			t.Fatalf("new-id: %v", err)
+		}
+		if h.idOf(two.commonDir) != id || h.savedRemote(id) != "" || len(h.records(two.commonDir)) != 0 {
+			t.Fatalf("new-id wrote: id %q then %q, records %+v", id, h.idOf(two.commonDir), h.records(two.commonDir))
+		}
+	})
+}
