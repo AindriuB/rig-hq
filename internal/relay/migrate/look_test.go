@@ -76,8 +76,8 @@ func TestOldServiceRow10OnlyMentionsIt(t *testing.T) {
 	const own = "rig-relay-0123456789ab.service"
 	for name, c := range map[string]struct{ goos, file, text string }{
 		"a unit with no relay": {"linux", own, "[Service]\nExecStart=/bin/true\nNice=1\n"},
-		"a log that is tailed":   {"linux", "tail.service", unit([]string{"/bin/sh", "-c", "tail -f /h/rig-relay.log"}, nil, "")},
-		"a plist not parsed":     {"darwin", "b.plist", "bplist00 rig-relay"},
+		"a log that is tailed": {"linux", "tail.service", unit([]string{"/bin/sh", "-c", "tail -f /h/rig-relay.log"}, nil, "")},
+		"a plist not parsed":   {"darwin", "b.plist", "bplist00 rig-relay"},
 		"a command in a variable": {"linux", "v.service", "[Service]\nExecStart=/bin/sh -c '$CMD'\n" +
 			"Environment=\"CMD=/opt/bin/rig-relay run --repo /src/a\"\n"},
 	} {
@@ -160,9 +160,9 @@ func TestOldServiceRow11AnotherProgram(t *testing.T) {
 func TestOldServiceSaysWhenARepoIsNotRead(t *testing.T) {
 	b := newBox(t, "linux")
 	for text, want := range map[string]bool{
-		"rig-relay run --repo /src/a":                               false,
-		"rig-relay run --repo /src/a; rig-relay run":                true,
-		`rig-relay run --repo /src/a; rig-relay run --repo \"$R\"`:  true,
+		"rig-relay run --repo /src/a":                              false,
+		"rig-relay run --repo /src/a; rig-relay run":               true,
+		`rig-relay run --repo /src/a; rig-relay run --repo \"$R\"`: true,
 		"rig-relay run --repo /src/a; rig-relay run --repo /src/b": false,
 	} {
 		write(t, b.file("x"), unit([]string{"/bin/sh", "-c", strings.ReplaceAll(text, `\"`, `"`)}, nil, ""), 0o644)
