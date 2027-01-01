@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -911,4 +913,329 @@ func TestServeCloneNewIDAddsNoServerWhoseRulesDoNotAllowTheRepo(t *testing.T) {
 			}
 		})
 	}
+}
+
+// An oidc server records its URL as the account, so no record names the id of
+// app: a copy that is looked at first must not take it.
+func TestServeCloneOnRecordKeepsTheID(t *testing.T) { // AC3
+	t.Parallel()
+	h, s := setup(t)
+	s.mode = "oidc"
+	h.oidcLogin(s, "access-1")
+	h.cfg.ConfigPath = h.configFile()
+	app := h.unrecorded("app", origin("app"))
+	id := h.cloneID(app, s)
+	h.record(s, app, func(r *machine.Repo) { r.Account = s.url() })
+	app.record(h.home)
+	two := h.copyRepo(app, "app2", origin("app2"))
+	two.record(h.home)
+	v := state.Settle(context.Background(), Places(h.home, h.machine, h.configFile(), nil), two.commonDir)
+	if v.Standing != state.Held || v.Holder != app.commonDir {
+		t.Fatalf("the copy, settled first: %+v", v)
+	}
+	queued := two.event()
+	for range 2 {
+		// So that held is not read from the run before.
+		_ = os.Remove(StatusPath(h.machine))
+		h.start()
+		h.arrives(s, app.event(), 30*time.Second)
+		h.heldFor(two, s, app.path)
+		h.stop()
+	}
+	if s.has(queued) || len(s.carrying("acme/app2")) != 0 {
+		t.Fatalf("sent for the copy: %v", s.carrying("acme/app2"))
+	}
+	if h.idOf(app.commonDir) != id || len(s.carrying(id)) == 0 || s.ended() != 0 {
+		t.Fatalf("id %q then %q, %d tokens ended", id, h.idOf(app.commonDir), s.ended())
+	}
+}
+
+// ownRemotes is an original and a copy of it that is held, with a record at
+// "s" or "o" for each of app and own, which gives the remote it chose.
+type ownRemotes struct {
+	app, own map[string]string
+	offAt    string // where the original is off
+}
+
+func (c ownRemotes) make(t *testing.T) (h *harness, servers map[string]*hq, app, two *testRepo) {
+	t.Helper()
+	h, s := setup(t)
+	servers = map[string]*hq{"s": s, "o": h.second()}
+	if _, third := c.app["t"]; third {
+		servers["t"] = h.second()
+	}
+	app = h.unrecorded("app", origin("app"))
+	for _, name := range []string{"upstream", "fork", "other", "third"} {
+		app.git("remote", "add", name, origin(name))
+	}
+	id := h.cloneID(app, s)
+	must(t, state.WriteClaim(app.commonDir, state.Claim{ID: id, Path: app.commonDir}))
+	two = h.copyRepo(app, "app2", origin("app"))
+	h.update(func(f *machine.File) error {
+		for _, of := range []struct {
+			r       *testRepo
+			remotes map[string]string
+		}{{app, c.app}, {two, c.own}} {
+			for at, remote := range of.remotes {
+				f.Repos = append(f.Repos, machine.Repo{CommonDir: of.r.commonDir, Server: servers[at].url(), Repo: "github.com/acme/app",
+					Path: of.r.path, Remote: remote, On: of.r != app || at != c.offAt, Move: "moved"})
+			}
+		}
+		return nil
+	})
+	return h, servers, app, two
+}
+
+func TestServeCloneNewIDKeepsItsOwnRemote(t *testing.T) { // AC4
+	up := map[string]string{"s": "upstream", "o": "upstream"}
+	none := map[string]string{"s": "", "o": ""}
+	for name, c := range map[string]struct {
+		ownRemotes
+		savedAt, saved string            // config.json has saved for the id, for "app" or "two"
+		want           map[string]string // the remote of each record of the copy
+		entry          string            // the remote config.json gets for the new id
+		printed        map[string]string // the servers whose remote is said to differ
+		off            bool              // the copy is off at both
+	}{
+		"its own, not the original's": {ownRemotes: ownRemotes{app: up, own: map[string]string{"s": "fork"}},
+			want: map[string]string{"s": "fork", "o": "fork"}, entry: "fork"},
+		"config.json for the folder comes first": {ownRemotes: ownRemotes{app: up, own: map[string]string{"s": "fork"}},
+			savedAt: "two", saved: "third",
+			want: map[string]string{"s": "fork", "o": "third"}, entry: "third", printed: map[string]string{"s": "fork"}},
+		"a record with none gets the one the folder chose": {ownRemotes: ownRemotes{app: up, own: map[string]string{"s": "", "o": "fork"}},
+			want: map[string]string{"s": "fork", "o": "fork"}, entry: "fork"},
+		"then the record at the claimed path": {ownRemotes: ownRemotes{app: up, own: map[string]string{"s": ""}},
+			savedAt: "app", saved: "third",
+			want: map[string]string{"s": "upstream", "o": "upstream"}, entry: "upstream"},
+		"then config.json for the original": {ownRemotes: ownRemotes{app: none, own: map[string]string{"s": ""}},
+			savedAt: "app", saved: "third",
+			want: map[string]string{"s": "third", "o": "third"}, entry: "third"},
+		"two own remotes and no other": {ownRemotes: ownRemotes{app: none, own: map[string]string{"s": "fork", "o": "other"}},
+			want:    map[string]string{"s": "fork", "o": "other"},
+			printed: map[string]string{"s": "fork", "o": "other"}},
+		"two own remotes, and the order goes on": {ownRemotes: ownRemotes{app: up, own: map[string]string{"s": "fork", "o": "other"}},
+			want: map[string]string{"s": "fork", "o": "other"}, entry: "upstream",
+			printed: map[string]string{"s": "fork", "o": "other"}},
+		"its own, and the original off at one": {ownRemotes: ownRemotes{app: none, own: map[string]string{"s": "fork"}, offAt: "o"},
+			want: map[string]string{"s": "fork", "o": "fork"}, entry: "fork", off: true},
+		"two own remotes, and the original off at one": {ownRemotes: ownRemotes{app: none, own: map[string]string{"s": "fork", "o": "other"}, offAt: "o"},
+			want:    map[string]string{"s": "fork", "o": "other"},
+			printed: map[string]string{"s": "fork", "o": "other"}, off: true},
+		"no record to add where no remote is found": {ownRemotes: ownRemotes{app: map[string]string{"s": "", "o": "", "t": ""}, own: map[string]string{"s": "fork", "o": "other"}},
+			want:    map[string]string{"s": "fork", "o": "other"},
+			printed: map[string]string{"s": "fork", "o": "other"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, servers, app, two := c.make(t)
+			id := h.idOf(two.commonDir)
+			if c.saved != "" {
+				h.saveClone(id, relayconf.Clone{Path: map[string]string{"app": app.path, "two": two.path}[c.savedAt], Remote: c.saved})
+			}
+			before := h.records(app.commonDir)
+			done, err := NewID(context.Background(), h.machine, h.configFile(), two.path)
+			must(t, err)
+			got := h.idOf(two.commonDir)
+			records := h.records(two.commonDir)
+			for at, server := range servers {
+				want, ok := c.want[at] // none: the copy gets no record there
+				if r, has := records[server.url()]; has != ok || ok && (r.Remote != want || r.On == c.off) {
+					t.Errorf("%s: record %+v, want remote %q", at, r, want)
+				}
+				said := slices.ContainsFunc(done.Notes, func(n string) bool {
+					return strings.Contains(n, server.url()) && strings.Contains(n, `"`)
+				})
+				if want := c.printed[at]; said != (want != "") || want != "" && !slices.ContainsFunc(done.Notes, func(n string) bool {
+					return strings.Contains(n, server.url()) && strings.Contains(n, `"`+want+`"`)
+				}) {
+					t.Errorf("%s: notes %q", at, done.Notes)
+				}
+			}
+			if got == id || h.savedRemote(got) != c.entry {
+				t.Errorf("config.json has %q, want %q", h.savedRemote(got), c.entry)
+			}
+			if h.savedRemote(id) != c.saved || !maps.Equal(h.records(app.commonDir), before) {
+				t.Errorf("the original changed: %+v", h.records(app.commonDir))
+			}
+		})
+	}
+}
+
+func TestServeCloneNewIDOwnRemoteKilledAndRunAgain(t *testing.T) { // AC5
+	for name, c := range map[string]struct {
+		own   map[string]string
+		want  map[string]string
+		entry string
+	}{
+		"equal":        {map[string]string{"s": "fork", "o": "fork"}, map[string]string{"s": "fork", "o": "fork"}, "fork"},
+		"different":    {map[string]string{"s": "fork", "o": "other"}, map[string]string{"s": "fork", "o": "other"}, "upstream"},
+		"one and none": {map[string]string{"s": "fork", "o": ""}, map[string]string{"s": "fork", "o": "fork"}, "fork"},
+	} {
+		for n := 1; n <= 4; n++ {
+			t.Run(fmt.Sprintf("%s, after write %d", name, n), func(t *testing.T) {
+				h, servers, _, two := ownRemotes{app: map[string]string{"s": "upstream", "o": "upstream"}, own: c.own}.make(t)
+				id := h.idOf(two.commonDir)
+				killed := errors.New("killed")
+				afterNewIDWrite = func(i int) error {
+					if i == n {
+						return killed
+					}
+					return nil
+				}
+				t.Cleanup(func() { afterNewIDWrite = func(int) error { return nil } })
+				if err := h.newID(two); !errors.Is(err, killed) {
+					t.Fatalf("new-id: %v", err)
+				}
+				afterNewIDWrite = func(int) error { return nil }
+				if n < 4 {
+					must(t, h.newID(two))
+				} else if err := h.newID(two); err == nil || !strings.Contains(err.Error(), "nothing to do") {
+					t.Fatalf("new-id again: %v", err)
+				}
+				got := h.idOf(two.commonDir)
+				if got == id || h.savedRemote(got) != c.entry {
+					t.Fatalf("id %q then %q, config.json has %q", id, got, h.savedRemote(got))
+				}
+				records := h.records(two.commonDir)
+				for at, server := range servers {
+					if r := records[server.url()]; r.Remote != c.want[at] {
+						t.Fatalf("%s: record %+v", at, r)
+					}
+				}
+			})
+		}
+	}
+	// With no claim on the original, and no record or claim on the copy, a kill
+	// must leave the original the id. Write 0 is the claim of the held copy.
+	for name, n := range map[string]int{"after the claim": 0, "after write 1": 1, "after write 2": 2,
+		"after write 3": 3, "after write 4": 4, "unbroken": -1} {
+		t.Run("no claim and no record, "+name, func(t *testing.T) {
+			h, s := setup(t)
+			s.mode = "oidc"
+			app := h.unrecorded("app", origin("app"))
+			app.git("remote", "add", "upstream", origin("upstream"))
+			id := h.cloneID(app, s)
+			h.record(s, app, func(r *machine.Repo) { r.Account, r.Remote = s.url(), "upstream" })
+			app.record(h.home)
+			two := h.copyRepo(app, "app2", origin("app"))
+			two.record(h.home)
+			before := h.records(app.commonDir)
+			places := Places(h.home, h.machine, h.configFile(), nil)
+			if n >= 0 {
+				killed := errors.New("killed")
+				afterNewIDWrite = func(i int) error {
+					if i == n {
+						return killed
+					}
+					return nil
+				}
+				t.Cleanup(func() { afterNewIDWrite = func(int) error { return nil } })
+				if err := h.newID(two); !errors.Is(err, killed) {
+					t.Fatalf("new-id: %v", err)
+				}
+				afterNewIDWrite = func(int) error { return nil }
+				v := state.Settle(context.Background(), places, two.commonDir)
+				if n < 4 && (v.Standing != state.Held || v.Holder != app.commonDir) ||
+					n == 4 && (v.Standing != state.Owner || v.ID == id) {
+					t.Fatalf("the copy, settled first: %+v", v)
+				}
+				if v := state.Settle(context.Background(), places, app.commonDir); v.Standing != state.Owner || v.ID != id {
+					t.Fatalf("the original: %+v", v)
+				}
+			}
+			if n < 4 {
+				must(t, h.newID(two))
+			} else if err := h.newID(two); err == nil || !strings.Contains(err.Error(), "nothing to do") {
+				t.Fatalf("new-id again: %v", err)
+			}
+			got := h.idOf(two.commonDir)
+			if got == id || h.idOf(app.commonDir) != id || h.savedRemote(got) != "upstream" {
+				t.Fatalf("ids %q and %q, config.json has %q", h.idOf(app.commonDir), got, h.savedRemote(got))
+			}
+			if r := h.records(two.commonDir)[s.url()]; r.Remote != "upstream" || !r.On || r.Account != "" {
+				t.Fatalf("record %+v", r)
+			}
+			if !maps.Equal(h.records(app.commonDir), before) {
+				t.Fatalf("the original changed: %+v", h.records(app.commonDir))
+			}
+		})
+	}
+}
+
+// askedGit puts a git on PATH that, before it answers for the folder at path,
+// notes whether the lock of machine.json is free, moves swap over machine.json if
+// it is there, and then hangs if told to. It gives what was noted.
+func (h *harness) askedGit(path, swap string, hang bool) func() []string {
+	h.t.Helper()
+	git, err := exec.LookPath("git")
+	must(h.t, err)
+	dir := h.t.TempDir()
+	asked := filepath.Join(dir, "asked")
+	after := ""
+	if hang {
+		after = "exec sleep 60"
+	}
+	write(h.t, filepath.Join(dir, "git"), fmt.Sprintf(`#!/bin/sh
+case "$*" in *'%s'*)
+	perl -MFcntl=:flock -e 'open(F, "+>>", $ARGV[0]) or die; print flock(F, LOCK_EX|LOCK_NB) ? "free\n" : "held\n"' '%s.lock' >> '%s'
+	mv '%s' '%s' 2>/dev/null
+	%s;;
+esac
+exec '%s' "$@"
+`, path, h.machine, asked, swap, h.machine, after, git), 0o700)
+	h.t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return func() []string {
+		b, err := os.ReadFile(asked)
+		must(h.t, err)
+		return strings.Fields(string(b))
+	}
+}
+
+// A copy with no claim, so new-id writes one, and config.json names one more
+// folder, which git is asked about at each look.
+func TestServeCloneNewIDAsksOtherFoldersWithoutTheLock(t *testing.T) {
+	arrange := func(t *testing.T) (h *harness, app, two, far *testRepo) {
+		h, s := setup(t)
+		s.mode = "oidc"
+		app = h.unrecorded("app", origin("app"))
+		h.record(s, app, func(r *machine.Repo) { r.Account = s.url() })
+		h.cloneID(app, s)
+		app.record(h.home)
+		two = h.copyRepo(app, "app2", origin("app"))
+		two.record(h.home)
+		far = h.unrecorded("far", origin("far"))
+		other, err := state.NewCloneID()
+		must(t, err)
+		h.saveClone(other, relayconf.Clone{Path: far.path, Remote: "origin"})
+		return h, app, two, far
+	}
+	t.Run("one that hangs", func(t *testing.T) {
+		h, _, two, far := arrange(t)
+		id := h.idOf(two.commonDir)
+		asked := h.askedGit(far.path, filepath.Join(h.cfgDir, "none"), true)
+		must(t, h.newID(two))
+		if got := asked(); len(got) == 0 || slices.Contains(got, "held") {
+			t.Fatalf("the lock of machine.json when git was asked: %v", got)
+		}
+		if h.idOf(two.commonDir) == id {
+			t.Fatal("the copy has no id of its own")
+		}
+	})
+	t.Run("the folders change after the first look", func(t *testing.T) {
+		h, app, two, far := arrange(t)
+		id := h.idOf(two.commonDir)
+		// The original is turned off once new-id has read machine.json.
+		on, err := os.ReadFile(h.machine)
+		must(t, err)
+		h.setRecords(app.commonDir, func(r *machine.Repo) { r.On = false })
+		off := filepath.Join(h.cfgDir, "off")
+		must(t, os.Rename(h.machine, off))
+		must(t, os.WriteFile(h.machine, on, 0o600))
+		h.askedGit(far.path, off, false)
+		if err := h.newID(two); err == nil || !strings.Contains(err.Error(), "run rig-relay new-id again") {
+			t.Fatalf("new-id: %v", err)
+		}
+		if h.idOf(two.commonDir) != id || h.savedRemote(id) != "" || len(h.records(two.commonDir)) != 0 {
+			t.Fatalf("new-id wrote: id %q then %q, records %+v", id, h.idOf(two.commonDir), h.records(two.commonDir))
+		}
+	})
 }
