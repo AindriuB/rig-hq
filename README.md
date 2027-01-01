@@ -102,7 +102,7 @@ adds the subject to the team and issues a **developer token**.
   renewed: when it expires, the admin issues a new invite. Revoke it with
   `rig-hq admin token revoke ID`.
 - A **service token** is minted for one clone with `POST /v1/relay-tokens`
-  (needs `rig.repos:register`) and is held by that clone's background service.
+  (needs `rig.repos:register`) and is used by the relay for that clone.
   It carries only `rig.events:write`, is bound to one repo key, and lasts 366
   days. It can write events for that repo and revoke itself
   (`DELETE /v1/relay-tokens/{id}`); every other route answers 403
@@ -158,10 +158,10 @@ and `workflow` (`<name> v<version>`). `GET /v1/tasks` also takes `status`
 `reasons` to each item. When any of those five is present, `repo` and
 `developer` may repeat and match any of the values.
 
-The statuses depend on workflow assessments, so enable
-`rig-relay run --workflow-checks` on the clones sending task events. Without a
-current assessment an open task is `unassessed`, unless another rule puts it in
-`yours` or `stuck`.
+The statuses depend on workflow assessments. The relay service sends them by
+default. For a foreground relay, use `rig-relay run --repo DIR --workflow-checks`.
+Without a current assessment an open task is `unassessed`, unless another rule
+puts it in `yours` or `stuck`.
 
 `/v1/flow` takes a workflow's final states from its stored definition, while
 flow metrics use `final_states`; a workflow with no definition uses
@@ -308,139 +308,223 @@ There are no cost endpoints in 0.2.0. What exists is the groundwork:
 
 ## Relay
 
-`rig-relay` runs beside each developer's clone and forwards its rig events to
-`rig-hq` (`docs/design.md`, "Ingestion"). Run `rig-relay` without arguments for
-the full usage. With the `rig` plugin dispatch, `rig relay …` runs
-`rig-relay …`. To onboard a clone, use `install` (below); to run in a terminal
-instead, store a credential once with `rig-relay login`, then
-`rig-relay run --repo DIR`.
+One background service per user on a machine runs `rig-relay serve`. It forwards
+rig events from allowed repos to rig-hq. Each repo keeps a separate event
+position for each server. A failed delivery retries without stopping other repos.
 
-An error from `rig-relay` starts with `rig-relay: ` and, for a subcommand, the
-command name, for example `rig-relay: install: --repo is required`. A usage
-error exits 2 and any other failure exits 1.
+If you already run older relays, [switch services](#switch-from-older-relays)
+first. For a new setup, put `rig` on your `PATH` or pass `--rig PATH` to
+`install`. Run `rig-relay` with no arguments for the full usage.
 
-**Shared login.** Relays on one machine that send to the same server can share
-one OIDC login: they renew it in turn, each reading the saved login again first.
-All of them need this version; an older one still renews without waiting and can
-stop and restart. While a renewed login cannot be saved (a locked keychain,
-say), the relay holding it keeps working and retries the save, and the others
-wait and send their events later; `install` and `status` give up after 30
-seconds. If that relay stops before the save succeeds, run `rig-relay login`
-again.
+### Add a repo
 
-**Onboarding.** An admin invites a developer to a team (builtin mode):
+In builtin mode, an admin can run `rig-hq admin team invite TEAM --subject S`.
+From the clone, run the following command and paste the whole invite on stdin.
 
-    rig-hq admin team invite TEAM --subject S
+    rig-relay install --repo . --invite -
 
-The developer then runs, in a clone, either of the two forms the command
-prints:
+The invite supplies the server and signs you in. You can also supply it through
+`RIGHQ_RELAY_INVITE`. If you already have a login, omit the invite. To sign in
+with a developer token, use `rig-relay login --server URL --token` and supply
+the token on stdin. For OIDC use
+`rig-relay login --server URL --device --issuer URL --client-id ID`.
+After signing in, add the clone and check its first delivery.
 
-    rig relay install --invite -                  # paste the invite on stdin
-    RIGHQ_RELAY_INVITE='<url>#rhqi_…' rig relay install   # the invite from the environment
+    rig-relay install --repo DIR --server URL --team TEAM
+    rig-relay status --repo DIR
 
-(`<url>#rhqi_…` is the whole invite; its address is the server for that run.)
-One `install` redeems the invite, signs the developer in, registers the repo
-with the team (and asks to join the team when the developer is not a member),
-mints this clone's service token, syncs the history, installs the service and
-checks that the developer can see the repo. Without an invite it uses the
-stored developer credential. The team is the first that applies of `--team`,
-the clone's saved team, the invite's team, the saved default team and the
-developer's only team; with several teams and none of these it exits 2 and
-lists them. The repo key comes from `--remote`, else the clone's saved remote,
-else `origin`; with no `origin` and other remotes it exits 2 naming `--remote`.
-Saved choices live in the relay config file, never in the repository. A team the
-developer has not joined, or a repo mapped to another team, needs admin
-approval: `install` then ends in `approval_required` with the admin commands to
-run. While the developer waits to join a team, events from a repo mapped to no
-team still sync. A repo mapped to another team refuses the service token (403
-`REPO_NOT_REGISTERED`): `install` stops before syncing or installing the
-service, and must be run again after approval.
+`install --repo` adds an exact rule, registers the repo with the team, syncs
+and sets up the service. It asks before allowing uncovered remotes. If approval
+is needed, follow the printed admin instructions. Run the same install command
+without the invite to retry. Use `--from-start` only to replay the whole feed.
 
-`rig relay status [--repo DIR] [--json]` shows the same picture without syncing
-or writing anything: server, subject, developer credential, service token,
-team and registration, service, last acknowledged sync and the one next action
-when something blocks. `install --json` and `status --json` print exactly one
-JSON document on stdout, whatever the exit code, and never prompt. No output
-contains an invite or a token.
+- `--remote NAME` chooses the repo key. Otherwise the relay uses the saved
+  remote or `origin`. Choosing a remote does not exempt the others from the rules.
+- The relay tries `--team`, the saved choice for this repo, the invite, the
+  matching rule, the saved default and your only team, in that order.
+  If several teams remain, pass `--team`. The default in `config.json` applies
+  only to the server named there. If it names none, the default applies only
+  while no store or allow rule names another server.
+- `--review-heads` enables branch observations for this repo and server.
+  Omitting it keeps the saved choice. Use `--review-heads=false` to turn it off.
 
-Running `install` again is the repair path: it stops the service, renews the
-service token (revoking the replaced one), repeats a registration or join
-request that is still pending, syncs and restarts. `rig relay uninstall --repo DIR` stops
-and removes the service and revokes the clone's service token; it keeps the
-synced history, team access, the checkpoint and the developer credential. If
-the server cannot be reached, it keeps the token entry, prints the token id and
-`rig-hq admin token revoke ID`, and exits 1; running `uninstall --repo DIR` again retries.
+### Choose which repos to send
 
-Every `install` and `status` ends in one state, with this exit code:
+Plain `rig-relay install` sets up the service without adding the current folder.
+With rig 1.6.0 or later, rig records repos in `~/.rig/repos/` when it writes
+tasks or notes. The service watches that directory. To find older repos that
+already use rig, run `rig-relay install --scan DIR` once over their parent
+folder. Discovery grants no permission to send. Temporary repos are skipped
+unless you add one explicitly with `install --repo DIR`.
+
+Set exceptions before allowing an owner. For example, to keep one private
+repo local, add its deny rule first.
+
+    rig-relay deny github.com/acme/private
+    rig-relay allow 'github.com/acme/*' --server https://hq.example --team tools
+    rig-relay allow git.example.com/notes --server https://hq.example --team tools
+
+An allow rule names one repo (`host/owner/name` or `host/name`) or a whole
+owner (`host/owner/*`). Quote the wildcard. You can allow the same repo on
+two servers. Each server must have a login and its own rules.
+
+**Every fetch and push URL of every remote must be allowed for that server**
+after Git rewrites the URLs. A personal fork can therefore hold a work repo.
+A deny match on any remote blocks the service from sending to any server.
+Deny rules ignore letter case.
+The service rechecks before sending. With no rule, no remote or an unusable
+remote, it holds the repo locally. Even the repo name stays on the machine.
+
+Use `rig-relay status` to see what is held and why. Rule changes take effect
+without a restart. To delete a rule, repeat the command with `--remove`.
+Check for other matching allow rules before removing a deny rule.
+
+    rig-relay allow 'github.com/acme/*' --server https://hq.example --team tools --remove
+    rig-relay deny github.com/acme/private --remove
+
+### Check delivery or stop sending
+
+`rig-relay status` reads the service state and the last local snapshot for all
+repos. It makes no server request. `rig-relay status --repo DIR` checks one
+repo in detail. Add `--server URL` to pick a destination. With `--json`,
+`install` and `status` write one JSON document to stdout. The following states
+apply when adding or checking a repo.
 
 | State | Meaning | Exit |
 |---|---|---|
-| `ready` | the repo is visible and the checkpoint is acknowledged | 0 |
-| `ready_empty` | the repo is registered and the clone has no events yet | 0 |
-| `approval_required` | your registration or join request is pending; `next_action` lists the admin commands | 3 |
-| `sign_in_required` | no developer credential, or it is expired, rejected or lacks `rig.read` | 4 |
-| `sync_failed` | the sync failed, or (`status`) the service is not running | 5 |
-| `not_visible` | the developer cannot see the repo's events yet: not registered, the mint was refused, or events are not yet synced; follow `next_action` | 6 |
-| `not_installed` | `status` only: no service and no service token | 7 |
+| `ready` | Delivery is up to date | 0 |
+| `ready_empty` | The repo is registered and has no events yet | 0 |
+| `approval_required` | A registration or join request awaits approval | 3 |
+| `sign_in_required` | Sign in again or obtain `rig.read` access | 4 |
+| `sync_failed` | Delivery failed or the service is down | 5 |
+| `not_visible` | The repo's events are not yet visible to you | 6 |
+| `not_installed` | The repo is off, held or has no installation | 7 |
 
-A usage error exits 2 (`--json` state `usage`) and any other failure exits 1
-(state `error`).
+Follow `next_action` when present. Usage errors exit 2. Other errors exit 1.
 
-**Install.** `rig-relay install [--repo DIR] [--invite INVITE|-] [--remote NAME]
-[--team T] [--from-start] [--json] [--interval D | --timer D] [--rig PATH]
-[--server URL] [--config FILE] [--store keychain|file] [--store-file PATH]`
-keeps the relay running for one clone. It needs a developer credential for the
-server (from an invite, or `rig-relay login` first) and a `rig` binary on
-`PATH` or given with `--rig`. The service is named from the first 12 hex characters of
-the SHA-256 of the clone's resolved path, so each clone has its own, and the
-service is written with the resolved settings as explicit flags
-(`--repo`, `--rig`, `--server`, `--config`, `--store`, `--store-file`,
-`--credential` naming the clone's service token, and
-`--interval` in loop mode), so it does not depend on your shell environment.
-`--timer D` (at least `1m`) runs one scan every D instead of a long-running
-loop and cannot be combined with `--interval`.
+`rig-relay uninstall --repo DIR` turns the repo off at its known servers and
+revokes its service tokens where safe. It keeps the service, developer login,
+history and event positions. An owner rule cannot turn it back on. Use
+`install --repo DIR` or an explicit `allow` for that exact repo and server.
+A deny rule still wins. If revocation fails, retry the command or follow
+the printed instructions for the token ID.
 
-- Linux writes systemd user units under `~/.config/systemd/user` (or
-  `$XDG_CONFIG_HOME/systemd/user`): `rig-relay-<id>.service`, with
-  `Restart=on-failure` and a 30-second restart delay in loop mode, and in
-  `--timer` mode a oneshot service plus `rig-relay-<id>.timer` (first run one
-  minute after boot, then every D). It enables and starts the unit. If the
-  user manager does not outlive your login, it prints the
-  `loginctl enable-linger` command to run; it never runs it. Check with
-  `systemctl --user status rig-relay-<id>.service` (or the `.timer`) and read
-  logs with `journalctl --user -u rig-relay-<id>.service`. With
-  `--store keychain` after a reboot, the keyring may be locked until you log
-  in; use `--store file` for an unattended service.
-- macOS writes a LaunchAgent,
-  `~/Library/LaunchAgents/io.github.aindriub.rig-relay.<id>.plist`, with
-  `RunAtLoad` and `KeepAlive` on unsuccessful exit in loop mode, or
-  `StartInterval` in `--timer` mode. Output goes to
-  `~/Library/Logs/rig-relay/<id>.log`, which is not rotated. Check with
-  `launchctl print gui/$(id -u)/io.github.aindriub.rig-relay.<id>`. With
-  `--store keychain` it asks you to run `rig-relay run --once --repo DIR` once
-  in a terminal to approve keychain access. The macOS install was verified on a
-  real Mac running macOS 27. macOS shows a "background activity" notice on
-  install, and rig-relay must stay allowed under System Settings → General →
-  Login Items & Extensions or launchd will not run it. Install fails, naming
-  the label, when the agent does not load or is switched off there; allow
-  rig-relay in that list and run install again.
+`rig-relay uninstall` stops and removes the machine service. Settings,
+credentials and event positions stay in place.
 
-**Environment.** The relay labels its machine so rig-hq can show where a task
-was worked. Set it with `--environment LABEL` (on `run` and `install`), the
-`RIGHQ_RELAY_ENVIRONMENT` variable, or `environment` in the relay config file,
-in that order of precedence. With none of these the default is the machine's
-`LocalHostName` on macOS and otherwise the hostname up to the first `.`. A
-label is 1 to 128 bytes of valid UTF-8 with no NUL; `install` and `run` fail on
-a bad explicit label. Both `install` and `run` print the label they will send
-and where it came from. `install` writes `--environment` into the service only
-when the label came from the flag or `RIGHQ_RELAY_ENVIRONMENT`; a label from
-the config file or the hostname is not written, so editing the config file
-takes effect on the running service without a reinstall.
+### Switch from older relays
+
+1. Run `rig-relay install`. It lists old services and exits 1 before making
+   changes if any can run or their state is uncertain. Check each file it
+   names. A command containing `rig-relay` followed by the word `run` can
+   trigger this check even if the command is unrelated.
+2. Stop each old service and keep it off with the commands printed for it.
+   Save the names and file paths if you may want to switch back. Stop any
+   relay you started from a script or terminal yourself. The search misses
+   those. While another sender holds the lock, the service waits.
+3. Run `rig-relay install` again. It lists stopped services and leaves their
+   files in place. Check the settings and run the suggested `install --repo`
+   commands for repos you want to add. Check `rig-relay status`.
+
+Use the actual label or units from the output. On macOS, for a loaded agent
+with label `LABEL`, disable it for future logins and unload it now.
+
+    launchctl disable "gui/$(id -u)/LABEL"
+    launchctl bootout "gui/$(id -u)/LABEL"
+
+On Linux, disable the service and any triggers listed with it. For example,
+omit the timer here if the service ran continuously.
+
+    systemctl --user disable --now rig-relay-ID.timer rig-relay-ID.service
+
+Each repo resumes at its saved position. Where the server issues tokens per
+repo, the relay requests one new token for each repo. A shared OIDC login
+needs no new service token. The relay refuses
+`uninstall --repo` if an old service still sends that repo or might send it.
+`status --repo` reports a known old sender from local delivery records. If
+it cannot tell whether an old service sends the repo, it exits 1. For a known
+sender, a delivery newer than the last failure means `ready` (0). Otherwise
+it reports `sync_failed` (5).
+
+**To switch back**, run `rig-relay uninstall` first. Restore the old binary
+at the path in each saved service file if you replaced it. On macOS, use the
+original label and plist.
+
+    launchctl enable "gui/$(id -u)/LABEL"
+    launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/LABEL.plist"
+
+On Linux, run `systemctl --user enable --now rig-relay-ID.service` for a
+continuous job. For a scheduled job, enable and start its timer instead with
+`systemctl --user enable --now rig-relay-ID.timer`.
+
+### Moved or copied folders
+
+A clone ID belongs to one Git directory. If you move or copy that directory,
+the service holds the new folder at every server. Check `rig-relay status`
+for both paths and the reason. A held copy also makes `install --repo` and
+`status --repo` exit 7. Give it its own ID before installing it.
+
+    rig-relay new-id --repo DIR
+
+The command makes no server request. It keeps the event position and leaves
+the original login alone. Open tasks show no workflow checks until their next
+event. If two folders share an ID with no recorded owner and only one is on,
+that one keeps the ID. The off folder needs `new-id` before you reinstall it.
+
+- Each server record keeps its own chosen remote. For missing choices, the
+  relay first checks the old ID in `config.json` if it names this folder.
+  Next it uses this folder's saved remotes if they agree, then the original
+  folder's record, then the old ID's remote in `config.json`.
+- Off settings carry over. With a chosen remote, off at one server can keep
+  the copy off at all of them. The command prints how to turn it on. If the
+  original has no local record, as with a copy from another machine, the
+  command says it inherited no off setting. Check the allow rules first.
+
+If the original folder is gone for good, run `rig-relay uninstall --repo OLD_DIR`
+to end its old login. **Check other worktrees first.** For a gone or replaced
+folder recorded only in `config.json`, uninstall can miss an old relay using
+the same Git directory from another worktree and revoke its login.
+
+### Service files and settings
+
+The default settings directory is `~/Library/Application Support/rig-relay`
+on macOS and `$XDG_CONFIG_HOME/rig-relay` (usually `~/.config/rig-relay`) on
+Linux. With `--config FILE`, the other settings files sit beside that file.
+
+- `machine.json` holds rules, repo settings and the choice of login store
+  for each server. `status.json` holds the last service snapshot. Neither
+  contains tokens. The only addition to `config.json` is the remote that
+  `new-id` saves under the new ID for older relays.
+- On macOS the LaunchAgent is
+  `~/Library/LaunchAgents/io.github.aindriub.rig-relay.machine.plist`.
+  Read `~/Library/Logs/rig-relay/machine.log`. Leave rig-relay allowed in
+  System Settings → General → Login Items & Extensions.
+- On Linux the user unit is `~/.config/systemd/user/rig-relay-machine.service`
+  or `$XDG_CONFIG_HOME/systemd/user/rig-relay-machine.service`. Read the log
+  with `journalctl --user -u rig-relay-machine.service`. To keep the user
+  service running while logged out, run `loginctl enable-linger "$USER"`.
+
+`install --timer` was removed. Use `rig-relay install --interval 30s` to
+change the scan interval for all repos. For a single foreground sender,
+use `rig-relay run --repo DIR` with a stored login. Add `--once` for one cycle.
+A foreground `run` with an explicit `--server` bypasses the service rules.
+Check the destination before starting it.
+
+**Shared login.** Repos on one server can share an OIDC login. If the relay
+cannot save a renewal, it retries. If it stops before the save succeeds,
+sign in again. The default store is the keychain. Use `--store file` with
+`--store-file PATH` for a private file store.
+
+**Environment.** The relay labels events with the machine's short hostname
+by default (LocalHostName on macOS). To override it, set
+`RIGHQ_RELAY_ENVIRONMENT` or the `environment` field in `config.json`.
+The variable takes precedence. An explicit label must be 1 to 128 bytes
+of valid UTF-8 with no NUL.
 
 **When the relay reads.** Every `--interval` the relay looks at the modified
 time and size of a few files: rig's refs, the branches, and the workflow file,
-`~/.rig/config.json` and the repository's git config. It runs rig only when one
-of them has changed. It also scans for events on its first cycle, with
+`~/.rig/config.json` and the repository's git config. A change triggers a scan.
+The relay also scans for events on its first cycle, with
 `--once` or `--from-start`, while no cursor is saved, five minutes after the
 last scan, and after the machine has slept. A scan whose rig prints nothing for
 60 seconds is stopped and retried.
@@ -452,17 +536,10 @@ definition (`initial`, `transitions`, final states) in the ingest envelope's
 `source.workflow`. rig's `$` pseudo-states, such as `$previous`, are left out.
 It logs `workflow ... definition=sent`, or `definition=none reason=...` when
 rig gives no usable definition. A missing or unusable definition never stops
-the relay; only a missing workflow name or version does. rig-hq drops an
+the relay. A missing workflow name or version stops that repo. rig-hq drops an
 invalid definition with a warning and still commits the events. When one event
 fits a batch only without the definition, it goes alone in a batch without it
 and the relay logs a warning with `definition=none`.
-
-Installing again for the same clone replaces the service with the new settings
-and restarts it, and switching between loop and timer mode removes the other
-mode's files. `rig-relay uninstall --repo DIR` stops and removes the service
-(`not installed` if there is none) and revokes its service token, as described
-under Onboarding. The developer credential and cursors stay, so a later install
-resumes where the relay stopped.
 
 ## Upgrading to 0.2.0
 
@@ -528,7 +605,7 @@ revoke every token that has a `repo_key`, that is, every clone's service token
 (they are named `relay:<repo>:<clone-id>` in `rig-hq admin token list`; revoke
 each with `rig-hq admin token revoke ID`, or revoke the developer token that
 minted them). Each clone then needs
-`rig relay install` again after the server is upgraded.
+`rig-relay install --repo DIR` again after the server is upgraded.
 
 ## Upgrading the task projection to rig-eventlog v0.3.0
 
@@ -607,12 +684,12 @@ Use the command again to request review of a different revision.
 ### Optional branch observations
 
 Upgrade HQ first (migration 0016). Run `rig-hq admin reproject` once for
-pre-existing requests to bind them to their field event IDs. On the requesting
-clone use `rig-relay run --review-heads` with the usual repo, credential and
-server options. This is opt-in. The relay reads `rig task list --all --format json`
-when one of the files above changes and at least every five minutes. In
-between it sends the last result again every 30 seconds, as long as those files
-are unchanged. A one-shot run reports once. Use an interval shorter than 90
+pre-existing requests to bind them to their field event IDs. For the service, run
+`rig-relay install --repo DIR --review-heads`. For a foreground sender, use
+`rig-relay run --repo DIR --review-heads`. This is opt-in. The relay reads
+`rig task list --all --format json` when one of the files above changes and
+at least every five minutes. In between it sends the last result again
+every 30 seconds, as long as those files are unchanged. A one-shot run reports once. Use an interval shorter than 90
 seconds to maintain coverage.
 
 Each separate empty-event batch carries task IDs, request fingerprints, local
@@ -625,8 +702,9 @@ A report failure never rewinds the event cursor.
 
 ### Workflow guidance
 
-After migration 0017, enable `rig-relay run --workflow-checks` on the clone
-sending task events. It works alongside `--review-heads`. The relay samples
+After migration 0017, the service sends workflow checks by default.
+For a foreground sender, use `rig-relay run --repo DIR --workflow-checks`.
+It works alongside `--review-heads`. The relay samples
 `rig next --json`, without executing command gates, when one of the files above
 changes and at least every five minutes, and sends the last result again every
 30 seconds while they are unchanged. After a check that used much CPU, the next
