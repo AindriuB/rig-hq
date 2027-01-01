@@ -86,8 +86,8 @@ func launchdEntries(env install.Env) ([]entry, error) {
 	return out, nil
 }
 
-// startable reports whether install's StartService would load this file for
-// label: <label>.plist, else the first plist that declares it.
+// startable reports whether this is the file that a start by label would load:
+// <label>.plist, else the first plist that declares the label.
 func startable(dir string, names []string, label, path string) bool {
 	if own := filepath.Join(dir, label+".plist"); exists(own) {
 		return own == path
