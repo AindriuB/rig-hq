@@ -128,14 +128,17 @@ func command(argv []string, own bool) (runs []invocation, ok bool) {
 		return nil, false
 	}
 	base := filepath.Base(argv[0])
-	if startsRelay(argv, own) {
-		if len(argv) < 2 || argv[1] != "run" {
-			return nil, false
-		}
+	starts := startsRelay(argv, own)
+	if starts && len(argv) > 1 && argv[1] == "run" {
 		script, unseen := programStart(argv[0])
 		_, err := os.Stat(argv[0])
 		absent := filepath.IsAbs(argv[0]) && errors.Is(err, os.ErrNotExist)
 		return []invocation{{args: argv[2:], wrapped: script, unseen: unseen, absent: absent}}, true
+	}
+	// A wrapper may be named like a release file, such as rig-relay-env, so such
+	// a program is read on for a later run. serve is the new service's.
+	if starts && (len(argv) < 2 || argv[1] == "serve" || !strings.HasPrefix(base, binary+"-")) {
+		return nil, false
 	}
 	add := func(words []string) {
 		if args, found := afterRun(words); found {
@@ -155,6 +158,9 @@ func command(argv []string, own bool) (runs []invocation, ok bool) {
 	// Such a program runs a relay, though nothing of its command is read.
 	if program && len(runs) == 0 {
 		runs = []invocation{{wrapped: true}}
+	}
+	if starts && len(runs) == 0 {
+		return nil, false
 	}
 	return runs, named || len(runs) > 0
 }

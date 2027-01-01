@@ -3,6 +3,7 @@ package migrate
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -412,5 +413,82 @@ func TestOldServiceRow12AFileReadInPart(t *testing.T) {
 	write(t, b.file(own), "[Service]\noops\nExecStart="+command+"\n", 0o644)
 	if old := b.look(t, &manager{can: true}); len(old) != 1 || old[0].Unread || !old[0].MayHideRepos || old[0].Repo != "/src/a" {
 		t.Errorf("a command and a line not read: %+v", old)
+	}
+}
+
+// A program named like a release file may be a wrapper (f-z5w5).
+func TestOldServiceFirstProgramAndWhatFollows(t *testing.T) {
+	const (
+		none    = "none"
+		read    = "read [--repo /r]"
+		wrapped = "wrapped [--repo /r]"
+		unread  = "wrapped []"
+	)
+	follows := [][]string{
+		{"run", "--repo", "/r"},
+		{"serve"},
+		{"serve", "--config", "run"},
+		{"/opt/bin/rig-relay", "run", "--repo", "/r"},
+		{"--verbose", "run", "--repo", "/r"},
+		{"/opt/bin/rig-relay", "serve"},
+		{},
+	}
+	// One result for each of follows, in a file without install's name and in one
+	// with it.
+	for name, want := range map[string][2][]string{
+		"rig-relay": {
+			{read, none, none, none, none, none, none},
+			{read, none, none, none, none, none, none},
+		},
+		"rig-relay-env": {
+			{read, none, none, wrapped, unread, none, none},
+			{read, none, none, wrapped, unread, none, none},
+		},
+		"rig-relay.sh": {
+			{unread, none, unread, wrapped, unread, none, none},
+			{read, none, none, wrapped, unread, none, none},
+		},
+		"relay-env": {
+			{none, none, none, wrapped, none, none, none},
+			{read, none, none, wrapped, none, none, none},
+		},
+		"env": {
+			{none, none, none, wrapped, none, none, none},
+			{read, none, none, wrapped, none, none, none},
+		},
+	} {
+		for at, own := range []bool{false, true} {
+			for i, f := range follows {
+				runs, ok := command(append([]string{"/h/bin/" + name}, f...), own)
+				got := none
+				if ok {
+					got = ""
+					for _, r := range runs {
+						how := "read"
+						if r.wrapped {
+							how = "wrapped"
+						}
+						got += fmt.Sprintf("%s %v", how, r.args)
+					}
+				}
+				if got != want[at][i] {
+					t.Errorf("%s %q, install's name %v: %q, want %q", name, f, own, got, want[at][i])
+				}
+			}
+		}
+	}
+
+	for _, argv := range [][]string{
+		{"/h/bin/rig-relay-env", "/opt/bin/rig-relay", "run", "--repo", "/src/a", "--server", "https://hq.example"},
+		{"/h/bin/rig-relay-start.sh", "--verbose", "run", "--repo", "/src/a"},
+	} {
+		for _, goos := range platforms {
+			b := newBox(t, goos)
+			b.put(t, svc{name: "my-job", argv: argv})
+			m := &manager{can: true}
+			if old := b.look(t, m); len(old) != 1 || old[0].Standing != CanRun || len(m.asked) != 1 {
+				t.Errorf("%s %q: %+v, asked %q", goos, argv, old, m.asked)
+			}
+		}
 	}
 }

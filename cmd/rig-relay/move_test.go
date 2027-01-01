@@ -1200,3 +1200,23 @@ func TestMoveUninstallOfAGoneFolderIsByTheGitDirectoryOfItsRecords(t *testing.T)
 		})
 	}
 }
+
+// A wrapper named like a release file runs the relay it is given (f-z5w5).
+func TestMoveAWrapperNamedLikeARelayIsAskedAbout(t *testing.T) {
+	e := added(t)
+	name := "my-job.service"
+	e.oldFile(name, []string{"/h/bin/rig-relay-env", "/opt/bin/rig-relay", "run", "--repo", e.repo, "--server", e.server})
+	e.mark(name + ".on")
+	deletes := len(e.deletes())
+	for cmd, f := range map[string]func() (int, string, string){
+		"install":   func() (int, string, string) { return e.add(e.repo) },
+		"uninstall": func() (int, string, string) { return e.cli("uninstall", "--repo", e.repo) },
+	} {
+		if code, out, errOut := f(); code != 1 || !strings.Contains(out+errOut, name) {
+			t.Errorf("%s: exit %d %s %s", cmd, code, out, errOut)
+		}
+	}
+	if got := len(e.deletes()); got != deletes {
+		t.Errorf("a login ended: %d deletes, want %d", got, deletes)
+	}
+}
