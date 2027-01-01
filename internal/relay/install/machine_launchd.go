@@ -3,11 +3,9 @@ package install
 import (
 	"context"
 	"encoding/xml"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 )
 
@@ -98,55 +96,6 @@ func (launchd) DisableService(ctx context.Context, label string, _ Env) error {
 	return bootout(ctx, label)
 }
 
-func (launchd) StartService(ctx context.Context, label string, env Env) error {
-	target := launchdDomain() + "/" + label
-	if err := launchctl(ctx, "enable", target); err != nil {
-		return err
-	}
-	err := launchctl(ctx, "print", target)
-	if err == nil {
-		if err := launchctl(ctx, "kickstart", target); err != nil {
-			return err
-		}
-		return checkNotDisabled(ctx, label)
-	}
-	if !notLoaded(err) {
-		return err
-	}
-	h, err := home(env)
-	if err != nil {
-		return err
-	}
-	plist, err := agentFile(h, label)
-	if err != nil {
-		return err
-	}
-	return bootstrapAgent(ctx, label, plist)
-}
-
-// agentFile finds label's LaunchAgent file; a hand-made one may have any name.
-func agentFile(h, label string) (string, error) {
-	dir := filepath.Join(h, "Library", "LaunchAgents")
-	if p := filepath.Join(dir, label+".plist"); exists(p) {
-		return p, nil
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return "", err
-	}
-	want := regexp.MustCompile(`<key>Label</key>\s*<string>` + regexp.QuoteMeta(xmlEscape(label)) + `</string>`)
-	for _, e := range entries {
-		p := filepath.Join(dir, e.Name())
-		if filepath.Ext(p) != ".plist" {
-			continue
-		}
-		if data, err := os.ReadFile(p); err == nil && want.Match(data) {
-			return p, nil
-		}
-	}
-	return "", fmt.Errorf("no LaunchAgent file for %s in %s", label, dir)
-}
-
 func (l launchd) StopMachine(ctx context.Context, env Env) error {
 	return l.StopService(ctx, machineLabel, env)
 }
@@ -198,4 +147,25 @@ func (launchd) InstalledMachine(env Env) (MachineSpec, bool) {
 		return MachineSpec{}, false
 	}
 	return specFromArgs(doc.Args)
+}
+
+// AskOld: only a label that is not loaded and is disabled cannot run.
+func (launchd) AskOld(ctx context.Context, label string, _ []string, _ Env) (Asked, error) {
+	target := launchdDomain() + "/" + label
+	out := Asked{Stop: [][]string{{"launchctl", "disable", target}, {"launchctl", "bootout", target}}}
+	_, err := launchctlOutput(ctx, "print", target)
+	if err == nil {
+		out.CanRun = true
+		return out, nil
+	}
+	// With no domain nothing can be told of the label.
+	if !notLoaded(err) || strings.Contains(strings.ToLower(err.Error()), "could not find domain") {
+		return out, err
+	}
+	disabled, err := launchctlOutput(ctx, "print-disabled", launchdDomain())
+	if err != nil {
+		return out, err
+	}
+	out.CanRun = !labelDisabled(disabled, label)
+	return out, nil
 }

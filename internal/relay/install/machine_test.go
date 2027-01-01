@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -266,15 +267,6 @@ func TestMachineUnitNoHomeIsAnError(t *testing.T) {
 			t.Errorf("%T: removed", m)
 		}
 	}
-	// An agent file under the current folder is not the user's.
-	put(t, filepath.Join("Library", "LaunchAgents", "x.plist"), "x")
-	b = newMachineBox(t, `print\ *) echo 'Could not find service' >&2; [ -f "$UP" ] || exit 113;;
-bootstrap*) touch "$UP";;`)
-	t.Setenv("UP", filepath.Join(t.TempDir(), "up"))
-	b.env.Getenv = func(string) string { return "" }
-	if err := (launchd{}).StartService(ctx, "x", b.env); err == nil {
-		t.Errorf("start succeeded with no home")
-	}
 }
 
 func TestMachineUnitReinstallLaunchd(t *testing.T) {
@@ -396,9 +388,6 @@ func TestMachineUnitFailedStopAndDisableAreErrors(t *testing.T) {
 		if err := m.DisableMachine(ctx, b.env); err == nil {
 			t.Errorf("%T disable succeeded", m)
 		}
-		if err := m.StartService(ctx, "x", b.env); err == nil {
-			t.Errorf("%T start succeeded", m)
-		}
 	}
 	// Only disable fails: a later stop must not hide it.
 	b = newMachineBox(t, `disable*|*\ disable\ *) echo boom >&2; exit 1;;`)
@@ -418,100 +407,6 @@ func TestMachineUnitFailedStopAndDisableAreErrors(t *testing.T) {
 	if err := (launchd{}).DisableMachine(ctx, b.env); err == nil {
 		t.Errorf("failing bootout accepted")
 	}
-}
-
-func TestMachineUnitStartByName(t *testing.T) {
-	ctx := context.Background()
-	// A hand-made file need not be named after its label.
-	handMade := func(b machineBox) string {
-		p := filepath.Join(b.home, "Library", "LaunchAgents", "mine.plist")
-		put(t, p, "<dict>\n<key>Label</key>\n\t<string>com.me.relay</string>\n</dict>")
-		return p
-	}
-	t.Run("launchd not loaded", func(t *testing.T) {
-		up := filepath.Join(t.TempDir(), "up")
-		b := newMachineBox(t, fmt.Sprintf(`bootstrap*) touch %q;;
-print\ *) [ -f %q ] || { echo 'Could not find service' >&2; exit 113; };;`, up, up))
-		hand := handMade(b)
-		if err := (launchd{}).StartService(ctx, "com.me.relay", b.env); err != nil {
-			t.Fatal(err)
-		}
-		want := []string{"enable gui/501/com.me.relay", "print gui/501/com.me.relay", "bootstrap gui/501 " + hand,
-			"print gui/501/com.me.relay", "print-disabled gui/501"}
-		if got := b.calls(t); !reflect.DeepEqual(got, want) {
-			t.Errorf("calls %q want %q", got, want)
-		}
-	})
-	// launchctl can exit 0 for an agent macOS did not let start.
-	for name, body := range map[string]string{
-		"launchd not allowed": `print\ *) echo 'Could not find service' >&2; exit 113;;`,
-		"launchd disabled after bootstrap": `print\ *) echo 'Could not find service' >&2; [ -f "$UP" ] || exit 113;;
-bootstrap*) touch "$UP";;
-print-disabled*) echo '"com.me.relay" => disabled';;`,
-		"launchd loaded but disabled": `print-disabled*) echo '"com.me.relay" => disabled';;`,
-		"launchd enable fails":        `enable*) exit 1;;`,
-		"launchd kickstart fails":     `kickstart*) exit 1;;`,
-		"launchd print fails": `print\ *) [ -f "$UP" ] || { echo boom >&2; exit 1; };;
-bootstrap*) touch "$UP";;`,
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Setenv("UP", filepath.Join(t.TempDir(), "up"))
-			b := newMachineBox(t, body)
-			handMade(b)
-			if err := (launchd{}).StartService(ctx, "com.me.relay", b.env); err == nil {
-				t.Errorf("start succeeded after %q", b.calls(t))
-			}
-		})
-	}
-	t.Run("launchd no file", func(t *testing.T) {
-		b := newMachineBox(t, `print\ *) echo 'Could not find service' >&2; [ -f "$UP" ] || exit 113;;
-bootstrap*) touch "$UP";;`)
-		t.Setenv("UP", filepath.Join(t.TempDir(), "up"))
-		handMade(b)
-		// launchd loads .plist files only; a backup beside them is not one.
-		put(t, filepath.Join(b.home, "Library", "LaunchAgents", "old.plist.bak"), "<key>Label</key><string>com.me.absent</string>")
-		if err := (launchd{}).StartService(ctx, "com.me.absent", b.env); err == nil {
-			t.Errorf("start succeeded after %q", b.calls(t))
-		}
-	})
-	// A binary plist has no Label text to match, so the name has to do.
-	t.Run("launchd named after label", func(t *testing.T) {
-		up := filepath.Join(t.TempDir(), "up")
-		b := newMachineBox(t, fmt.Sprintf(`bootstrap*) touch %q;;
-print\ *) [ -f %q ] || { echo 'Could not find service' >&2; exit 113; };;`, up, up))
-		put(t, filepath.Join(b.home, "Library", "LaunchAgents", "com.me.bin.plist"), "bplist00")
-		if err := (launchd{}).StartService(ctx, "com.me.bin", b.env); err != nil {
-			t.Fatal(err)
-		}
-	})
-	t.Run("launchd loaded", func(t *testing.T) {
-		b := newMachineBox(t, "")
-		if err := (launchd{}).StartService(ctx, "com.me.relay", b.env); err != nil {
-			t.Fatal(err)
-		}
-		want := []string{"enable gui/501/com.me.relay", "print gui/501/com.me.relay", "kickstart gui/501/com.me.relay", "print-disabled gui/501"}
-		if got := b.calls(t); !reflect.DeepEqual(got, want) {
-			t.Errorf("calls %q want %q", got, want)
-		}
-	})
-	for _, fail := range []string{"daemon-reload", "enable", "start"} {
-		t.Run("systemd "+fail+" fails", func(t *testing.T) {
-			b := newMachineBox(t, "*"+fail+"*) exit 1;;")
-			if err := (systemd{}).StartService(ctx, "mine.service", b.env); err == nil {
-				t.Errorf("start succeeded after %q", b.calls(t))
-			}
-		})
-	}
-	t.Run("systemd", func(t *testing.T) {
-		b := newMachineBox(t, "")
-		if err := (systemd{}).StartService(ctx, "mine.service", b.env); err != nil {
-			t.Fatal(err)
-		}
-		want := []string{"--user daemon-reload", "--user enable mine.service", "--user start mine.service"}
-		if got := b.calls(t); !reflect.DeepEqual(got, want) {
-			t.Errorf("calls %q want %q", got, want)
-		}
-	})
 }
 
 func TestMachineUnitStatus(t *testing.T) {
@@ -640,5 +535,158 @@ func TestMachineCmdInstalledServiceReadsBack(t *testing.T) { // f-4mtz
 		if got, ok := m.InstalledMachine(b.env); !ok || got.Rig != want.Rig || got.Interval != want.Interval {
 			t.Errorf("%T: read %+v %t, want %q %s", m, got, ok, want.Rig, want.Interval)
 		}
+	}
+}
+
+const oldLabel = "com.example.relay"
+
+// ask asks m about one old service.
+func ask(t *testing.T, m Machine, env Env, name string, timers ...string) (Asked, error) {
+	t.Helper()
+	return m.AskOld(context.Background(), name, timers, env)
+}
+
+// says is a fake shell case: print text and exit with code.
+func says(pattern, text string, code int) string {
+	return fmt.Sprintf("%s) printf '%%b\\n' %q; exit %d;;\n", pattern, text, code)
+}
+
+const (
+	printOld  = `"print gui/501/` + oldLabel + `"`
+	disabled  = `"print-disabled gui/501"`
+	noService = `Bad request.\nCould not find service in domain for user gui: 501`
+)
+
+func TestOldServiceRowsOnMacOS(t *testing.T) {
+	isOff := says(disabled, `"`+oldLabel+`" => disabled`, 0)
+	for _, c := range []struct {
+		name, body    string
+		canRun, fails bool
+	}{
+		{name: "1 loaded", body: says(printOld, "state = waiting", 0) + isOff, canRun: true},
+		{name: "2 not loaded, not disabled", body: says(printOld, noService, 113) + says(disabled, `"other" => disabled`, 0), canRun: true},
+		{name: "3 not loaded, disabled", body: says(printOld, noService, 113) + isOff},
+		{name: "3 not loaded, disabled, old wording", body: says(printOld, noService, 113) + says(disabled, `"`+oldLabel+`" => true`, 0)},
+		{name: "4 print fails", body: says(printOld, "Operation not permitted", 1) + isOff, fails: true},
+		{name: "4 no such domain", body: says(printOld, "Could not find domain for user gui: 501", 112) + isOff, fails: true},
+		{name: "4 print-disabled fails", body: says(printOld, noService, 113) + says(disabled, "Input/output error", 5), fails: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			b := newMachineBox(t, c.body)
+			got, err := ask(t, launchd{}, b.env, oldLabel)
+			if got.CanRun != c.canRun || (err != nil) != c.fails {
+				t.Fatalf("can run %v, error %v", got.CanRun, err)
+			}
+			want := [][]string{{"launchctl", "disable", "gui/501/" + oldLabel}, {"launchctl", "bootout", "gui/501/" + oldLabel}}
+			if !reflect.DeepEqual(got.Stop, want) {
+				t.Errorf("stop %q", got.Stop)
+			}
+		})
+	}
+}
+
+// shows is a fake case for `systemctl --user show` of unit.
+func shows(unit, active, file, triggeredBy string) string {
+	return says(`"--user show "*" `+unit+`"`, "ActiveState="+active+`\nUnitFileState=`+file+`\nTriggeredBy=`+triggeredBy, 0)
+}
+
+func TestOldServiceRowsOnLinux(t *testing.T) {
+	off := shows("a.service", "inactive", "disabled", "")
+	behind := shows("a.service", "inactive", "disabled", "a.timer b.path")
+	idle := shows("b.path", "inactive", "disabled", "")
+	for _, c := range []struct {
+		name, body    string
+		canRun, fails bool
+		stop          string
+	}{
+		{name: "5 active", body: shows("a.service", "active", "disabled", ""), canRun: true},
+		{name: "5 activating", body: shows("a.service", "activating", "", ""), canRun: true},
+		{name: "5 enabled", body: shows("a.service", "inactive", "enabled", ""), canRun: true},
+		{name: "5 enabled-runtime", body: shows("a.service", "failed", "enabled-runtime", ""), canRun: true,
+			stop: "systemctl --user disable --now a.service|systemctl --user disable --runtime a.service"},
+		{name: "6 a timer is active", body: behind + shows("a.timer", "active", "disabled", "") + idle, canRun: true,
+			stop: "systemctl --user disable --now a.timer b.path a.service"},
+		{name: "6 a path is enabled", body: behind + shows("a.timer", "inactive", "disabled", "") + shows("b.path", "inactive", "enabled", ""), canRun: true,
+			stop: "systemctl --user disable --now a.timer b.path a.service"},
+		{name: "7 none of these", body: off},
+		{name: "7 failed, its triggers off", body: shows("a.service", "failed", "static", "a.timer") + shows("a.timer", "inactive", "disabled", ""),
+			stop: "systemctl --user disable --now a.timer a.service"},
+		{name: "8 show fails", body: says(`"--user show "*`, "Failed to connect to bus", 1), fails: true},
+		{name: "8 show of a trigger fails", body: behind + shows("a.timer", "inactive", "disabled", "") + says(`"--user show "*" b.path"`, "Failed to connect to bus", 1), fails: true,
+			stop: "systemctl --user disable --now a.timer b.path a.service"},
+		{name: "8 show says no state", body: says(`"--user show "*`, "", 0), fails: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			b := newMachineBox(t, c.body)
+			got, err := ask(t, systemd{}, b.env, "a.service")
+			if got.CanRun != c.canRun || (err != nil) != c.fails {
+				t.Fatalf("can run %v, error %v", got.CanRun, err)
+			}
+			want := c.stop
+			if want == "" {
+				want = "systemctl --user disable --now a.service"
+			}
+			var lines []string
+			for _, argv := range got.Stop {
+				lines = append(lines, strings.Join(argv, " "))
+			}
+			if s := strings.Join(lines, "|"); s != want {
+				t.Errorf("stop %q, want %q", s, want)
+			}
+		})
+	}
+}
+
+// A timer that the file reader found is in the commands also when systemd
+// cannot be asked.
+func TestOldServiceStopNamesTheTimerThatWasRead(t *testing.T) {
+	b := newMachineBox(t, says(`"--user show "*`, "Failed to connect to bus", 1))
+	got, err := ask(t, systemd{}, b.env, "a.service", "a.timer")
+	want := [][]string{{"systemctl", "--user", "disable", "--now", "a.timer", "a.service"}}
+	if err == nil || !reflect.DeepEqual(got.Stop, want) {
+		t.Errorf("%q %v", got.Stop, err)
+	}
+}
+
+// AC3: the printed commands, run against a service manager that keeps what it
+// is told, lead to "cannot run".
+func TestOldServiceStopCommandsLeadToCannotRun(t *testing.T) {
+	off := t.TempDir()
+	marked := func(name string) string { return fmt.Sprintf("[ -e '%s/%s' ]", off, name) }
+	for _, m := range []struct {
+		goos string
+		m    Machine
+		body string
+		name string
+	}{
+		{"darwin", launchd{}, fmt.Sprintf(`"print gui/501/%[1]s") %[2]s && { echo 'Could not find service'; exit 113; };;
+"print-disabled gui/501") %[3]s && echo '"%[1]s" => disabled';;
+"disable gui/501/%[1]s") : > '%[4]s/disabled';;
+"bootout gui/501/%[1]s") : > '%[4]s/unloaded';;
+`, oldLabel, marked("unloaded"), marked("disabled"), off), oldLabel},
+		{"linux", systemd{}, fmt.Sprintf(`"--user show "*" a.service") if %[1]s; then echo ActiveState=inactive; else echo ActiveState=active; fi; echo TriggeredBy=a.timer;;
+"--user show "*" a.timer") if %[2]s; then echo ActiveState=inactive; echo UnitFileState=disabled; else echo ActiveState=active; echo UnitFileState=enabled; fi;;
+"--user disable --now "*) shift 3; for u; do : > '%[3]s'/$u; done;;
+`, marked("a.service"), marked("a.timer"), off), "a.service"},
+	} {
+		t.Run(m.goos, func(t *testing.T) {
+			b := newMachineBox(t, m.body)
+			before, err := ask(t, m.m, b.env, m.name)
+			if err != nil || !before.CanRun {
+				t.Fatalf("before: %+v %v", before, err)
+			}
+			for _, argv := range before.Stop {
+				program := argv[0]
+				if program == "launchctl" {
+					program = launchctlPath
+				}
+				// A printed command may fail, as bootout of what is not loaded.
+				_ = exec.Command(program, argv[1:]...).Run()
+			}
+			after, err := ask(t, m.m, b.env, m.name)
+			if err != nil || after.CanRun {
+				t.Errorf("after %q: %+v %v", before.Stop, after, err)
+			}
+		})
 	}
 }
