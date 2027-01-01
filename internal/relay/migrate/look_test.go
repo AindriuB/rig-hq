@@ -297,6 +297,9 @@ func TestOldServiceRow12AFileReadInPart(t *testing.T) {
 		"a variable":                {"ExecStartPost=/bin/true $X\n", ""},
 		"a variable of a shell":     {"ExecStartPost=/bin/sh -c \"$$X\"\n", ""},
 		"a drop-in":                 {"", "[Service]\nExecStart=" + command + "\n"},
+		"a backtick of a shell":     {"ExecStartPost=/bin/sh -c \"`x`\"\n", ""},
+		"a specifier":               {"ExecStartPost=/bin/true %h\n", ""},
+		"an environment file":       {"EnvironmentFile=/h/env\nExecStartPost=/bin/true $X\n", ""},
 	}
 	for name, o := range others {
 		text := "[Service]\n" + o.named + o.lines
@@ -344,6 +347,29 @@ func TestOldServiceRow12AFileReadInPart(t *testing.T) {
 		cases["f-2rkh a "+name] = file{"linux", name, "[Service]\nExecStart=/opt/bin/rig-relay \\\n run --repo /src/a --server s\n", "", "asked"}
 		cases["f-2rkh b "+name] = file{"linux", name, "[Service]\nExecStart=/opt/bin/rig-relay $ARGS\nEnvironment=\"ARGS=run --repo /src/a\"\n", "", "asked"}
 		cases["f-9mw3 "+name] = file{"linux", name, "[Service]\nExecStart=" + script + " \\\n " + command + "\n", "", "asked"}
+	}
+
+	for name, text := range map[string]string{
+		"a backtick": "`command -v rig-relay` run --repo /src/a --server https://s.example",
+		"a pattern":  "/opt/bin/rig-rel?y run --repo /src/a # rig-relay",
+		"a brace":    "/opt/bin/{rig-relay,x} run --repo /src/a",
+		"an escape":  `/opt/bin/rig\-relay run --repo /src/a # rig-relay`,
+	} {
+		cases["f-dj2e mac "+name] = file{"darwin", "x", macPlist("x", sh(text), ""), "", "asked"}
+		quoted := strings.ReplaceAll(text, `\`, `\\`)
+		cases["f-dj2e linux "+name] = file{"linux", "x", "[Service]\nExecStart=/bin/sh -c \"" + quoted + "\"\n", "", "asked"}
+	}
+	cases["f-dj2e a specifier as the program"] = file{"linux", "rig-relay", "[Service]\nExecStart=/opt/bin/%N run --repo /src/a\n", "", "asked"}
+
+	// Nothing here changes what a command runs.
+	for name, line := range map[string]string{
+		"a percent sign":      "ExecStart=/bin/date +%%s\n",
+		"no command":          "Description=`x` %h rig-r?l run\n",
+		"no shell":            "ExecStart=/bin/echo `x` rig-r?l run\n",
+		"a pattern argument":  "ExecStart=/bin/sh -c \"ls *.log; [ -d /h ]\"\n",
+		"an environment file": "EnvironmentFile=/h/env\nExecStart=/bin/true\n",
+	} {
+		cases["linux whole, "+name] = file{"linux", "x", "[Service]\n# rig-relay\nNice=1\n" + line, "", "mentions"}
 	}
 
 	for name, c := range cases {

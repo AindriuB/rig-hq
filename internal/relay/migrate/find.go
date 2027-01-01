@@ -47,6 +47,8 @@ type entry struct {
 	// hides is set where something is not read: the file, a line, a variable in
 	// a command or a drop-in.
 	hides bool
+	// specifier is set where a command of a unit has a "%" that systemd expands.
+	specifier bool
 	// shared is set when another file has this one's label. The file may be
 	// plain, so it is still resolved.
 	shared bool
@@ -111,7 +113,7 @@ func describe(ctx context.Context, goos string, env install.Env, e entry) (Servi
 	}
 	// Row 12: a file that names rig-relay, gave no relay command and was not
 	// read whole is asked about, whatever else was found in it.
-	unreadPart := e.hides || slices.ContainsFunc(e.argvs, shellVariable)
+	unreadPart := e.hides || e.specifier || slices.ContainsFunc(e.argvs, shellExpands)
 	named := e.inText || strings.Contains(filepath.Base(e.file), binary)
 	s.Unread = len(runs) == 0 && unreadPart && named && !oneService(goos, e.name)
 	// Look does not name the one service's file, or one that names rig-relay

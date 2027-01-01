@@ -85,13 +85,26 @@ func interpreterScript(argv []string) bool {
 	return false
 }
 
-// shellVariable reports a variable in a text that a shell runs: what it stands
-// for is not read.
-func shellVariable(argv []string) bool {
+// shellExpands reports where a text that a shell runs may not be what is run: it
+// has a variable or a command substitution, or a program name that is a pattern
+// or has an escape.
+func shellExpands(argv []string) bool {
 	shell := func(w string) bool { return slices.Contains(shells, filepath.Base(w)) }
 	for i, w := range argv {
-		if strings.Contains(w, "$") && isText(argv[:i]) && slices.ContainsFunc(argv[:i], shell) {
+		if !isText(argv[:i]) || !slices.ContainsFunc(argv[:i], shell) {
+			continue
+		}
+		if strings.ContainsAny(w, "$`") {
 			return true
+		}
+		for _, words := range segments(w) {
+			for j := 0; j+1 < len(words); j++ {
+				// "[" and "{" alone are a command and a group.
+				base := filepath.Base(words[j])
+				if words[j+1] == "run" && len(base) > 1 && strings.ContainsAny(base, `*?[{\`) {
+					return true
+				}
+			}
 		}
 	}
 	return false

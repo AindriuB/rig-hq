@@ -415,6 +415,7 @@ func serviceEntry(u []setting, e *entry) {
 			} else {
 				w = strings.ReplaceAll(w, "$$", "$")
 			}
+			e.specifier = e.specifier || strings.Contains(strings.ReplaceAll(w, "%%", ""), "%")
 			argv = append(argv, strings.ReplaceAll(w, "%%", "%"))
 		}
 		commands = append(commands, argv)
