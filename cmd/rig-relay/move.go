@@ -98,10 +98,10 @@ func (in *installer) listStopped(ctx context.Context) {
 	mf, _ := machine.Load(in.machine)
 	for _, o := range in.stopped {
 		describeOld(in.text, "old relay, stopped", o)
-		for _, p := range o.Pairs {
+		for i, p := range o.Pairs {
 			if p.Repo != "" && !covered(ctx, mf, p) {
-				fmt.Fprintf(in.text, "  add it: %s\n", installCommand(in.cfgPath, o, p.Repo, p.Server,
-					p == migrate.Pair{Repo: o.Repo, Server: o.Server}))
+				fmt.Fprintf(in.text, "  add it: %s\n", installCommand(in.cfgPath, p.Repo, p.Server, o.Kept[i]))
+				describeLost(in.text, in.cfgPath, o.Kept[i])
 			}
 		}
 		if len(o.NotKept) > 0 {
@@ -131,32 +131,32 @@ func covered(ctx context.Context, mf machine.File, p migrate.Pair) bool {
 	return err == nil && d.Allowed
 }
 
-// installCommand is the install --repo of repo with what o had for the pair.
-// first says that the pair is of the service's first command, the only one that
-// is read for more than repo and server.
-func installCommand(cfgPath string, o migrate.Old, repo, server string, first bool) string {
-	var env string
-	var store machine.Store
-	if first {
-		store = o.Store
-		// A label from the host name is the default again.
-		if s := o.EnvironmentSource; s == "flag" || s == "env" || s == "config" {
-			env = o.Environment
-		}
-	}
+// installCommand is the install --repo of repo with what its command had.
+func installCommand(cfgPath, repo, server string, k migrate.Kept) string {
 	var cmd string
 	if server != "" {
-		cmd = multi.InstallCommand(cfgPath, repo, server, env, store)
+		cmd = multi.InstallCommand(cfgPath, repo, server, k.Environment, k.Store)
 	} else {
-		cmd = "rig-relay install --repo " + shellQuote(repo) + multi.StoreFlags(cfgPath, store) + multi.EnvironmentFlag(env)
+		cmd = "rig-relay install --repo " + shellQuote(repo) + multi.StoreFlags(cfgPath, k.Store) + multi.EnvironmentFlag(k.Environment)
 	}
-	if first && o.Remote != "" {
-		cmd += " --remote " + shellQuote(o.Remote)
+	if k.Remote != "" {
+		cmd += " --remote " + shellQuote(k.Remote)
 	}
-	if first && o.ReviewHeads {
+	if k.ReviewHeads {
 		cmd += " --review-heads"
 	}
 	return cmd + multi.ConfigFlag(cfgPath)
+}
+
+// describeLost names what the command of installCommand does not give.
+func describeLost(w io.Writer, cfgPath string, k migrate.Kept) {
+	lost := slices.Clone(k.Lost)
+	if k.Config != "" && !sameDir(k.Config, cfgPath) {
+		lost = append(lost, "what its --config file sets")
+	}
+	if len(lost) > 0 {
+		fmt.Fprintf(w, "  not kept: %s\n", strings.Join(lost, ", "))
+	}
 }
 
 // sends says whether o sends the folder, whose git directory is gitDir, "" when
@@ -250,19 +250,19 @@ func oldStatus(ctx context.Context, svc install.Machine, env install.Env, runnin
 	delivers := true
 	// All that is said of the repo comes from its own pairs. A service in
 	// running has one.
-	var from migrate.Old
 	var pair migrate.Pair
+	var had migrate.Kept
 	for _, o := range running {
 		describeOld(text, "an old relay still sends this repo", o)
 		for _, c := range o.Stop {
 			next = append(next, commandLine(c))
 		}
-		for _, p := range o.Pairs {
+		for i, p := range o.Pairs {
 			if is, _ := pairSends(ctx, p, gitDir, repo); is != liveYes {
 				continue
 			}
 			if pair.Server == "" {
-				from, pair = o, p
+				pair, had = p, o.Kept[i]
 			}
 			ps := state.NewReader(gitDir, p.Server)
 			ack, acked := ps.LastAck()
@@ -273,8 +273,8 @@ func oldStatus(ctx context.Context, svc install.Machine, env install.Env, runnin
 			}
 		}
 	}
-	next = append(next, installCommand(cfgPath, from, repo, pair.Server,
-		pair == migrate.Pair{Repo: from.Repo, Server: from.Server}))
+	next = append(next, installCommand(cfgPath, repo, pair.Server, had))
+	describeLost(text, cfgPath, had)
 	r := onboard.Report{State: onboard.StateReady, Server: pair.Server, Credential: onboard.Credential{State: "unknown"}, NextAction: next}
 	code := onboard.ExitOK
 	if !delivers {

@@ -749,3 +749,72 @@ func TestMoveAnIncompleteListCannotBeTold(t *testing.T) {
 		t.Errorf("stopped: %d %s %s", code, out, errOut)
 	}
 }
+
+// oddUnit is a stopped service whose file is not as install writes it.
+func (e oldBox) oddUnit(argv []string) {
+	e.t.Helper()
+	file := e.oldFile("rig-relay-0123456789ab.service", argv)
+	b, err := os.ReadFile(file)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	e.write(file, strings.Replace(string(b), "[Service]\n", "[Service]\nNice=10\n", 1))
+}
+
+// f-1mb1: the command for a file that is not plain keeps what is written out.
+func TestMoveShownInstallCommandOfAnOddFileKeepsWhatIsWritten(t *testing.T) {
+	e := newOldBox(t)
+	e.login()
+	// A repo written out in such a file has no $ in its path.
+	canon, _ := install.AbsRepo(e.newRepo(t.TempDir(), "One"))
+	store, _ := filepath.EvalSymlinks(e.store)
+	e.oddUnit([]string{"/opt/bin/rig-relay", "run", "--repo", canon, "--server", e.server, "--store", "file",
+		"--store-file", store, "--remote", "upstream", "--environment", "lab 1", "--review-heads"})
+	_, out, errOut := e.add(e.newRepo(t.TempDir(), "Other"))
+	shown := printed(out, "add it: ")
+	if len(shown) != 1 {
+		t.Fatalf("shown %q %s %s", shown, out, errOut)
+	}
+	w := shWords(t, shown[0])
+	for flag, want := range map[string]string{"--repo": canon, "--server": e.server, "--store": "file",
+		"--store-file": store, "--remote": "upstream", "--environment": "lab 1"} {
+		if i := slices.Index(w, flag); i < 0 || w[i+1] != want {
+			t.Errorf("%s is not %q in %q", flag, want, w)
+		}
+	}
+	if !slices.Contains(w, "--review-heads") {
+		t.Errorf("%q", w)
+	}
+}
+
+// f-1mb1: each command of a file gets its own values, and what cannot be given
+// is named.
+func TestMoveShownInstallCommandTakesOnlyItsOwnValues(t *testing.T) {
+	e := newOldBox(t)
+	e.login()
+	two, three := e.newRepo(t.TempDir(), "Two"), e.newRepo(t.TempDir(), "Three")
+	run := "/opt/bin/rig-relay run --server " + e.server + " --repo "
+	e.oldFile("rig-relay-0123456789ab.service", []string{"/bin/sh", "-c",
+		run + "'" + two + "' --remote first --environment one --review-heads & " +
+			run + "'" + three + "' --remote \"$R\" --environment two --store file --store-file rel --interval 7s"})
+	_, out, errOut := e.add(e.repo)
+	got := map[string][]string{}
+	for _, c := range printed(out, "add it: ") {
+		w := shWords(t, c)
+		got[w[slices.Index(w, "--repo")+1]] = w
+	}
+	a, b := strings.Join(got[two], " "), strings.Join(got[three], " ")
+	if !strings.Contains(a, "--environment one --remote first --review-heads") {
+		t.Errorf("two: %q %s %s", a, out, errOut)
+	}
+	if !strings.Contains(b, "--environment two") || strings.Contains(b, "--remote") ||
+		strings.Contains(b, "--store") || strings.Contains(b, "--review-heads") {
+		t.Errorf("three: %q", b)
+	}
+	lost := strings.Join(printed(out, "not kept: "), "\n")
+	for _, want := range []string{"--remote", "--store", "--store-file", "--interval"} {
+		if !strings.Contains(lost, want) {
+			t.Errorf("%s is not named as not kept:\n%s", want, out)
+		}
+	}
+}

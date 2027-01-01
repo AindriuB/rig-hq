@@ -24,6 +24,9 @@ const (
 // Old is an old service and how it stands.
 type Old struct {
 	Service
+	// Kept[i] is what the command of Pairs[i] had that install can be given
+	// again.
+	Kept     []Kept
 	Standing Standing
 	// Err says why it cannot be told.
 	Err error
@@ -39,13 +42,13 @@ type Manager interface {
 // Look reads the old services of goos and asks m about each that runs a relay,
 // by its own label or unit. It fails when the service files cannot be read.
 func Look(ctx context.Context, goos string, env install.Env, m Manager) ([]Old, error) {
-	services, err := Find(ctx, goos, env, nil)
+	services, kept, err := find(ctx, goos, env, nil)
 	if err != nil {
 		return nil, err
 	}
 	var out []Old
-	for _, s := range services {
-		o := Old{Service: s, Standing: Mentions}
+	for i, s := range services {
+		o := Old{Service: s, Kept: kept[i], Standing: Mentions}
 		switch {
 		case s.Mention:
 		case s.Name == "":

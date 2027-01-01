@@ -50,6 +50,19 @@ type Service struct {
 // Understood reports whether the service is one as install writes it.
 func (s Service) Understood() bool { return len(s.Problems) == 0 }
 
+// Kept holds the settings of one command that are known for sure. A "" or
+// false one was not there, or is named in Lost.
+type Kept struct {
+	Store               machine.Store
+	Remote, Environment string
+	// Config is the --config written out in a command that is not read in full;
+	// the file is not opened.
+	Config      string
+	ReviewHeads bool
+	// Lost names what the command had, or may have had, that cannot be given.
+	Lost []string
+}
+
 // Pair is a repo and the server it is sent to. In a service left alone either
 // may be "", when that half was not read.
 type Pair struct{ Repo, Server string }
