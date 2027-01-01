@@ -463,3 +463,29 @@ func TestMachineCmdCloneInstallReplacesOnlyItsOwnToken(t *testing.T) { // point 
 		t.Fatalf("status: %d %s %s", code, out, errOut)
 	}
 }
+
+// Only an own record that names the login itself is exempt from point 1.
+func TestMachineCmdCloneInstallHeldByAnotherOwnAccount(t *testing.T) { // point 4
+	for name, own := range map[string]func(server string) string{
+		"the developer login":   func(server string) string { return server },
+		"another clone's login": func(server string) string { return "svc:other@" + server },
+	} {
+		t.Run(name, func(t *testing.T) {
+			e, x, account := installedClone(t)
+			e.editMachine(func(f *machine.File) {
+				gone := f.Repos[0]
+				gone.CommonDir = filepath.Join(e.real(t.TempDir()), "gone", ".git")
+				f.Repos[0].Account = own(e.server)
+				f.Repos = append(f.Repos, gone)
+			})
+			asked := e.asked()
+			if code, out, errOut := e.add(x); code != 7 || e.asked() != asked || !e.hasK(account) {
+				t.Errorf("install: exit %d, %d requests: %s %s", code, e.asked()-asked, out, errOut)
+			}
+			asked = e.asked()
+			if code, out, errOut := e.statusOf(x); code != 7 || e.asked() != asked || !e.hasK(account) {
+				t.Errorf("status: exit %d, %d requests: %s %s", code, e.asked()-asked, out, errOut)
+			}
+		})
+	}
+}

@@ -203,7 +203,7 @@ func statusCmd(ctx context.Context, args []string, getenv func(string) string, s
 			return fail("%v", v.Err)
 		}
 		// A join would write into the entry that another folder's record names.
-		if rec.Account == "" {
+		if rec.Account != svcAccount(cfg.Server, v.ID) {
 			v = heldByName(mf, gitDir, cfg.Server, v)
 		}
 		if v.Standing == state.Held {

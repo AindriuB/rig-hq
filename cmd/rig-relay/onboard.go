@@ -1082,9 +1082,9 @@ func (in *installer) addRepo(ctx context.Context, common string, fl repoFlags) i
 		return heldReport(f, deniedReason(mf, d, in.machine), nil, in.asJSON, in.stdout)
 	}
 
-	// With no entry of its own yet, the join would write into the one that
-	// another folder's record names.
-	if prior.Account == "" {
+	// Unless its own record names its login, the join would write into the one
+	// that another folder's record names.
+	if prior.Account != svcAccount(server, v.ID) {
 		v = heldByName(mf, common, server, v)
 	}
 	if v.Standing == state.Held {
