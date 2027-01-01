@@ -863,3 +863,32 @@ func TestServeCloneNewIDRefusesOrDoesNothing(t *testing.T) { // AC2
 		}
 	})
 }
+
+// A server with no record of the original gets one only if its rules allow the
+// repo.
+func TestServeCloneNewIDAddsNoServerWhoseRulesDoNotAllowTheRepo(t *testing.T) {
+	for name, offAtOne := range map[string]bool{"on": false, "off at one": true} {
+		t.Run(name, func(t *testing.T) {
+			var third, fourth *hq
+			h, _, other, _, moved := movedApp(t, func(h *harness, _, other *hq, app *testRepo) {
+				h.setRecords(app.commonDir, func(r *machine.Repo) {
+					r.Remote, r.On = "upstream", !offAtOne || r.Server != other.url()
+				})
+				third, fourth = newHQ(h.t), newHQ(h.t)
+				h.allow("github.com/elsewhere/*", third, "t1")
+				h.allow(rule, fourth, "t1")
+			})
+			must(t, h.newID(moved))
+			r := h.records(moved.commonDir)
+			if _, has := r[third.url()]; has {
+				t.Errorf("a record for a server whose rules do not allow the repo: %+v", r)
+			}
+			if rec, has := r[fourth.url()]; !has || rec.On == offAtOne {
+				t.Errorf("no record as carried for a server that allows the repo: %+v", r)
+			}
+			if _, has := r[other.url()]; !has {
+				t.Errorf("records %+v", r)
+			}
+		})
+	}
+}

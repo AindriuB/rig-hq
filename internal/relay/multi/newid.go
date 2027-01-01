@@ -173,7 +173,7 @@ type carried struct {
 	on     []string                // servers that get a record for the remote
 }
 
-func carry(ctx context.Context, f machine.File, saved relayconf.Saved, p state.Places, common, id, holder string) carried {
+func carry(ctx context.Context, f machine.File, saved relayconf.Saved, p state.Places, common, id, holder string, remotes []machine.Remote) (carried, error) {
 	c := carried{off: map[string]machine.Repo{}}
 	old := map[string]machine.Repo{} // the last record of each server counts
 	for _, r := range f.Repos {
@@ -202,10 +202,21 @@ func carry(ctx context.Context, f machine.File, saved relayconf.Saved, p state.P
 		if len(c.off) > 0 && !offHere {
 			c.on = slices.DeleteFunc(servers, func(s string) bool { return !old[s].On })
 		}
-		return c
+		return c, nil
 	}
+	// A server with no record of the original counts only if its rules allow
+	// the repo.
+	rules := f
+	rules.Repos = slices.DeleteFunc(slices.Clone(f.Repos), func(r machine.Repo) bool { return state.SameDir(r.CommonDir, common) })
 	for _, r := range f.Rules {
-		if r.Action == machine.ActionAllow && !slices.Contains(servers, r.Server) {
+		if r.Action != machine.ActionAllow || slices.Contains(servers, r.Server) {
+			continue
+		}
+		d, err := rules.Decide(common, r.Server, remotes)
+		if err != nil {
+			return c, err
+		}
+		if d.Allowed {
 			servers = append(servers, r.Server)
 		}
 	}
@@ -216,12 +227,12 @@ func carry(ctx context.Context, f machine.File, saved relayconf.Saved, p state.P
 				c.off[s] = old[s]
 			}
 		}
-		return c
+		return c, nil
 	}
 	if !offHere {
 		c.on = servers
 	}
-	return c
+	return c, nil
 }
 
 // apply writes c into the records of common, which then name no login.
@@ -306,7 +317,14 @@ func NewID(ctx context.Context, machinePath, configPath, repo string) (NewIDResu
 	if sameDir(folder, common) {
 		folder = folderOf(common)
 	}
-	c := carry(ctx, f, saved, places, common, v.ID, holder)
+	found, err := source.Runner{Repo: repo}.Remotes(ctx)
+	if err != nil {
+		return none, err
+	}
+	c, err := carry(ctx, f, saved, places, common, v.ID, holder, machineRemotes(found))
+	if err != nil {
+		return none, err
+	}
 	step := 0
 	for _, write := range []func() error{
 		func() error {
