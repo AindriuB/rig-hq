@@ -144,6 +144,17 @@ func Rule(f Facts) Verdict {
 		return held(f.Named)
 	case fits != nil:
 		return held(fits.Common)
+	case !f.On:
+		// None fits: the id stays with one that is on, the first by path.
+		on := ""
+		for _, o := range f.Others {
+			if o.Claim == nil && o.ID == f.ID && o.On && (on == "" || o.Common < on) {
+				on = o.Common
+			}
+		}
+		if on != "" {
+			return held(on)
+		}
 	}
 	v.Write = mine
 	return v

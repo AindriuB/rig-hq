@@ -236,6 +236,59 @@ func TestClaimRow7Otherwise(t *testing.T) {
 	})
 }
 
+func TestClaimRow7TheOneThatIsOn(t *testing.T) {
+	const account = "https://hq.example" // an oidc server: no record names the id
+	for _, first := range []string{"off", "on"} {
+		t.Run("one is on, looked at first: "+first, func(t *testing.T) {
+			e := newClaimEnv(t)
+			off, on := e.folder("off", "c-one"), e.folder("on", "c-one")
+			e.record(on, account, true)
+			if first == "on" {
+				e.want(on, Owner, "", on)
+			}
+			e.want(off, Held, on, on)
+			e.want(on, Owner, "", on)
+		})
+		t.Run("another fits row 5, looked at first: "+first, func(t *testing.T) {
+			e := newClaimEnv(t)
+			off, on := e.folder("off", "c-one"), e.folder("on", "c-one")
+			e.record(off, account, true)
+			e.record(on, login, false)
+			if first == "on" {
+				e.want(on, Owner, "", on)
+			}
+			e.want(off, Held, on, on)
+			e.want(on, Owner, "", on)
+		})
+	}
+	t.Run("of several, the first by path", func(t *testing.T) {
+		e := newClaimEnv(t)
+		x, b, a := e.folder("x", "c-one"), e.folder("b", "c-one"), e.folder("a", "c-one")
+		e.record(b, account, true)
+		e.record(a, account, true)
+		e.want(x, Held, a, a)
+	})
+	for name, on := range map[string]bool{"both are on": true, "neither is on": false} {
+		for _, first := range []string{"x", "y"} {
+			t.Run(name+", looked at first: "+first, func(t *testing.T) {
+				e := newClaimEnv(t)
+				dirs := map[string]string{"x": e.folder("x", "c-one"), "y": e.folder("y", "c-one")}
+				e.record(dirs["x"], account, on)
+				e.record(dirs["y"], account, on)
+				mine, other := dirs[first], dirs[map[string]string{"x": "y", "y": "x"}[first]]
+				e.want(mine, Owner, "", mine)
+				e.want(other, Held, mine, mine)
+			})
+		}
+	}
+	t.Run("one that is gone holds nothing", func(t *testing.T) {
+		e := newClaimEnv(t)
+		x := e.folder("x", "c-one")
+		e.record(filepath.Join(e.root, "gone", ".git"), account, true)
+		e.want(x, Owner, "", x)
+	})
+}
+
 func TestClaimRow8Unfinished(t *testing.T) {
 	e := newClaimEnv(t)
 	x, y := e.folder("x", "c-new"), e.folder("y", "c-one")
@@ -284,6 +337,8 @@ func TestClaimRuleEveryCombination(t *testing.T) {
 		{{Common: there, ID: "c-one", Claim: &Claim{"c-one", there}}},
 		{{Common: there, ID: "c-one", Fits: true}},
 		{{Common: there, ID: "c-one", Fits: true, On: true}},
+		{{Common: there, ID: "c-one", On: true}},
+		{{Common: there, ID: "c-two", On: true}},
 	}
 	n := 0
 	for _, idErr := range errs {
@@ -314,7 +369,7 @@ func TestClaimRuleEveryCombination(t *testing.T) {
 			}
 		}
 	}
-	if n != 16*2*3*16*2*5 {
+	if n != 16*2*3*16*2*7 {
 		t.Fatalf("%d combinations", n)
 	}
 }
@@ -343,6 +398,19 @@ func checkVerdict(t *testing.T, f Facts, v Verdict) {
 	}
 	if f.Claim == nil && !f.Damaged && (v.Write == nil || v.Standing == Owner && v.Write.Path != f.Common) {
 		fail("no claim is written")
+	}
+	// Row 7 beside a folder that does not fit row 5: the one that is on.
+	if f.ID == "" || f.Claim != nil || f.Damaged || f.Fits || f.Named != "" ||
+		len(f.Others) != 1 || f.Others[0].Claim != nil || f.Others[0].Fits {
+		return
+	}
+	o := f.Others[0]
+	if !f.On && o.ID == f.ID && o.On {
+		if v.Standing != Held || v.Holder != o.Common || v.Write.Path != o.Common {
+			fail("the one that is on does not hold it")
+		}
+	} else if v.Standing != Owner {
+		fail("held by a folder that holds nothing")
 	}
 }
 
