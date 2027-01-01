@@ -455,6 +455,21 @@ func setRecord(f *machine.File, gitDir, server string, change func(*machine.Repo
 	change(&f.Repos[i])
 }
 
+// turnOn turns the pair on. An off record that names the folder by another path
+// goes, so that it holds the folder off no longer; a record with no login takes
+// its token entry.
+func turnOn(f *machine.File, gitDir, server string) {
+	account := ""
+	f.Repos = slices.DeleteFunc(f.Repos, func(r machine.Repo) bool {
+		alias := !r.On && r.Server == server && filepath.Clean(r.CommonDir) != gitDir && state.SameDir(r.CommonDir, gitDir)
+		if alias {
+			account = cmp.Or(tokenAccount(r), account)
+		}
+		return alias
+	})
+	setRecord(f, gitDir, server, func(r *machine.Repo) { r.On, r.Account = true, cmp.Or(r.Account, account) })
+}
+
 // oldTeam is the team an older relay saved for the clone. It had one server, so
 // the team counts only at the one that config.json names.
 func oldTeam(saved relayconf.Saved, cloneID, server string) string {
@@ -1446,7 +1461,7 @@ func (in *installer) addRepo(ctx context.Context, common string, fl repoFlags) i
 
 	// Step 5: turn the pair on, let go of it and have the service run.
 	err = machine.Update(in.machine, func(m *machine.File) error {
-		setRecord(m, common, server, func(r *machine.Repo) { r.On = true })
+		turnOn(m, common, server)
 		return nil
 	})
 	if err != nil {

@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -384,5 +385,81 @@ func TestMachineCmdCloneRunKeyAfterNewID(t *testing.T) { // AC7
 		if got != want {
 			t.Fatalf("serve sends %q, want %q", got, want)
 		}
+	}
+}
+
+// install turns on a repo that an off record holds by another path, and no
+// other folder or server.
+func TestMachineCmdCloneInstallTurnsOnARepoOffByAPath(t *testing.T) { // point 5
+	e, x, _ := installedClone(t)
+	if code, out, errOut := e.cli("uninstall", "--repo", x); code != 0 {
+		t.Fatalf("uninstall: %d %s %s", code, out, errOut)
+	}
+	away := filepath.Join(e.real(t.TempDir()), "gone", ".git")
+	const other = "https://other.example"
+	e.editMachine(func(f *machine.File) {
+		f.Repos = append(f.Repos,
+			machine.Repo{CommonDir: filepath.Join(x, ".git"), Server: other, Move: "moved"},
+			machine.Repo{CommonDir: away, Server: e.server, Move: "moved"})
+	})
+	y := e.mvTo(x)
+	if err := os.Symlink(y, x); err != nil {
+		t.Fatal(err)
+	}
+	e.repo = y
+	if code, out, errOut := e.add(y); code != 0 {
+		t.Fatalf("install: %d %s %s", code, out, errOut)
+	}
+	left := map[string]bool{} // off records, by git directory and server
+	for _, r := range e.machineFile().Repos {
+		if !r.On {
+			left[r.CommonDir+" "+r.Server] = true
+		}
+	}
+	for _, want := range []string{filepath.Join(x, ".git") + " " + other, away + " " + e.server} {
+		if !left[want] {
+			t.Errorf("no off record %s: %v", want, left)
+		}
+	}
+	if code, out, errOut := e.statusOf(y); code != 0 {
+		t.Errorf("status: %d %s %s", code, out, errOut)
+	}
+	for _, run := range []string{"serve", "serve again"} {
+		_ = os.Remove(filepath.Join(e.cfgDir, "status.json"))
+		stop := e.serve()
+		e.until(run+" delivers "+y, func() bool {
+			st, err := multi.ReadStatus(filepath.Join(e.cfgDir, "status.json"))
+			return err == nil && slices.ContainsFunc(st.Pairs, func(p multi.Pair) bool {
+				return p.Server == e.server && p.CommonDir == filepath.Join(y, ".git") && p.State == multi.Delivering
+			})
+		})
+		stop()
+	}
+}
+
+// A gone folder whose record names the same login does not stop the owner's
+// own install.
+func TestMachineCmdCloneInstallReplacesOnlyItsOwnToken(t *testing.T) { // point 4
+	e, x, account := installedClone(t)
+	gone := machine.Repo{CommonDir: filepath.Join(e.real(t.TempDir()), "gone", ".git"), Server: e.server,
+		Repo: orgRepo, Account: account, On: true, Move: "moved"}
+	e.editMachine(func(f *machine.File) { f.Repos = append(f.Repos, gone) })
+	old, err := e.cred(account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code, out, errOut := e.add(x); code != 0 {
+		t.Fatalf("install: %d %s %s", code, out, errOut)
+	}
+	now, err := e.cred(account)
+	if err != nil || now.ID == old.ID {
+		t.Fatalf("token %q then %q: %v", old.ID, now.ID, err)
+	}
+	if !slices.Contains(e.machineFile().Repos, gone) || e.record().Account != account {
+		t.Fatalf("records %+v", e.machineFile().Repos)
+	}
+	code, out, errOut := e.statusOf(x)
+	if r := report1(t, out); code != 0 || r.State == "not_installed" {
+		t.Fatalf("status: %d %s %s", code, out, errOut)
 	}
 }
