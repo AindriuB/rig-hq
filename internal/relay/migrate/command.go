@@ -26,13 +26,58 @@ func isRelay(program string) bool {
 	return base == binary || strings.HasPrefix(base, binary+"-")
 }
 
+// namePrefix begins every label and unit name that install gives.
+func namePrefix(goos string) string {
+	if goos == "darwin" {
+		return "io.github.aindriub.rig-relay."
+	}
+	return "rig-relay-"
+}
+
+// installID is what follows the prefix: install.ID of a repo, or the one
+// service's word.
+var installID = regexp.MustCompile(`^([0-9a-f]{12}|machine)$`)
+
 // installName reports a label or unit name that install gives.
 func installName(goos, name string) bool {
-	prefix := "rig-relay-"
-	if goos == "darwin" {
-		prefix = "io.github.aindriub.rig-relay."
+	rest, ok := strings.CutPrefix(name, namePrefix(goos))
+	if goos != "darwin" {
+		rest = strings.TrimSuffix(rest, ".service")
 	}
-	return strings.HasPrefix(name, prefix)
+	return ok && installID.MatchString(rest)
+}
+
+// another says that every command of e is another program's, so its file is
+// never named for the rig-relay in its path or name: a script that an
+// interpreter runs from a folder named rig-relay, or a program in a file that
+// only has the prefix of install's names.
+func another(goos string, e entry) bool {
+	unparsed := func(p string) bool { return strings.HasSuffix(p, "cannot be read or parsed") }
+	if len(e.argvs) == 0 || slices.ContainsFunc(e.problems, unparsed) {
+		return false
+	}
+	prefixed := strings.HasPrefix(e.name, namePrefix(goos)) && !installName(goos, e.name)
+	names := func(w string) bool { return strings.Contains(w, binary) }
+	for _, argv := range e.argvs {
+		if !interpreterScript(argv) && !(prefixed && len(argv) > 0 && !slices.ContainsFunc(argv, names)) {
+			return false
+		}
+	}
+	return true
+}
+
+// interpreterScript reports an interpreter that runs a script of a folder named
+// rig-relay.
+func interpreterScript(argv []string) bool {
+	if len(argv) == 0 || !slices.Contains(interpreters, filepath.Base(argv[0])) || isText(argv[:len(argv)-1]) {
+		return false
+	}
+	for _, w := range argv[1:] {
+		if !strings.HasPrefix(w, "-") {
+			return slices.Contains(strings.Split(filepath.Dir(w), "/"), binary) && !isRelay(w)
+		}
+	}
+	return false
 }
 
 // startsRelay says whether argv[0] is rig-relay. In a file with install's own
@@ -67,12 +112,17 @@ func command(argv []string, own bool) (runs []invocation, ok bool) {
 	}
 	add(argv)
 	// A program named like it, such as rig-relay.sh, that is given `run` counts too.
-	named := strings.HasPrefix(base, binary) && slices.Contains(argv[1:], "run")
+	program := strings.HasPrefix(base, binary) && slices.Contains(argv[1:], "run")
+	named := program
 	for i, w := range argv {
 		named = named || isText(argv[:i]) && strings.Contains(w, binary)
 		for _, words := range segments(w) {
 			add(words)
 		}
+	}
+	// Such a program runs a relay, though nothing of its command is read.
+	if program && len(runs) == 0 {
+		runs = []invocation{{wrapped: true}}
 	}
 	return runs, named || len(runs) > 0
 }
@@ -80,9 +130,16 @@ func command(argv []string, own bool) (runs []invocation, ok bool) {
 var (
 	shells       = []string{"sh", "bash", "zsh", "dash", "ksh", "ash", "csh", "tcsh", "fish"}
 	interpreters = []string{"python", "python3", "ruby", "perl", "node"}
-	// shellCode and otherCode are the options that are followed by a text.
+	// shellCode and otherCode are the options that are followed by a text. Each
+	// interpreter has its own: python -E, ruby -c, perl -c and node -c take none.
 	shellCode = regexp.MustCompile(`^-[A-Za-z]*c[A-Za-z]*$`)
-	otherCode = regexp.MustCompile(`^(-[A-Za-z]*[ceE]|--eval)$`)
+	otherCode = map[string]*regexp.Regexp{
+		"python":  regexp.MustCompile(`^-[A-Za-z]*c$`),
+		"python3": regexp.MustCompile(`^-[A-Za-z]*c$`),
+		"ruby":    regexp.MustCompile(`^-[A-Za-z]*e$`),
+		"perl":    regexp.MustCompile(`^-[A-Za-z]*[eE]$`),
+		"node":    regexp.MustCompile(`^(-[A-Za-z]*e|--eval)$`),
+	}
 	// redirect is dropped with its file, which is not run.
 	redirect = regexp.MustCompile(`[0-9&]*(>>?|<)(&[0-9-]|[ \t]*("[^"\n]*"|'[^'\n]*'|[^ \t\n;&|<>()"']+))`)
 )
@@ -94,7 +151,7 @@ func isText(before []string) bool {
 	for i := 0; i < n-1; i++ {
 		name := filepath.Base(before[i])
 		code := slices.Contains(shells, name) && shellCode.MatchString(before[n-1]) ||
-			slices.Contains(interpreters, name) && otherCode.MatchString(before[n-1])
+			otherCode[name] != nil && otherCode[name].MatchString(before[n-1])
 		// After a script's path the options are the script's own.
 		if code && !strings.ContainsAny(strings.Join(before[i+1:n-1], " "), "./") {
 			return true

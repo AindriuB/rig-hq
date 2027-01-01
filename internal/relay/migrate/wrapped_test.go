@@ -2,9 +2,7 @@ package migrate
 
 import (
 	"os"
-	"path/filepath"
 	"slices"
-	"strings"
 	"testing"
 )
 

@@ -1,7 +1,6 @@
 package migrate
 
 import (
-	"context"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -143,7 +142,9 @@ func roundTrip(t *testing.T, goos, bin string, every time.Duration) {
 		t.Fatalf("found %d of %d: %+v", len(found), len(all), found)
 	}
 	for _, s := range found {
-		if want := all[s.File].want; !reflect.DeepEqual(s, want) {
+		want := all[s.File].want
+		want.RepoUnread = want.Repo == ""
+		if !reflect.DeepEqual(s, want) {
 			t.Errorf("got  %#v\nwant %#v", s, want)
 		}
 	}

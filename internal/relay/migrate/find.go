@@ -95,7 +95,7 @@ func describe(ctx context.Context, goos string, env install.Env, e entry) (Servi
 		r, ok := command(argv, own)
 		runs, found = append(runs, r...), found || ok
 	}
-	if !found && (!e.unread || serves(e.argvs, own)) {
+	if !found && (!e.unread || serves(e.argvs, own) || another(goos, e)) {
 		return Service{}, false
 	}
 	first := invocation{wrapped: true}
@@ -133,6 +133,7 @@ func describe(ctx context.Context, goos string, env install.Env, e entry) (Servi
 	}
 
 	s.Partial = len(e.problems) > 0 || len(runs) == 0
+	s.Mention = len(runs) == 0
 	for i, r := range runs {
 		o := &s
 		if i > 0 {
@@ -145,6 +146,7 @@ func describe(ctx context.Context, goos string, env install.Env, e entry) (Servi
 			resolve(ctx, goos, env, f, o)
 		}
 		p := Pair{o.Repo, o.Server}
+		s.RepoUnread = s.RepoUnread || p.Repo == ""
 		s.Partial = s.Partial || r.wrapped || r.unseen || p.Repo == "" || p.Server == ""
 		if p != (Pair{}) && !slices.Contains(s.Pairs, p) {
 			s.Pairs = append(s.Pairs, p)
@@ -167,7 +169,7 @@ func serves(argvs [][]string, own bool) bool {
 // is not run as it stands. No file it names is opened.
 func writtenOut(f flags, s *Service) {
 	if repo := plain(f.value["repo"]); filepath.IsAbs(repo) {
-		s.Repo = filepath.Clean(repo)
+		s.Repo = absolute(repo)
 	}
 	s.Server, _ = relayconf.NormaliseServer(plain(f.value["server"]))
 }
@@ -177,7 +179,7 @@ func writtenOut(f flags, s *Service) {
 func resolve(ctx context.Context, goos string, env install.Env, f flags, s *Service) {
 	// run takes "." without --repo, which is no more absolute than none.
 	if repo := f.value["repo"]; filepath.IsAbs(repo) {
-		s.Repo = filepath.Clean(repo)
+		s.Repo = absolute(repo)
 	} else {
 		s.Problems = append(s.Problems, "--repo is not an absolute path")
 	}
@@ -260,13 +262,41 @@ func savedRemote(ctx context.Context, cfgPath, repo string) (string, error) {
 	return "origin", nil
 }
 
+// absolute is repo as the service's system reads it: ".." after a link is not
+// cleaned away. One that cannot be resolved stays as written.
+func absolute(repo string) string {
+	if r, err := install.Abs(repo); err == nil {
+		return r
+	}
+	return repo
+}
+
+// GitDir is the git folder of a repo that a service names; "" with no error
+// means that there is none there.
+func GitDir(ctx context.Context, repo string) (string, error) {
+	if _, err := os.Stat(repo); errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	dir, err := commonDir(ctx, repo)
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		// git 2.56 words a linked worktree whose main clone is gone differently.
+		msg := string(ee.Stderr)
+		if strings.Contains(msg, "not a git repository") || strings.Contains(msg, "gitfile does not point to a valid repository") {
+			return "", nil
+		}
+		return "", fmt.Errorf("git: %v: %s", err, strings.TrimSpace(msg))
+	}
+	return dir, err
+}
+
 // commonDir is the git folder of repo, as the service sees it: it runs without
 // the caller's GIT_ variables, which may point git at another repository.
 func commonDir(ctx context.Context, repo string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "git", "-C", repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
-	cmd.Env = slices.DeleteFunc(os.Environ(), func(v string) bool { return strings.HasPrefix(v, "GIT_") })
+	cmd.Env = append(slices.DeleteFunc(os.Environ(), func(v string) bool { return strings.HasPrefix(v, "GIT_") }), "LC_ALL=C")
 	cmd.WaitDelay = time.Second // a child may hold the output after the kill
 	out, err := cmd.Output()
 	return strings.TrimSpace(string(out)), err

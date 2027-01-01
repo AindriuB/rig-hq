@@ -40,6 +40,11 @@ type Service struct {
 	// it. A caller must not assume that false means nothing else on the machine
 	// sends for the repo.
 	Partial bool
+	// Mention means that no relay command was read: the file only names
+	// rig-relay.
+	Mention bool
+	// RepoUnread means that the repo of some command was not read.
+	RepoUnread bool
 }
 
 // Understood reports whether the service is one as install writes it.
