@@ -48,7 +48,7 @@ commands:
                          store a credential; --token reads one line from stdin
   logout [--server URL] [--config FILE] [--store keychain|file] [--store-file PATH]
                          delete the stored credential
-  install [--repo DIR] [--scan DIR] [--invite INVITE|-] [--remote NAME] [--team T] [--from-start] [--json]
+  install [--repo DIR] [--scan DIR] [--invite INVITE|-] [--remote NAME] [--team T] [--from-start] [--review-heads] [--json]
       [--interval D] [--rig PATH] [--server URL] [--config FILE] [--store keychain|file] [--store-file PATH]
                          set up the one service for this machine (a systemd user unit on Linux, a
                          LaunchAgent on macOS) and add the repo: sign in, allow it, register it with a team, sync it.

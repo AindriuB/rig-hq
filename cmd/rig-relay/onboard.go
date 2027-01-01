@@ -30,6 +30,7 @@ import (
 	"github.com/AindriuB/rig-hq/internal/relay/join"
 	"github.com/AindriuB/rig-hq/internal/relay/login"
 	"github.com/AindriuB/rig-hq/internal/relay/machine"
+	"github.com/AindriuB/rig-hq/internal/relay/migrate"
 	"github.com/AindriuB/rig-hq/internal/relay/multi"
 	"github.com/AindriuB/rig-hq/internal/relay/oidcdev"
 	"github.com/AindriuB/rig-hq/internal/relay/onboard"
@@ -638,7 +639,8 @@ type installer struct {
 	noServer       bool // no server is known: cfg.Server is a stand-in
 	// where is the flags that have a printed command act on the server, store and
 	// files of this run.
-	where string
+	where   string
+	stopped []migrate.Old // the old services that cannot run
 }
 
 func (in *installer) usageErr(format string, a ...any) int {
@@ -674,6 +676,7 @@ type repoFlags struct {
 	repo, invite, remote, team string
 	environment                string // pinned by a flag or variable
 	fromStart                  bool
+	reviewHeads                *bool  // nil keeps what the record has
 	again                      string // the flags not in installer.where, for a next step
 }
 
@@ -692,6 +695,7 @@ func installCmd(ctx context.Context, args []string, getenv func(string) string, 
 	remoteFlag := fs.String("remote", "", "git remote for the repo key")
 	teamFlag := fs.String("team", "", "team to register the repo with")
 	fromStart := fs.Bool("from-start", false, "send the whole feed again")
+	reviewHeads := fs.Bool("review-heads", false, "send the heads under review of this repo")
 	asJSON := fs.Bool("json", false, "print one JSON document")
 	if err := fs.Parse(args); err != nil {
 		return echoBuffered(stdout, stderr, &perr, 2, wantsJSON(args))
@@ -716,7 +720,7 @@ func installCmd(ctx context.Context, args []string, getenv func(string) string, 
 		invite = getenv("RIGHQ_RELAY_INVITE")
 	}
 	// With none of these, install sets up the service and adds no repo.
-	withRepo := set["repo"] || set["remote"] || set["team"] || set["from-start"] || invite != ""
+	withRepo := set["repo"] || set["remote"] || set["team"] || set["from-start"] || set["review-heads"] || invite != ""
 	plat, err := install.For(installGOOS)
 	if err != nil {
 		return in.fail("%v", err)
@@ -724,6 +728,10 @@ func installCmd(ctx context.Context, args []string, getenv func(string) string, 
 	var ok bool
 	if in.svc, ok = plat.(install.Machine); !ok {
 		return in.fail("install is not supported on %s", installGOOS)
+	}
+	// Before anything is read from the user, written, asked or sent.
+	if code, ok := in.oldRelays(ctx); !ok {
+		return code
 	}
 	var absRepo, common string
 	if withRepo {
@@ -784,6 +792,7 @@ func installCmd(ctx context.Context, args []string, getenv func(string) string, 
 	}
 	machineStore(&cfg, c, getenv, mf)
 	in.c, in.cfg = c, cfg
+	defer in.listStopped(ctx) // after the run, by the rules it leaves
 	if !in.noServer {
 		in.where = " --server " + shellQuote(cfg.Server)
 	}
@@ -850,11 +859,20 @@ func installCmd(ctx context.Context, args []string, getenv func(string) string, 
 			return
 		case "rig":
 			v = rigPath
+		case "review-heads":
+			// A switch takes no second word.
+			again += " --review-heads=" + v
+			return
 		}
 		again += " --" + f.Name + " " + shellQuote(v)
 	})
+	var heads *bool
+	if set["review-heads"] {
+		heads = reviewHeads
+	}
 	return in.addRepo(ctx, common, repoFlags{
-		repo: absRepo, invite: inviteCode, remote: *remoteFlag, team: *teamFlag,
+		reviewHeads: heads,
+		repo:        absRepo, invite: inviteCode, remote: *remoteFlag, team: *teamFlag,
 		environment: pinnedEnvironment(cfg), fromStart: *fromStart, again: again,
 	})
 }
@@ -1423,6 +1441,9 @@ func (in *installer) addRepo(ctx context.Context, common string, fl repoFlags) i
 		setRecord(m, common, server, func(r *machine.Repo) {
 			r.Repo, r.Path, r.Team, r.Remote, r.Environment, r.Move = repoKey, path, team, explicit, fl.environment, "moved"
 			r.Account = cmp.Or(account, r.Account)
+			if fl.reviewHeads != nil {
+				r.ReviewHeads = *fl.reviewHeads
+			}
 		})
 		return nil
 	})
@@ -1546,7 +1567,12 @@ func uninstallCmd(ctx context.Context, args []string, getenv func(string) string
 		}
 		return removeService(ctx, svc, c, env, stdout, stderr)
 	}
-	return uninstallRepo(ctx, c, *repo, getenv, stdout, stderr)
+	svc, ok := plat.(install.Machine)
+	if !ok {
+		fmt.Fprintf(stderr, "rig-relay: uninstall is not supported on %s\n", installGOOS)
+		return 1
+	}
+	return uninstallRepo(ctx, svc, c, *repo, getenv, stdout, stderr)
 }
 
 // removeService stops and removes the one service and says what stays.
@@ -1591,7 +1617,6 @@ func removeService(ctx context.Context, svc install.Machine, c common, env insta
 	for _, dir := range slices.Compact(cursors) {
 		fmt.Fprintf(stdout, "kept: cursors: %s\n", dir)
 	}
-	fmt.Fprintf(stdout, "kept: backups: %s\n", filepath.Join(filepath.Dir(mpath), "backup"))
 	return 0
 }
 
@@ -1698,7 +1723,7 @@ func fateOf(ours, savedServer, wEntryHolds bool, home entryState, homeLive, hold
 }
 
 // uninstallRepo turns the repo off for its servers and revokes its tokens.
-func uninstallRepo(ctx context.Context, c common, repo string, getenv func(string) string, stdout, stderr io.Writer) int {
+func uninstallRepo(ctx context.Context, svc install.Machine, c common, repo string, getenv func(string) string, stdout, stderr io.Writer) int {
 	absRepo, err := install.AbsRepo(repo)
 	if err != nil {
 		fmt.Fprintf(stderr, "rig-relay: uninstall: --repo: %v; nothing was changed\n", err)
@@ -1748,6 +1773,23 @@ func uninstallRepo(ctx context.Context, c common, repo string, getenv func(strin
 	}
 	absRepo, unsure := asRecorded(absRepo, mf, saved)
 	given = absRepo
+	// While an old relay may still send the repo nothing is turned off and no
+	// login ends.
+	old, err := oldServices(ctx, svc, install.Env{Getenv: getenv, Stdout: io.Discard, Stderr: io.Discard})
+	if err != nil {
+		fmt.Fprintf(stderr, "rig-relay: uninstall: nothing was changed and no login was ended: the old relay services cannot be read, so it is not known whether one still sends %s: %v\n", given, err)
+		return 1
+	}
+	ofPath := repoRecords(mf, gitDir, given)
+	if running, unread := senders(ctx, old, gitDir, given, ofPath, id.cause); len(running)+len(unread) > 0 {
+		what := "is still sent by an old relay"
+		if len(running) == 0 {
+			what = "may still be sent by an old relay"
+		}
+		fmt.Fprintf(stderr, "rig-relay: uninstall: nothing was changed and no login was ended: %s %s:\n%sStop it with its commands, then run again:\n%s\n",
+			given, what, unsureText(sortedOld(running, unread)), again(given))
+		return 1
+	}
 	// Whose the clone id of the folder is. No claim is written. A login ends only
 	// for an owner; a folder that is gone has no id.
 	var v state.Verdict
@@ -1804,7 +1846,6 @@ func uninstallRepo(ctx context.Context, c common, repo string, getenv func(strin
 	moved := func(r machine.Repo) bool { return spared(r, nil) }
 	// One whose login a repo of another folder names is not turned off either;
 	// with that repo recorded here too, it is. The folder's own record always is.
-	ofPath := repoRecords(mf, gitDir, given)
 	records := slices.DeleteFunc(slices.Clone(ofPath), func(r machine.Repo) bool {
 		return !sameDir(r.CommonDir, given) && !sameDir(r.CommonDir, filepath.Join(given, ".git")) && spared(r, ofPath)
 	})

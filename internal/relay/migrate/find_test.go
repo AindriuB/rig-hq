@@ -404,3 +404,16 @@ WantedBy=default.target
 		t.Errorf("got  %q\nwant %q", got, want)
 	}
 }
+
+func TestOldServiceFindRefusesWhatItCannotPlace(t *testing.T) {
+	for _, goos := range platforms {
+		b := newBox(t, goos)
+		if _, err := Find(context.Background(), "windows", b.env, nil); err == nil {
+			t.Error("windows: no error")
+		}
+		rel := install.Env{Getenv: func(string) string { return "relative" }}
+		if _, err := Find(context.Background(), goos, rel, nil); err == nil || !strings.Contains(err.Error(), "HOME") {
+			t.Errorf("%s: %v", goos, err)
+		}
+	}
+}

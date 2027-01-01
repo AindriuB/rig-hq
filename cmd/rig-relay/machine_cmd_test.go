@@ -334,7 +334,7 @@ func TestMachineCmdPlainUninstallKeepsWhatIsStored(t *testing.T) { // AC8
 	}
 	cursors := filepath.Join(e.record().CommonDir, "rig-relay")
 	real, _ := filepath.EvalSymlinks(e.cfgDir)
-	for _, want := range []string{filepath.Join(real, "machine.json"), filepath.Join(real, "creds.json"), cursors, filepath.Join(real, "backup")} {
+	for _, want := range []string{filepath.Join(real, "machine.json"), filepath.Join(real, "creds.json"), cursors} {
 		if !strings.Contains(out, want) {
 			t.Errorf("does not say %s stays: %s", want, out)
 		}

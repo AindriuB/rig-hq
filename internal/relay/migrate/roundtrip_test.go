@@ -1,7 +1,6 @@
 package migrate
 
 import (
-	"context"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -51,10 +50,8 @@ func TestOldServiceUnderstandsWhatInstallWrites(t *testing.T) {
 	}
 }
 
-// roundTrip takes what install writes through Find, Stop, Move, Restore, Find
-// and Start.
+// roundTrip reads back what install writes.
 func roundTrip(t *testing.T, goos, bin string, every time.Duration) {
-	ctx := context.Background()
 	b := newBox(t, goos)
 	if goos == "linux" {
 		b.latin1Config(t)
@@ -112,7 +109,7 @@ func roundTrip(t *testing.T, goos, bin string, every time.Duration) {
 			odd := map[string]string{"c\u0085d": "it has a control character", `e\`: "line 2 is continued with a backslash"}
 			if why := odd[names[i]]; why != "" {
 				w := Service{File: s.want.File, Name: s.want.Name, Timers: s.want.Timers, TimerFiles: s.want.TimerFiles,
-					Repo: repo, Server: hq, NotKept: s.want.NotKept, Pairs: s.want.Pairs, Partial: true, Problems: []string{why}}
+					Repo: repo, Server: hq, NotKept: s.want.NotKept, Pairs: s.want.Pairs, MayHideRepos: true, Problems: []string{why}}
 				if spec.TimerMode() {
 					w.Problems = []string{"in its timer, " + why, why}
 				}
@@ -144,60 +141,15 @@ func roundTrip(t *testing.T, goos, bin string, every time.Duration) {
 	if len(found) != len(all) {
 		t.Fatalf("found %d of %d: %+v", len(found), len(all), found)
 	}
-	var movable []Service
 	for _, s := range found {
-		if want := all[s.File].want; !reflect.DeepEqual(s, want) {
+		want := all[s.File].want
+		want.RepoUnread = want.Repo == ""
+		if !reflect.DeepEqual(s, want) {
 			t.Errorf("got  %#v\nwant %#v", s, want)
 		}
-		if s.Understood() {
-			movable = append(movable, s)
-		}
-	}
-
-	var c, wantCalls calls
-	machinePath := filepath.Join(b.home, "relay", "machine.json")
-	bk := NewBackup(machinePath)
-	var moved []string
-	for _, s := range movable {
-		if err := Stop(ctx, &c, s, b.env); err != nil {
-			t.Fatal(err)
-		}
-		if err := bk.Move(s); err != nil {
-			t.Fatal(err)
-		}
-		for _, unit := range append(slices.Clone(s.Timers), s.Name) {
-			wantCalls = append(wantCalls, "disable "+unit)
-		}
-		moved = append(moved, all[s.File].files...)
-	}
-	for _, path := range moved {
-		if !gone(path) {
-			t.Errorf("%s was not moved", path)
-		}
-	}
-	r, err := Restore(machinePath)
-	slices.Sort(moved)
-	if err != nil || !slices.Equal(r.Files, moved) || len(r.Conflicts) != 0 {
-		t.Fatalf("%q conflicts %q %v\nwant %q", r.Files, r.Conflicts, err, moved)
 	}
 	if after := tree(t, b.dir()); !reflect.DeepEqual(after, before) {
-		t.Errorf("not as they were:\n%v\n%v", after, before)
-	}
-	if again := b.find(t, nil); !reflect.DeepEqual(again, found) {
-		t.Errorf("found again %#v", again)
-	}
-	for _, s := range movable {
-		if err := Start(ctx, &c, s, b.env); err != nil {
-			t.Fatal(err)
-		}
-		unit := s.Name
-		if len(s.Timers) > 0 {
-			unit = s.Timers[0]
-		}
-		wantCalls = append(wantCalls, "start "+unit)
-	}
-	if !slices.Equal(c, wantCalls) {
-		t.Errorf("calls %q\nwant  %q", c, wantCalls)
+		t.Errorf("Find changed a file:\n%v\n%v", after, before)
 	}
 }
 

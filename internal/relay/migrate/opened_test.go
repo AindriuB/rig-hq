@@ -124,16 +124,17 @@ func TestOldServiceProgramThatMayBeAScript(t *testing.T) {
 				b.put(t, svc{name: "x", argv: append([]string{c.program}, args...)})
 				s := b.one(t)
 				b.leftAlone(t, s, c.reason)
-				if !slices.Equal(s.Pairs, pairs("/src/a", hq)) || !s.Partial {
-					t.Errorf("%v partial %v", s.Pairs, s.Partial)
+				// A program that is not there hides nothing.
+				if !slices.Equal(s.Pairs, pairs("/src/a", hq)) || s.MayHideRepos != (name != "missing") {
+					t.Errorf("%v may hide %v", s.Pairs, s.MayHideRepos)
 				}
 			})
 		}
 		t.Run(goos+" a binary", func(t *testing.T) {
 			os.RemoveAll(b.dir())
 			b.put(t, svc{name: "x", argv: append([]string{at("binary")}, args...)})
-			if s := b.one(t); !s.Understood() || s.Partial {
-				t.Errorf("%v partial %v", s.Problems, s.Partial)
+			if s := b.one(t); !s.Understood() || s.MayHideRepos {
+				t.Errorf("%v may hide %v", s.Problems, s.MayHideRepos)
 			}
 		})
 		// A path that is not full is not looked up, even where it would be found.
@@ -158,8 +159,8 @@ func TestOldServiceProgramThatMayBeAScript(t *testing.T) {
 		write(t, b.file("x"), "[Service]\nExecStart="+relayA+"\nExecStop=/gone/rig-relay run --repo /src/c --server "+hq+"\n", 0o644)
 		s := b.one(t)
 		b.leftAlone(t, s, "[Service] ExecStop"+noWrite, "it has no [Install]", unread)
-		if !slices.Equal(s.Pairs, pairs("/src/a", hq, "/src/c", hq)) || !s.Partial {
-			t.Errorf("%v partial %v", s.Pairs, s.Partial)
+		if !slices.Equal(s.Pairs, pairs("/src/a", hq, "/src/c", hq)) || s.MayHideRepos {
+			t.Errorf("%v may hide %v", s.Pairs, s.MayHideRepos)
 		}
 	})
 }
@@ -182,8 +183,8 @@ func TestOldServiceSetsAVariable(t *testing.T) {
 						"\n[Install]\nWantedBy=default.target\n", 0o644)
 				}
 				s := b.one(t)
-				if s.Understood() || !s.Partial || !slices.Contains(s.Problems, "it sets the variable CMD") {
-					t.Errorf("%q partial %v", s.Problems, s.Partial)
+				if s.Understood() || !s.MayHideRepos || !slices.Contains(s.Problems, "it sets the variable CMD") {
+					t.Errorf("%q may hide %v", s.Problems, s.MayHideRepos)
 				}
 			})
 		}
@@ -227,7 +228,7 @@ func TestOldServiceTextThatNamesIt(t *testing.T) {
 				b.put(t, svc{name: "x", argv: argv})
 				s := b.one(t)
 				b.leftAlone(t, s, "wrapper script or shell")
-				if !s.Partial {
+				if !s.MayHideRepos {
 					t.Error("complete")
 				}
 			})
@@ -250,8 +251,8 @@ func TestOldServiceReportedBehindOptions(t *testing.T) {
 				b.put(t, svc{name: "x", argv: argv})
 				s := b.one(t)
 				b.leftAlone(t, s, "wrapper script or shell")
-				if !slices.Equal(s.Pairs, pairs("/src/a", hq)) || !s.Partial {
-					t.Errorf("%q partial %v", s.Pairs, s.Partial)
+				if !slices.Equal(s.Pairs, pairs("/src/a", hq)) || !s.MayHideRepos {
+					t.Errorf("%q may hide %v", s.Pairs, s.MayHideRepos)
 				}
 			})
 		}
@@ -278,8 +279,8 @@ func TestOldServiceNamedButNotReadIsReturned(t *testing.T) {
 			if name == "the name of another program" {
 				want = pairs("/src/a", "")
 			}
-			if s.Understood() || !s.Partial || !slices.Equal(s.Pairs, want) {
-				t.Errorf("%q %q partial %v", s.Problems, s.Pairs, s.Partial)
+			if s.Understood() || !s.MayHideRepos || !slices.Equal(s.Pairs, want) {
+				t.Errorf("%q %q may hide %v", s.Problems, s.Pairs, s.MayHideRepos)
 			}
 		})
 	}

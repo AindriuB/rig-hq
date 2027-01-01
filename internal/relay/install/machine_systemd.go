@@ -1,12 +1,14 @@
 package install
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -84,16 +86,6 @@ func (d systemd) DisableService(ctx context.Context, unit string, env Env) error
 		return d.StopService(ctx, unit, env)
 	}
 	return err
-}
-
-func (systemd) StartService(ctx context.Context, unit string, _ Env) error {
-	// The unit file may have just been put back.
-	for _, args := range [][]string{{"daemon-reload"}, {"enable", unit}, {"start", unit}} {
-		if err := systemctl(ctx, args...); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func (d systemd) StopMachine(ctx context.Context, env Env) error {
@@ -178,4 +170,69 @@ func execWords(line string) (words []string) {
 		}
 	}
 	return words
+}
+
+// unitProps is what `systemctl show` says of a unit.
+type unitProps struct {
+	active, file string
+	triggeredBy  []string
+}
+
+// canRun: any state but inactive and failed, or enabled.
+func (p unitProps) canRun() bool {
+	return p.active != "inactive" && p.active != "failed" || p.file == "enabled" || p.file == "enabled-runtime"
+}
+
+func showUnit(ctx context.Context, unit string) (p unitProps, err error) {
+	out, err := systemctlOutput(ctx, "show", "-p", "ActiveState", "-p", "UnitFileState", "-p", "TriggeredBy", unit)
+	if err != nil {
+		return p, err
+	}
+	for _, line := range strings.Split(out, "\n") {
+		k, v, _ := strings.Cut(line, "=")
+		switch k {
+		case "ActiveState":
+			p.active = v
+		case "UnitFileState":
+			p.file = v
+		case "TriggeredBy":
+			p.triggeredBy = strings.Fields(v)
+		}
+	}
+	if p.active == "" {
+		return p, fmt.Errorf("systemctl show %s gives no ActiveState", unit)
+	}
+	return p, nil
+}
+
+// AskOld: a unit can run if it, or a timer, path or socket that systemd says
+// triggers it or that timers names, is active or enabled. TriggeredBy has only
+// what systemd has loaded.
+func (systemd) AskOld(ctx context.Context, unit string, timers []string, _ Env) (Asked, error) {
+	p, err := showUnit(ctx, unit)
+	names := slices.Clone(p.triggeredBy)
+	for _, t := range timers {
+		if !slices.Contains(names, t) {
+			names = append(names, t)
+		}
+	}
+	out := Asked{CanRun: err == nil && p.canRun()}
+	runtime := p.file == "enabled-runtime"
+	for _, t := range names {
+		// For one that can run already, its triggers only say what more to stop.
+		q, qerr := showUnit(ctx, t)
+		out.CanRun = out.CanRun || qerr == nil && q.canRun()
+		runtime = runtime || q.file == "enabled-runtime"
+		err = cmp.Or(err, qerr)
+	}
+	// Triggers first, so that none starts the unit again.
+	names = append(names, unit)
+	out.Stop = [][]string{append([]string{"systemctl", "--user", "disable", "--now"}, names...)}
+	if runtime {
+		out.Stop = append(out.Stop, append([]string{"systemctl", "--user", "disable", "--runtime"}, names...))
+	}
+	if out.CanRun {
+		err = nil
+	}
+	return out, err
 }

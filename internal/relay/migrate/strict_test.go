@@ -46,14 +46,25 @@ func TestOldServiceNewServiceIsNotOne(t *testing.T) {
 	}
 }
 
+// mayHide says whether one of reasons may hide another repo. What is wrong with
+// a timer hides none of its service.
+func mayHide(reasons []string) bool {
+	return slices.ContainsFunc(reasons, func(r string) bool {
+		return !strings.Contains(r, "timer") && slices.ContainsFunc([]string{
+			"continued with a backslash", "is not a setting", "control character", "uses a variable",
+			"it has a drop-in", "cannot be read or parsed",
+		}, func(h string) bool { return strings.Contains(r, h) })
+	})
+}
+
 // refused checks a service that names a direct relay is left alone for exactly
 // reasons, with what is written out of it and marked as possibly incomplete.
 func (b box) refused(t *testing.T, reasons ...string) {
 	t.Helper()
 	s := b.one(t)
 	b.leftAlone(t, s, reasons...)
-	if !slices.Equal(s.Pairs, pairs("/src/a", hq)) || !s.Partial {
-		t.Errorf("pairs %q partial %v", s.Pairs, s.Partial)
+	if hides := mayHide(reasons); !slices.Equal(s.Pairs, pairs("/src/a", hq)) || s.MayHideRepos != hides {
+		t.Errorf("pairs %q may hide %v, want %v", s.Pairs, s.MayHideRepos, hides)
 	}
 }
 
@@ -176,8 +187,8 @@ func TestOldServiceRefusesAUnitSettingInstallDoesNotWrite(t *testing.T) {
 				reasons = append(reasons, also)
 			}
 			b.leftAlone(t, s, reasons...)
-			if !slices.Equal(s.Pairs, pairs("/src/a", hq)) || !s.Partial {
-				t.Errorf("pairs %q partial %v", s.Pairs, s.Partial)
+			if !slices.Equal(s.Pairs, pairs("/src/a", hq)) || s.MayHideRepos != mayHide(reasons) {
+				t.Errorf("pairs %q may hide %v", s.Pairs, s.MayHideRepos)
 			}
 		})
 	}
@@ -261,20 +272,19 @@ func TestOldServiceNamesItButIsNotPlain(t *testing.T) {
 		return string(out)
 	}
 	for name, c := range map[string]struct{ goos, text, reason string }{
-		"binary, UTF-16":  {"darwin", "bplist00\x00" + wide("/é/rig-relay"), namesRig},
-		"continued line":  {"linux", "[Service]\nExecStart=/bin/sh -c \\\n\"rig-relay run\"\n", "continued with a backslash"},
-		"last line":       {"linux", "[Service]\nExecStart=/opt/bin/rig-relay \\", "continued with a backslash"},
-		"byte order mark": {"linux", "\ufeff" + service, "line 1 is not a setting"},
-		"other program":   {"linux", "[Service]\nNice=1\nExecStart=/usr/bin/tail /var/log/rig-relay/x\n", "[Service] Nice" + noWrite},
-		"a variable":      {"linux", "[Service]\nExecStart=$CMD\nEnvironment=CMD=rig-relay\n", "it sets the variable CMD"},
-		"renamed by @":    {"linux", "[Service]\nExecStart=@/h/relay rig-relay run\n", "has a prefix"},
+		"binary, UTF-16": {"darwin", "bplist00\x00" + wide("/é/rig-relay"), namesRig},
+		"continued line": {"linux", "[Service]\nExecStart=/bin/sh -c \\\n\"rig-relay run\"\n", "continued with a backslash"},
+		"last line":      {"linux", "[Service]\nExecStart=/opt/bin/rig-relay \\", "continued with a backslash"},
+		"other program":  {"linux", "[Service]\nNice=1\nExecStart=/usr/bin/tail /var/log/rig-relay/x\n", "[Service] Nice" + noWrite},
+		"a variable":     {"linux", "[Service]\nExecStart=$CMD\nEnvironment=CMD=rig-relay\n", "it sets the variable CMD"},
+		"renamed by @":   {"linux", "[Service]\nExecStart=@/h/relay rig-relay run\n", "has a prefix"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			b := newBox(t, c.goos)
 			write(t, b.file("x"), c.text, 0o644)
 			s := b.one(t)
-			if s.Understood() || !strings.Contains(strings.Join(s.Problems, "; "), c.reason) || !s.Partial {
-				t.Errorf("problems %q lack %q, partial %v", s.Problems, c.reason, s.Partial)
+			if s.Understood() || !strings.Contains(strings.Join(s.Problems, "; "), c.reason) || !s.MayHideRepos {
+				t.Errorf("problems %q lack %q, may hide %v", s.Problems, c.reason, s.MayHideRepos)
 			}
 			// The same with no rig-relay in it is not ours.
 			write(t, b.file("x"), strings.ReplaceAll(strings.ReplaceAll(c.text, "rig-relay", "other"), wide("rig-relay"), wide("other")), 0o644)
@@ -305,8 +315,9 @@ func TestOldServiceHalfAPairIsNotComplete(t *testing.T) {
 			t.Run(goos+" "+name, func(t *testing.T) {
 				b := newBox(t, goos)
 				b.put(t, svc{name: "x", argv: argv})
-				if s := b.one(t); s.Understood() || !s.Partial || len(s.Pairs) != 1 {
-					t.Errorf("%q %q partial %v", s.Problems, s.Pairs, s.Partial)
+				// A server that is not read hides no repo.
+				if s := b.one(t); s.Understood() || s.MayHideRepos != (name == "no repo") || len(s.Pairs) != 1 {
+					t.Errorf("%q %q may hide %v", s.Problems, s.Pairs, s.MayHideRepos)
 				}
 			})
 		}
@@ -332,8 +343,8 @@ func TestOldServiceRefusedFileGivesOnlyWhatIsWritten(t *testing.T) {
 		got := reads(t)
 		s := b.one(t)
 		b.leftAlone(t, s, "it sets the variable HOME")
-		if s.Server != "" || !slices.Equal(s.Pairs, pairs("/src/a", "")) || !s.Partial {
-			t.Errorf("%s: %q %q partial %v", goos, s.Server, s.Pairs, s.Partial)
+		if s.Server != "" || !slices.Equal(s.Pairs, pairs("/src/a", "")) || s.MayHideRepos {
+			t.Errorf("%s: %q %q may hide %v", goos, s.Server, s.Pairs, s.MayHideRepos)
 		}
 		for _, p := range *got {
 			if filepath.Base(p) == "config.json" {

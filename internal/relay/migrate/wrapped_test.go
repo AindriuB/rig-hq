@@ -2,9 +2,7 @@ package migrate
 
 import (
 	"os"
-	"path/filepath"
 	"slices"
-	"strings"
 	"testing"
 )
 
@@ -57,8 +55,8 @@ func TestOldServiceWrappedIsReportedAndNeverComplete(t *testing.T) {
 				b.put(t, svc{name: "x", argv: c.argv})
 				s := b.one(t)
 				b.leftAlone(t, s, "wrapper script or shell")
-				if !slices.Equal(s.Pairs, c.want) || !s.Partial {
-					t.Errorf("%q partial %v", s.Pairs, s.Partial)
+				if !slices.Equal(s.Pairs, c.want) || !s.MayHideRepos {
+					t.Errorf("%q may hide %v", s.Pairs, s.MayHideRepos)
 				}
 			})
 		}
@@ -75,69 +73,11 @@ func TestOldServiceRelayOnAnotherExecLine(t *testing.T) {
 			write(t, b.file("x"), "[Service]\n"+key+"=-"+c+"\nExecStart="+a+"\n[Install]\nWantedBy=default.target\n", 0o644)
 			s := b.one(t)
 			b.leftAlone(t, s, "[Service] "+key+noWrite, "its [Service] "+key+" has a prefix")
-			if !slices.Equal(s.Pairs, both) || !s.Partial || s.Repo != "/src/a" {
-				t.Errorf("%v partial %v repo %q", s.Pairs, s.Partial, s.Repo)
+			if !slices.Equal(s.Pairs, both) || s.MayHideRepos || s.Repo != "/src/a" {
+				t.Errorf("%v may hide %v repo %q", s.Pairs, s.MayHideRepos, s.Repo)
 			}
 		})
 	}
-}
-
-// A service comes back from its newest backup alone, with that backup's files.
-func TestOldServiceRestoreOneServiceAtATime(t *testing.T) {
-	move := func(t *testing.T, b box) {
-		t.Helper()
-		if err := NewBackup(filepath.Join(b.home, "relay", "machine.json")).Move(b.one(t)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	restore := func(t *testing.T, b box) Restored {
-		t.Helper()
-		r, err := Restore(filepath.Join(b.home, "relay", "machine.json"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		return r
-	}
-	t.Run("a timer since dropped", func(t *testing.T) {
-		b := newBox(t, "linux")
-		file, timer := b.put(t, svc{name: "x", argv: run()}), filepath.Join(b.dir(), "x.timer")
-		write(t, timer, timerUnitText, 0o644)
-		write(t, file, "[Service]\nExecStart="+quoted(run())+"\n", 0o644)
-		move(t, b)
-		b.put(t, svc{name: "x", argv: run()})
-		move(t, b)
-		if r := restore(t, b); !slices.Equal(r.Files, []string{file}) || len(r.Conflicts) != 0 || !gone(timer) {
-			t.Errorf("%+v", r)
-		}
-	})
-	t.Run("a label in another file", func(t *testing.T) {
-		b := newBox(t, "darwin")
-		one, two := b.file("one"), b.file("two")
-		write(t, one, plist("lbl", run(), nil, ""), 0o644)
-		move(t, b)
-		write(t, two, plist("lbl", run(), nil, ""), 0o644)
-		move(t, b)
-		if r := restore(t, b); !slices.Equal(r.Files, []string{two}) || len(r.Conflicts) != 0 || !gone(one) {
-			t.Errorf("%+v", r)
-		}
-	})
-	// Two services that had one file: the newer goes back, the older is reported.
-	t.Run("a file used again", func(t *testing.T) {
-		b := newBox(t, "darwin")
-		file := b.file("a")
-		write(t, file, plist("first", run(), nil, ""), 0o644)
-		move(t, b)
-		write(t, file, plist("second", run(), nil, ""), 0o644)
-		move(t, b)
-		r := restore(t, b)
-		if !slices.Equal(r.Files, []string{file}) || !slices.Equal(r.Conflicts, []string{file}) || !strings.Contains(read(t, file), "second") {
-			t.Errorf("%+v", r)
-		}
-		write(t, file, "edited", 0o644)
-		if r := restore(t, b); !slices.Equal(r.Conflicts, []string{file}) {
-			t.Errorf("%+v", r)
-		}
-	})
 }
 
 // systemd expands a variable in a shell's line; what is written out beside it
@@ -145,7 +85,7 @@ func TestOldServiceRestoreOneServiceAtATime(t *testing.T) {
 func TestOldServiceWrappedUnitWithAVariable(t *testing.T) {
 	b := newBox(t, "linux")
 	write(t, b.file("x"), "[Service]\nExecStart=/bin/sh -c 'echo $X; rig-relay run --repo /src/a --server "+hq+"'\n", 0o644)
-	if s := b.one(t); !slices.Equal(s.Pairs, pairs("/src/a", hq)) || !s.Partial {
-		t.Errorf("%q partial %v", s.Pairs, s.Partial)
+	if s := b.one(t); !slices.Equal(s.Pairs, pairs("/src/a", hq)) || !s.MayHideRepos {
+		t.Errorf("%q may hide %v", s.Pairs, s.MayHideRepos)
 	}
 }

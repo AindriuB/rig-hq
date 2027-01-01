@@ -56,7 +56,12 @@ func launchdEntries(env install.Env) ([]entry, error) {
 			err = launchdEntry(d, &e)
 		}
 		named := namesRelay(data, path)
+		e.mentions = textNamesRelay(data, e.name, name)
+		e.inText = textNamesRelay(data)
 		if err != nil {
+			// Asked about by the label its file name gives.
+			e.name = strings.TrimSuffix(name, ".plist")
+			e.opaque, e.hides = true, true
 			e.unread, e.problems = named, append(e.problems, namesRig)
 			out, parsed = append(out, e), append(parsed, false)
 			continue
@@ -86,8 +91,8 @@ func launchdEntries(env install.Env) ([]entry, error) {
 	return out, nil
 }
 
-// startable reports whether install's StartService would load this file for
-// label: <label>.plist, else the first plist that declares it.
+// startable reports whether this is the file that a start by label would load:
+// <label>.plist, else the first plist that declares the label.
 func startable(dir string, names []string, label, path string) bool {
 	if own := filepath.Join(dir, label+".plist"); exists(own) {
 		return own == path
@@ -141,6 +146,19 @@ func readEntry(path string) (data []byte, link bool, err error) {
 	return data, st.Mode()&os.ModeSymlink != 0, err
 }
 
+// textNamesRelay reports whether data names rig-relay other than as own, the
+// names of the file and of its label or unit.
+func textNamesRelay(data []byte, own ...string) bool {
+	text := strings.ReplaceAll(string(data), "\x00", "")
+	for _, name := range own {
+		name = strings.TrimSuffix(name, ".plist")
+		if name != "" {
+			text = strings.ReplaceAll(text, name, "")
+		}
+	}
+	return strings.Contains(text, binary)
+}
+
 // namesRelay reports whether a file, its name or the name it links to names
 // rig-relay. A binary plist may hold it as UTF-16, so NUL bytes are passed over.
 func namesRelay(data []byte, path string) bool {
@@ -156,6 +174,7 @@ func launchdEntry(d map[string]any, e *entry) error {
 	}
 	// Refused, and followed only to give the pair.
 	if p, ok := d["Program"].(string); ok && len(argv) > 0 {
+		e.possible = possibleRun.MatchString(p + " " + strings.Join(argv, " "))
 		argv[0] = p
 	}
 	e.argvs = [][]string{argv}

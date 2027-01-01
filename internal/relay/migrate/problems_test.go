@@ -1,7 +1,6 @@
 package migrate
 
 import (
-	"context"
 	"os"
 	"path/filepath"
 	"slices"
@@ -9,25 +8,8 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/AindriuB/rig-hq/internal/relay/install"
 	"github.com/AindriuB/rig-hq/internal/relay/machine"
 )
-
-// calls records what Stop and Start ask of the platform.
-type calls []string
-
-func (c *calls) StopService(_ context.Context, n string, _ install.Env) error {
-	*c = append(*c, "stop "+n)
-	return nil
-}
-func (c *calls) DisableService(_ context.Context, n string, _ install.Env) error {
-	*c = append(*c, "disable "+n)
-	return nil
-}
-func (c *calls) StartService(_ context.Context, n string, _ install.Env) error {
-	*c = append(*c, "start "+n)
-	return nil
-}
 
 type snapshot struct {
 	data string
@@ -50,8 +32,8 @@ func snap(t *testing.T, path string) snapshot {
 	return s
 }
 
-// leftAlone checks s is reported with every reason, and that Stop and Backup
-// change nothing about it.
+// leftAlone checks s is reported with every reason, and that reading it asked
+// the service manager nothing.
 func (b box) leftAlone(t *testing.T, s Service, reasons ...string) {
 	t.Helper()
 	if s.Understood() {
@@ -65,18 +47,6 @@ func (b box) leftAlone(t *testing.T, s Service, reasons ...string) {
 	}
 	if len(s.Problems) != len(reasons) {
 		t.Errorf("problems %q, want only %q", all, reasons)
-	}
-	before := snap(t, s.File)
-	var c calls
-	if err := Stop(context.Background(), &c, s, b.env); err == nil || len(c) != 0 {
-		t.Errorf("Stop: %v, calls %v", err, c)
-	}
-	bk := NewBackup(filepath.Join(b.home, "m", "machine.json"))
-	if err := bk.Move(s); err == nil || bk.Dir() != "" {
-		t.Errorf("Move: %v, folder %q", err, bk.Dir())
-	}
-	if after := snap(t, s.File); after != before {
-		t.Errorf("file changed: %+v to %+v", before, after)
 	}
 	if calls, _ := os.ReadFile(b.log); len(calls) != 0 {
 		t.Errorf("service manager called: %s", calls)
@@ -286,8 +256,8 @@ func TestOldServiceNotUnderstoodWhenItCannotBeParsed(t *testing.T) {
 				b := newBox(t, goos)
 				write(t, b.file("x"), data, 0o644)
 				s := b.one(t)
-				if s.Understood() || !strings.Contains(strings.Join(s.Problems, "; "), want) || !s.Partial {
-					t.Errorf("%q partial %v", s.Problems, s.Partial)
+				if s.Understood() || !strings.Contains(strings.Join(s.Problems, "; "), want) || !s.MayHideRepos {
+					t.Errorf("%q may hide %v", s.Problems, s.MayHideRepos)
 				}
 				// The same fault in a file that says nothing of rig-relay is not ours.
 				write(t, b.file("x"), strings.ReplaceAll(data, "rig-relay", "other"), 0o644)
@@ -401,8 +371,8 @@ func TestOldServiceNotUnderstoodWhenItCannotBeStoppedOrStarted(t *testing.T) {
 		}
 		for i, want := range [][]Pair{pairs("/src/a", "https://cfg.example"), pairs("/src/app", "https://hq.example")} {
 			b.leftAlone(t, got[i], "another service file has its label")
-			if !slices.Equal(got[i].Pairs, want) || got[i].Partial {
-				t.Errorf("pairs %q partial %v", got[i].Pairs, got[i].Partial)
+			if !slices.Equal(got[i].Pairs, want) || got[i].MayHideRepos {
+				t.Errorf("pairs %q may hide %v", got[i].Pairs, got[i].MayHideRepos)
 			}
 		}
 	})
@@ -521,4 +491,31 @@ func TestOldServiceConfigBehindALink(t *testing.T) {
 			t.Errorf("%s: %q", goos, s.Config)
 		}
 	}
+}
+
+func tree(t *testing.T, dir string) map[string]snapshot {
+	t.Helper()
+	out := map[string]snapshot{}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		out[e.Name()] = snap(t, filepath.Join(dir, e.Name()))
+	}
+	return out
+}
+
+func mode(t *testing.T, path string) os.FileMode {
+	t.Helper()
+	st, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st.Mode().Perm()
+}
+
+func gone(path string) bool {
+	_, err := os.Lstat(path)
+	return os.IsNotExist(err)
 }

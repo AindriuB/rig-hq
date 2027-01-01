@@ -55,27 +55,26 @@ func specFromArgs(args []string) (s MachineSpec, ok bool) {
 	return s, s.Rig != "" && s.Interval != ""
 }
 
-// Services acts on one user service by its launchd label or systemd unit name,
-// whoever wrote its file.
-type Services interface {
-	// StopService stops it; it still starts at the next login.
-	StopService(ctx context.Context, name string, env Env) error
-	// DisableService stops it and keeps it from starting at login.
-	DisableService(ctx context.Context, name string, env Env) error
-	// StartService enables it again and starts it.
-	StartService(ctx context.Context, name string, env Env) error
+// Asked is what the service manager says of an old per-repo service.
+type Asked struct {
+	CanRun bool
+	// Stop holds the commands, as argument vectors, that stop the service and
+	// keep it off. It is set also when the question fails.
+	Stop [][]string
 }
 
 // Machine manages the one service for the whole machine. The launchd and
 // systemd platforms implement it; assert p.(Machine).
 type Machine interface {
-	Services
 	// InstallMachine writes, enables and starts the service, replacing a
 	// running one.
 	InstallMachine(ctx context.Context, s MachineSpec, env Env) error
 	StopMachine(ctx context.Context, env Env) error
 	DisableMachine(ctx context.Context, env Env) error
 	StatusMachine(ctx context.Context, env Env) (Status, error)
+	// AskOld asks whether the old service of this label or unit name can run.
+	// timers are the ones its reader found. It changes nothing.
+	AskOld(ctx context.Context, name string, timers []string, env Env) (Asked, error)
 	// InstalledMachine is what the written service file says, or false.
 	InstalledMachine(env Env) (MachineSpec, bool)
 	// RemoveMachine deletes the service file only; disable the service first.
