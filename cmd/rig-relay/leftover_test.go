@@ -669,9 +669,8 @@ func TestMachineCmdLeftoverACopyOfTheSavedClone(t *testing.T) { // rows 29, 29b
 			s.Server, s.Clones[cid] = "", relayconf.Clone{Path: z, ServiceTokenID: "old-id"}
 		})
 		w := e.copyRepo(z)
-		if code, out, errOut := e.add(w); code != 0 {
-			t.Fatalf("install w: %d %s %s", code, out, errOut)
-		}
+		installed, _ := recordOf(e.machineFile(), e.common(z), e.server)
+		e.recordCopy(w, "github.com/Org/Repo", installed.Account)
 		deletes := len(e.deletes())
 		code, out, errOut := e.run("", append([]string{"uninstall", "--repo", w}, e.bareFlags("--server")...)...)
 		if code != 0 || len(e.deletes()) != deletes || e.recordID(cid) != "old-id" {

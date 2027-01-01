@@ -17,6 +17,7 @@ import (
 	"github.com/AindriuB/rig-hq/internal/relay"
 	"github.com/AindriuB/rig-hq/internal/relay/machine"
 	"github.com/AindriuB/rig-hq/internal/relay/source"
+	"github.com/AindriuB/rig-hq/internal/relay/state"
 )
 
 // worker watches one repository and runs a pair for each server it may be sent
@@ -225,6 +226,7 @@ func (w *worker) read(ctx context.Context) (view, error) {
 		return v, err
 	}
 	v.common, v.resolved = common, true
+	v.file = state.CountOff(v.file, common)
 	old := ""
 	for _, rec := range v.file.Repos {
 		if filepath.Clean(rec.CommonDir) == common && rec.Path != "" {

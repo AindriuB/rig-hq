@@ -935,13 +935,16 @@ func TestServeRegistersARenamedRepoUnderItsNewKey(t *testing.T) {
 	h, s := setup(t)
 	h.allow(owner+"/new-name", s, "t2")
 	r := h.repo("app", origin("app"))
+	hold, release := h.holdLoops()
 	h.start()
 	first := r.event()
 	h.arrives(s, first, 30*time.Second)
 	old := s.count("/v1/relay-tokens")
+	hold(1)
 	r.git("remote", "set-url", "origin", origin("new-name"))
 	// Nothing under the old key from here.
 	at := len(s.requests())
+	release()
 	// Registered without waiting for an event to be refused.
 	eventually(t, 5*time.Second, "the new key is registered", func() bool {
 		s.mu.Lock()
@@ -1153,7 +1156,7 @@ func (h *harness) attemptWith(s *hq, r *testRepo, tune func(*relay.Loop, func())
 	cfg.Log = slog.New(slog.DiscardHandler)
 	cfg.After = time.After
 	srv := &server{cfg: cfg, home: h.home, slots: source.NewSlots(1), dirty: make(chan struct{}, 1),
-		logins: map[[2]string]machine.Store{}, lost: map[pairID]bool{}, joining: map[string]int{},
+		logins: map[[2]string]machine.Store{}, lost: map[pairID]bool{},
 		sources: &login.Sources{Store: login.MachineStores(h.machine), Options: login.Options{LockWait: h.lockWait}}}
 	p := &pair{w: &worker{s: srv}, server: s.url(), common: r.commonDir, kick: make(chan struct{}, 1)}
 	// The deadline only ends a hang; an attempt that reaches its loop is ended there.
@@ -3428,6 +3431,7 @@ func original(t *testing.T) (*harness, *hq, *testRepo) {
 	return h, s, app
 }
 
+// A moved clone is held until new-id, which gives it an id of its own.
 func TestServeAMovedCloneKeepsItsCloneID(t *testing.T) {
 	t.Parallel()
 	h, s, app := original(t)
@@ -3437,11 +3441,17 @@ func TestServeAMovedCloneKeepsItsCloneID(t *testing.T) {
 	moved := &testRepo{t: t, name: "moved", path: dir, commonDir: filepath.Join(dir, ".git"), n: 100}
 	moved.record(h.home)
 	h.start()
-	h.arrives(s, moved.event(), 30*time.Second)
-	if h.cloneID(moved, s) != id || h.account(moved, s) != "svc:"+id+"@"+s.url() || h.entry(h.account(moved, s)) != entry {
-		t.Fatalf("id %q then %q, account %q", id, h.cloneID(moved, s), h.account(moved, s))
+	queued := moved.event()
+	h.state(moved, s.url(), Held, 30*time.Second)
+	h.stop()
+	must(t, h.newID(moved))
+	h.start()
+	h.arrives(s, queued, 30*time.Second)
+	got := h.cloneID(moved, s)
+	if got == id || h.account(moved, s) != "svc:"+got+"@"+s.url() || h.entry("svc:"+id+"@"+s.url()) != entry {
+		t.Fatalf("id %q then %q, account %q", id, got, h.account(moved, s))
 	}
-	if n := s.ended(); n != 0 || s.mints() != 1 {
+	if n := s.ended(); n != 0 || s.mints() != 2 {
 		t.Fatalf("%d tokens ended, %d asked for", n, s.mints())
 	}
 }

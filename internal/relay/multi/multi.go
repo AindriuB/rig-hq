@@ -88,9 +88,12 @@ type server struct {
 	// devices holds, by server, the issuer, client id and scopes of the last
 	// device login read, or none of them for a pasted token. No token is kept.
 	devices map[string]login.Credential
+}
 
-	idMu    sync.Mutex     // held to check for a clash and join, over no request
-	joining map[string]int // the folders joining now
+func (s *server) places() state.Places {
+	return Places(s.home, s.cfg.MachinePath, s.cfg.ConfigPath, func(dir string, err error) {
+		s.cfg.Log.Warn("a folder cannot be read, so its clone id does not count for another", "repo", dir, "err", err)
+	})
 }
 
 // Run serves until ctx ends. It then stops every pair and saves renewed logins.
@@ -135,7 +138,7 @@ func Run(ctx context.Context, cfg Config) error {
 	}()
 	s := &server{
 		cfg: cfg, home: home, slots: source.NewSlots(rigSlots), dirty: make(chan struct{}, 1),
-		logins: map[[2]string]machine.Store{}, lost: map[pairID]bool{}, joining: map[string]int{},
+		logins: map[[2]string]machine.Store{}, lost: map[pairID]bool{},
 		sources: &login.Sources{Store: login.MachineStores(cfg.MachinePath), Options: login.Options{Log: cfg.Log, LockWait: loginWait}},
 	}
 	s.supervise(ctx)
