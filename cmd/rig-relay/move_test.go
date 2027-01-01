@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -1137,5 +1138,65 @@ func (e oldBox) checkAnotherRepo(hides bool, name string) {
 	}
 	if !mapsEqual(before, e.snapshot()) || len(e.deletes()) != deletes {
 		e.t.Errorf("something changed or a login ended")
+	}
+}
+
+// A folder that is gone has the git directories of its records (f-sp1k).
+func TestMoveUninstallOfAGoneFolderIsByTheGitDirectoryOfItsRecords(t *testing.T) { // AC2
+	for name, c := range map[string]struct {
+		clones int    // that a was a worktree of, each installed
+		sends  string // the worktree or repo of the old service
+		on     bool
+		want   string // in the refusal, "" where uninstall goes on
+	}{
+		"another worktree":              {clones: 1, sends: "b0", on: true, want: "still sent by"},
+		"it cannot run":                 {clones: 1, sends: "b0"},
+		"the first of two clones":       {clones: 2, sends: "b0", on: true, want: "still sent by"},
+		"the second of two clones":      {clones: 2, sends: "b1", on: true, want: "still sent by"},
+		"another git directory":         {clones: 1, sends: "other", on: true},
+		"its git directory is not read": {clones: 1, sends: "broken", on: true, want: "may still be sent"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := added(t)
+			root := t.TempDir()
+			a := filepath.Join(root, "a")
+			repos := map[string]string{"other": e.newRepo(filepath.Join(root, "other"), "Other"), "broken": e.newRepo(filepath.Join(root, "broken"), "Broken")}
+			for i := range c.clones {
+				n := strconv.Itoa(i)
+				src := e.newRepo(filepath.Join(root, "src"+n), "Two"+n)
+				e.git(src, "commit", "-q", "--allow-empty", "-m", "x")
+				bare := filepath.Join(root, "r"+n+".git")
+				e.git(root, "clone", "-q", "--bare", src, bare)
+				e.git(bare, "remote", "set-url", "origin", "git@github.com:Org/Two"+n+".git")
+				repos["b"+n] = filepath.Join(root, "b"+n)
+				e.git(bare, "worktree", "add", "-q", "--detach", repos["b"+n])
+				e.git(bare, "worktree", "add", "-q", "--detach", a)
+				if code, _, errOut := e.add(a); code != 0 {
+					t.Fatalf("install: %d %s", code, errOut)
+				}
+				if err := os.RemoveAll(a); err != nil {
+					t.Fatal(err)
+				}
+			}
+			e.write(filepath.Join(repos["broken"], ".git", "config"), "[\n")
+			unit, _ := e.old(repos[c.sends])
+			if c.on {
+				e.mark(unit + ".on")
+			}
+			before, deletes := e.snapshot(), len(e.deletes())
+			code, out, errOut := e.cli("uninstall", "--repo", a)
+			if c.want == "" {
+				if code != 0 || !strings.Contains(out, "turned off") || len(e.deletes()) == deletes {
+					t.Errorf("exit %d %s %s", code, out, errOut)
+				}
+				return
+			}
+			if code != 1 || strings.Contains(out+errOut, "turned off") || !strings.Contains(errOut, unit) || !strings.Contains(errOut, c.want) {
+				t.Errorf("exit %d %s %s", code, out, errOut)
+			}
+			if !mapsEqual(before, e.snapshot()) || len(e.deletes()) != deletes {
+				t.Errorf("something changed or a login ended")
+			}
+		})
 	}
 }

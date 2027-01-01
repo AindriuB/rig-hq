@@ -1780,7 +1780,8 @@ func uninstallRepo(ctx context.Context, svc install.Machine, c common, repo stri
 		fmt.Fprintf(stderr, "rig-relay: uninstall: nothing was changed and no login was ended: the old relay services cannot be read, so it is not known whether one still sends %s: %v\n", given, err)
 		return 1
 	}
-	if running, unread := senders(ctx, old, gitDir, given, id.cause); len(running)+len(unread) > 0 {
+	ofPath := repoRecords(mf, gitDir, given)
+	if running, unread := senders(ctx, old, gitDir, given, ofPath, id.cause); len(running)+len(unread) > 0 {
 		what := "is still sent by an old relay"
 		if len(running) == 0 {
 			what = "may still be sent by an old relay"
@@ -1845,7 +1846,6 @@ func uninstallRepo(ctx context.Context, svc install.Machine, c common, repo stri
 	moved := func(r machine.Repo) bool { return spared(r, nil) }
 	// One whose login a repo of another folder names is not turned off either;
 	// with that repo recorded here too, it is. The folder's own record always is.
-	ofPath := repoRecords(mf, gitDir, given)
 	records := slices.DeleteFunc(slices.Clone(ofPath), func(r machine.Repo) bool {
 		return !sameDir(r.CommonDir, given) && !sameDir(r.CommonDir, filepath.Join(given, ".git")) && spared(r, ofPath)
 	})

@@ -167,10 +167,11 @@ func describeLost(w io.Writer, cfgPath string, k migrate.Kept) {
 }
 
 // sends says whether o sends the folder, whose git directory is gitDir, "" when
-// it is gone. When that is not known, why says so.
-func sends(ctx context.Context, o migrate.Old, gitDir, given string) (is liveness, why error) {
+// it is gone; records are then those of the folder. When that is not known, why
+// says so.
+func sends(ctx context.Context, o migrate.Old, gitDir, given string, records []machine.Repo) (is liveness, why error) {
 	for _, p := range o.Pairs {
-		is, err := pairSends(ctx, p, gitDir, given)
+		is, err := pairSends(ctx, p, gitDir, given, records)
 		if is == liveYes {
 			return liveYes, nil
 		}
@@ -192,7 +193,7 @@ func sends(ctx context.Context, o migrate.Old, gitDir, given string) (is livenes
 }
 
 // pairSends is sends for one pair; a repo that is not read is not the folder.
-func pairSends(ctx context.Context, p migrate.Pair, gitDir, given string) (liveness, error) {
+func pairSends(ctx context.Context, p migrate.Pair, gitDir, given string, records []machine.Repo) (liveness, error) {
 	switch {
 	case p.Repo == "":
 	case gitDir != "":
@@ -205,6 +206,14 @@ func pairSends(ctx context.Context, p migrate.Pair, gitDir, given string) (liven
 	case sameDir(p.Repo, given):
 		return liveYes, nil
 	default:
+		if len(records) > 0 {
+			dir, err := migrate.GitDir(ctx, p.Repo)
+			if err != nil {
+				return liveUnknown, err
+			} else if slices.ContainsFunc(records, func(r machine.Repo) bool { return sameDir(r.CommonDir, dir) }) {
+				return liveYes, nil
+			}
+		}
 		// A folder that is gone, typed in another letter case.
 		x, xok := install.Resolve(p.Repo)
 		y, yok := install.Resolve(given)
@@ -227,12 +236,12 @@ func pairSends(ctx context.Context, p migrate.Pair, gitDir, given string) (liven
 // senders are the old services that can run and send the folder, and those of
 // which that cannot be told. Services of other repos are in neither. gitErr is
 // why git did not give the folder's git directory.
-func senders(ctx context.Context, old []migrate.Old, gitDir, given string, gitErr error) (running, unsure []migrate.Old) {
+func senders(ctx context.Context, old []migrate.Old, gitDir, given string, records []machine.Repo, gitErr error) (running, unsure []migrate.Old) {
 	for _, o := range old {
 		if o.Standing != migrate.CanRun && o.Standing != migrate.CannotTell {
 			continue
 		}
-		is, why := sends(ctx, o, gitDir, given)
+		is, why := sends(ctx, o, gitDir, given, records)
 		if is == liveNo && gitDir == "" && gitErr != nil {
 			is, why = liveUnknown, gitErr
 		}
@@ -268,7 +277,7 @@ func oldStatus(ctx context.Context, svc install.Machine, env install.Env, runnin
 			next = append(next, commandLine(c))
 		}
 		for i, p := range o.Pairs {
-			if is, _ := pairSends(ctx, p, gitDir, repo); is != liveYes {
+			if is, _ := pairSends(ctx, p, gitDir, repo, nil); is != liveYes {
 				continue
 			}
 			if pair.Server == "" {

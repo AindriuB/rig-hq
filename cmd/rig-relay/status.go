@@ -109,7 +109,7 @@ func statusCmd(ctx context.Context, args []string, getenv func(string) string, s
 	if err != nil {
 		return fail("the old relay services cannot be read, so it is not known whether one sends this repo: %v", err)
 	}
-	switch running, unsure := senders(ctx, old, gitDir, absRepo, nil); {
+	switch running, unsure := senders(ctx, old, gitDir, absRepo, nil, nil); {
 	case len(running) > 0:
 		cfgPath, err := configPath(c)
 		if err != nil {
