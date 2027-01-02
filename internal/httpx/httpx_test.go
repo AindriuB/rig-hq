@@ -297,3 +297,19 @@ func TestDecodeBodyUnknownKey(t *testing.T) {
 		})
 	}
 }
+
+func TestJSONEncodingFailure(t *testing.T) {
+	w := httptest.NewRecorder()
+	JSON(w, 200, make(chan int))
+	if w.Code != 500 || w.Header().Get("Content-Type") != "application/problem+json" || !json.Valid(w.Body.Bytes()) {
+		t.Fatal(w.Code, w.Body.String())
+	}
+}
+
+func TestProblemWithUnencodableExtension(t *testing.T) {
+	w := httptest.NewRecorder()
+	Problem(w, 503, "UNAVAILABLE", "temporary", map[string]any{"invalid": make(chan int)})
+	if w.Code != 500 || w.Header().Get("Retry-After") != "" || !json.Valid(w.Body.Bytes()) {
+		t.Fatal(w.Code, w.Header(), w.Body.String())
+	}
+}

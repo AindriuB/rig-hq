@@ -213,7 +213,7 @@ func serve(ctx context.Context, args []string, getenv func(string) string, stder
 	routes = append(routes, noticeapi.Routes(noticeapi.Deps{Store: st, Log: log})...)
 	routes = append(routes, topicapi.Routes(topicapi.Deps{Store: st, Log: log})...)
 	routes = append(routes, feedapi.Routes(feedapi.Deps{Store: st, Log: log})...)
-	routes = append(routes, feedapi.StreamRoutes(feedapi.StreamDeps{Store: st, Wake: listener, Log: log})...)
+	routes = append(routes, feedapi.StreamRoutes(feedapi.StreamDeps{Store: st, Wake: listener, Shutdown: lctx, Log: log})...)
 	for i := range routes {
 		if routes[i].Public {
 			continue

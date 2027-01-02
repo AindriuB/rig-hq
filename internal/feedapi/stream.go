@@ -35,12 +35,13 @@ type Wakeups interface {
 type StreamDeps struct {
 	Store                        StreamStore
 	Wake                         Wakeups
+	Shutdown                     context.Context
 	Log                          *slog.Logger
 	Poll, Heartbeat, MaxDuration time.Duration
 }
 
 // StreamRoutes returns GET /v1/events/stream, readable with rig.read. It is
-// separate from Routes so OpenAPI coverage stays green until it is wired.
+// separate from Routes because streaming also needs wake subscriptions.
 func StreamRoutes(d StreamDeps) []api.Route {
 	if d.Poll <= 0 {
 		d.Poll = 5 * time.Second
@@ -78,7 +79,23 @@ func (d StreamDeps) stream(w http.ResponseWriter, r *http.Request) {
 		httpx.Problem(w, http.StatusUnauthorized, "UNAUTHENTICATED", "authentication required", nil)
 		return
 	}
-	scope, err := access.Resolve(r.Context(), d.Store.TeamsOf, p)
+	ctx, stop := context.WithTimeout(r.Context(), d.MaxDuration)
+	defer stop()
+	rc := http.NewResponseController(w)
+	deadline, _ := ctx.Deadline()
+	if rc.SetWriteDeadline(deadline) == nil {
+		defer rc.SetWriteDeadline(time.Time{})
+	}
+	if d.Shutdown != nil {
+		done := make(chan struct{})
+		detach := context.AfterFunc(d.Shutdown, func() { stop(); _ = rc.SetWriteDeadline(time.Now()); close(done) })
+		defer func() {
+			if !detach() {
+				<-done
+			}
+		}()
+	}
+	scope, err := access.Resolve(ctx, d.Store.TeamsOf, p)
 	if err != nil {
 		httpx.StoreError(w, d.Log, err)
 		return
@@ -89,7 +106,6 @@ func (d StreamDeps) stream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx := r.Context()
 	// Subscribe before the first read so a notification during it is kept.
 	wake, cancel := d.Wake.Subscribe()
 	defer cancel()
@@ -112,7 +128,6 @@ func (d StreamDeps) stream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rc := http.NewResponseController(w)
 	setStreamHeaders(w)
 	w.WriteHeader(http.StatusOK)
 	if _, err := w.Write([]byte("retry: 2000\n\n")); err != nil || rc.Flush() != nil {
@@ -123,12 +138,13 @@ func (d StreamDeps) stream(w http.ResponseWriter, r *http.Request) {
 	defer poll.Stop()
 	beat := time.NewTicker(d.Heartbeat)
 	defer beat.Stop()
-	maxd := time.NewTimer(d.MaxDuration)
-	defer maxd.Stop()
 
 	for {
 		// reading: drain pages until one is short.
 		for {
+			if ctx.Err() != nil {
+				return
+			}
 			if len(page) > 0 {
 				var buf bytes.Buffer
 				for _, it := range page {
@@ -146,6 +162,17 @@ func (d StreamDeps) stream(w http.ResponseWriter, r *http.Request) {
 			if len(page) < streamPage {
 				break
 			}
+			// A full page already forces a read, so this wake is covered.
+			select {
+			case _, open := <-wake:
+				if !open {
+					return
+				}
+			default:
+			}
+			if ctx.Err() != nil {
+				return
+			}
 			if page, err = read(); err != nil {
 				d.logReadErr(ctx, err)
 				return
@@ -156,8 +183,7 @@ func (d StreamDeps) stream(w http.ResponseWriter, r *http.Request) {
 			select {
 			case <-ctx.Done():
 				return
-			case <-maxd.C:
-				return
+
 			case _, open := <-wake:
 				if !open {
 					return
