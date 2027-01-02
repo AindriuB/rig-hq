@@ -32,9 +32,10 @@ type Problem struct{ File, Reason string }
 
 // Listing is what the folder holds. Deleted and File are file paths.
 type Listing struct {
-	Repos   []Repo
-	Deleted []string
-	Kept    []Problem
+	identities []os.FileInfo
+	Repos      []Repo
+	Deleted    []string
+	Kept       []Problem
 }
 
 // List reads the folder of repository files at dir. A file that is empty or not
@@ -106,6 +107,7 @@ func List(dir string, now time.Time) (Listing, error) {
 		}
 	}
 	l.Repos = found.repos
+	l.identities = found.infos
 	return l, nil
 }
 
@@ -130,6 +132,7 @@ func fileName(commonDir string) string {
 
 // dirSet keeps one Repo for each directory, however its path is spelled.
 type dirSet struct {
+	roots []os.FileInfo
 	repos []Repo
 	infos []os.FileInfo
 }
@@ -144,21 +147,23 @@ func (s *dirSet) add(commonDir string) {
 			return
 		}
 	}
+	if s.roots == nil {
+		s.roots = []os.FileInfo{}
+		for _, r := range TempRoots {
+			if info, err := os.Stat(r); err == nil {
+				s.roots = append(s.roots, info)
+			}
+		}
+	}
 	s.infos = append(s.infos, info)
-	s.repos = append(s.repos, Repo{commonDir, temporary(commonDir)})
+	s.repos = append(s.repos, Repo{commonDir, temporary(commonDir, s.roots)})
 }
 
 // temporary says whether dir is under one of TempRoots, symlinks resolved.
-func temporary(dir string) bool {
+func temporary(dir string, roots []os.FileInfo) bool {
 	p, err := filepath.EvalSymlinks(dir)
 	if err != nil {
 		return false
-	}
-	var roots []os.FileInfo
-	for _, r := range TempRoots {
-		if info, err := os.Stat(r); err == nil {
-			roots = append(roots, info)
-		}
 	}
 	// Each ancestor is compared as a file, so letter case does not matter.
 	for {
@@ -176,3 +181,6 @@ func temporary(dir string) bool {
 		p = parent
 	}
 }
+
+// Identities returns the distinct common directories observed by this listing.
+func (l Listing) Identities() []os.FileInfo { return l.identities }

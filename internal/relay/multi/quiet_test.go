@@ -79,9 +79,9 @@ func TestServeQuietMinuteRunsGit48Times(t *testing.T) {
 	}
 	h.start()
 	clock.parked(t, repos)
-	eventually(t, 30*time.Second, "every repo is delivering; "+h.dump(), func() bool {
+	eventually(t, 30*time.Second, "every repo is delivering", func() bool {
 		return strings.Count(h.dump(), `"delivering"`) == repos
-	})
+	}, h.dump)
 	posts, runs := s.count("/v1/events"), h.countGit()
 	for range 30 {
 		clock.step(t, repos, 2*time.Second)
@@ -181,7 +181,7 @@ func TestServeQuietAWaitingPairIsStillWoken(t *testing.T) {
 	eventually(t, 30*time.Second, "it waits", func() bool { return waits.Load() == 1 })
 	// A rule team wakes the pair and leaves it what it was.
 	h.update(func(f *machine.File) error { f.Rules[0].Team = "t2"; return nil })
-	eventually(t, 30*time.Second, "it reads again; "+h.dump(), func() bool { return waits.Load() > 1 })
+	eventually(t, 30*time.Second, "it reads again", func() bool { return waits.Load() > 1 }, h.dump)
 	h.state(r, s.url(), WaitingForLock, time.Second)
 }
 

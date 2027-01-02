@@ -116,6 +116,9 @@ func TestReposScanWritesWhatRigWrites(t *testing.T) {
 		if list, _ := List(rigs, time.Now()); len(list.Repos) != 0 {
 			t.Fatalf("rig named its file otherwise: %+v", list)
 		}
+		if os.Getenv("RIGHQ_REQUIRE_REGISTRATION") == "1" {
+			t.Fatal("rig failed to register the repository")
+		}
 		t.Log("this rig writes no repo file")
 		return
 	}

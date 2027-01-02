@@ -2,6 +2,7 @@ package repos
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -169,6 +170,9 @@ func TestReposFileWrittenByRigIsReadAndMadeAgain(t *testing.T) {
 	write := func(slug string) {
 		run(t, "rig", "task", "new", "--slug", slug, "--title", "T", "--repo", repo)
 		if _, err := os.Lstat(file); os.IsNotExist(err) {
+			if os.Getenv("RIGHQ_REQUIRE_REGISTRATION") == "1" {
+				t.Fatal("rig failed to register the repository")
+			}
 			t.Log("this rig writes no repo file; writing it as rig 1.6.0 does")
 			put(t, file, content(t, 1, common))
 		}
@@ -241,6 +245,36 @@ func TestReposUnderTheTemporaryFolderAreMarked(t *testing.T) {
 		must(t, err)
 		if len(got.Repos) != 1 || got.Repos[0].Temporary != c.want {
 			t.Errorf("%s: %+v", name, got)
+		}
+	}
+}
+
+func BenchmarkRegistryListing(b *testing.B) {
+	root := b.TempDir()
+	reg := filepath.Join(root, "registry")
+	if err := os.Mkdir(reg, 0700); err != nil {
+		b.Fatal(err)
+	}
+	for i := 1; i <= 200; i++ {
+		dir := filepath.Join(root, fmt.Sprintf("project%d", i), ".git")
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			b.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "HEAD"), nil, 0600); err != nil {
+			b.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(reg, fileName(dir)), []byte(fmt.Sprintf(`{"v":1,"commonDir":%q}`, dir)), 0600); err != nil {
+			b.Fatal(err)
+		}
+		if i == 12 || i == 50 || i == 200 {
+			b.Run(fmt.Sprint(i), func(b *testing.B) {
+				for b.Loop() {
+					l, err := List(reg, time.Now())
+					if err != nil || len(l.Repos) != i {
+						b.Fatal(err, len(l.Repos))
+					}
+				}
+			})
 		}
 	}
 }

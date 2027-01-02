@@ -113,10 +113,10 @@ func TestMachineCmdNoPasswordFromTheLastLineOfAFailingRig(t *testing.T) {
 	h.start()
 	r.event()
 	p := h.state(r, s.url(), Retrying, 30*time.Second)
-	eventually(t, 30*time.Second, "rig's line in the status; "+h.dump(), func() bool {
+	eventually(t, 30*time.Second, "rig's line in the status", func() bool {
 		p, _ = h.pair(r, s.url())
 		return strings.Contains(p.Reason, "cannot reach")
-	})
+	}, h.dump)
 	h.stop()
 	noPassword(t, "status.json", h.dump())
 	noPassword(t, "the log", logs.String())
@@ -331,7 +331,7 @@ func TestMachineCmdARewrittenRepoFileLeavesTheProblems(t *testing.T) {
 	}
 	eventually(t, 30*time.Second, "the problem", func() bool { return len(problems()) == 1 })
 	r.record(h.home)
-	eventually(t, 30*time.Second, "the problem is gone; "+h.dump(), func() bool { return h.dump() != "" && len(problems()) == 0 })
+	eventually(t, 30*time.Second, "the problem is gone", func() bool { return h.dump() != "" && len(problems()) == 0 }, h.dump)
 }
 
 func TestMachineCmdARepoHeldAgainHasANewNotice(t *testing.T) {

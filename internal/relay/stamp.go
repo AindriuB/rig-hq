@@ -17,16 +17,22 @@ type Paths struct {
 // Stamps reads the three stamps.
 func (p *Paths) Stamps() Stamps {
 	in := func(name string) string { return filepath.Join(p.CommonDir, filepath.FromSlash(name)) }
-	var log, packed, heads, settings strings.Builder
+	var log, packed, heads strings.Builder
 	stampPath(&log, in("refs/rig"))
 	stampPath(&log, in("refs/rig/tasks"))
 	stampPath(&packed, in("packed-refs"))
 	stampPath(&packed, in("reftable/tables.list"))
 	stampTree(&heads, in("refs/heads"), 0)
+	return Stamps{Log: log.String() + packed.String(), Heads: heads.String() + packed.String(), Settings: p.SettingsStamp()}
+}
+
+// SettingsStamp tracks workflow inputs without walking the Git refs.
+func (p *Paths) SettingsStamp() string {
+	var settings strings.Builder
 	stampPath(&settings, p.Workflow)
 	stampPath(&settings, filepath.Join(p.Home, ".rig", "config.json"))
-	stampPath(&settings, in("config"))
-	return Stamps{Log: log.String() + packed.String(), Heads: heads.String() + packed.String(), Settings: settings.String()}
+	stampPath(&settings, filepath.Join(p.CommonDir, "config"))
+	return settings.String()
 }
 
 // stampPath adds the modified time and size of path, following symlinks. A

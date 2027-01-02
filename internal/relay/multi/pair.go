@@ -722,7 +722,8 @@ func (p *pair) holdCopy(common, path string, v state.Verdict) {
 	p.set(Held, reason, command)
 }
 
-// mine asks gate, then reads the claim again: it runs no process.
+// mine runs the pre-send gate (which may run Git), then rechecks the claim
+// without starting another process.
 func (p *pair) mine(gate func(context.Context) (string, error), common, cloneID string) func(context.Context) (string, error) {
 	return func(ctx context.Context) (string, error) {
 		key, err := gate(ctx)

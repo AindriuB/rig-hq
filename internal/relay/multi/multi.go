@@ -157,8 +157,8 @@ func (s *server) changed() {
 	}
 }
 
-// lockServe lets one service run for this machine.json, so that a second one
-// writes nothing.
+// lockServe opens the state directory and marker before trying the lock.
+// A second service cannot start pairs or publish status.
 func lockServe(machinePath string) (func() error, error) {
 	dir, err := state.Open(filepath.Dir(machinePath), "serve")
 	if err != nil {
@@ -262,7 +262,7 @@ func (sv *supervisor) find(ctx context.Context, wg *sync.WaitGroup) []Problem {
 
 	type found struct{ listed, temporary bool }
 	want := map[string]found{}
-	var infos []os.FileInfo
+	infos := list.Identities()
 	add := func(dir string, f found) {
 		info, err := os.Stat(dir)
 		if err == nil && slices.ContainsFunc(infos, func(o os.FileInfo) bool { return os.SameFile(o, info) }) {
@@ -274,14 +274,16 @@ func (sv *supervisor) find(ctx context.Context, wg *sync.WaitGroup) []Problem {
 		want[dir] = f
 	}
 	for _, r := range list.Repos {
-		add(r.CommonDir, found{listed: true, temporary: r.Temporary})
+		want[r.CommonDir] = found{listed: true, temporary: r.Temporary}
 	}
 	f, merr := machine.Load(sv.cfg.MachinePath)
 	if merr != nil {
 		problems = append(problems, Problem{sv.cfg.MachinePath, clean(merr.Error())})
 	}
 	for _, rec := range f.Repos {
-		add(filepath.Clean(rec.CommonDir), found{})
+		if dir := filepath.Clean(rec.CommonDir); !want[dir].listed {
+			add(dir, found{})
+		}
 	}
 	for dir, w := range sv.workers {
 		// A damaged machine.json names no records: nothing is forgotten for it.
