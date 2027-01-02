@@ -285,6 +285,14 @@ func (l *Loop) flush(ctx context.Context, p *pending, src client.Source) outcome
 		if !errors.As(err, &ce) {
 			ce = &client.Error{Class: client.Retryable, Detail: err.Error()}
 		}
+		// A proxy can temporarily replace a successful response with HTML
+		// or an incomplete receipt. Continuous runs can replay idempotently.
+		// Keep --once diagnostic and never commit an unverified cursor.
+		if !l.Once && ce.Class == client.Rejected && ce.Status == 200 {
+			retry := *ce
+			retry.Class = client.Retryable
+			ce = &retry
+		}
 		switch ce.Class {
 		case client.Retryable:
 			d := backoff

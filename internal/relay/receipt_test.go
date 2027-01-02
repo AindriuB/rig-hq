@@ -27,3 +27,36 @@ func TestCursorRequiresCompleteReceipt(t *testing.T) {
 		}
 	}
 }
+
+func TestContinuousRunRetriesInvalidReceipt(t *testing.T) {
+	r := newRig(1)
+	r.loop.Once = false
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		calls++
+		switch calls {
+		case 1:
+			w.Write([]byte("<html>temporary proxy error</html>"))
+		case 2:
+			w.Write([]byte(`{"accepted":0,"duplicates":0,"gaps":[]}`))
+		default:
+			w.Write([]byte(`{"accepted":0,"duplicates":1,"gaps":[]}`))
+		}
+	}))
+	defer srv.Close()
+	r.loop.Poster = &client.Client{BaseURL: srv.URL, Tokens: staticToken{}}
+	waits := 0
+	r.loop.Wait = func(_ context.Context, d time.Duration) error {
+		waits++
+		if waits > 2 {
+			return context.Canceled
+		}
+		if r.st.commits != 0 || d != minBackoff<<uint(waits-1) {
+			t.Fatalf("wait %d, %s, commits %d", waits, d, r.st.commits)
+		}
+		return nil
+	}
+	if code := r.loop.Run(context.Background()); code != 0 || calls != 3 || r.sc.calls != 1 || r.st.commits != 1 {
+		t.Fatalf("exit %d requests %d scans %d commits %d: %s", code, calls, r.sc.calls, r.st.commits, r.logs)
+	}
+}
