@@ -303,10 +303,10 @@ func uninstallRepo(ctx context.Context, svc install.Machine, c common, repo stri
 	}
 	// ownDir says whether r is of the folder's git directory, by any path.
 	ownDir := func(r machine.Repo) bool { return sameDir(r.CommonDir, gitDir) }
-	// live says whether a repo uses the entry: a record other than those of but
+	// liveIn checks the supplied snapshot for use of the entry: a record other than those of but
 	// names it, its git directory is there, and it is on or being installed. The
 	// locks of the folder's own git directory are this uninstall's to take.
-	live := func(account string, but []machine.Repo) liveness {
+	liveIn := func(file machine.File, account string, but []machine.Repo) liveness {
 		if account == "" {
 			return liveNo
 		}
@@ -314,7 +314,7 @@ func uninstallRepo(ctx context.Context, svc install.Machine, c common, repo stri
 			return liveUnknown
 		}
 		out := liveNo
-		for _, r := range mf.Repos {
+		for _, r := range file.Repos {
 			if r.Account != account || slices.Contains(but, r) {
 				continue
 			}
@@ -330,6 +330,7 @@ func uninstallRepo(ctx context.Context, svc install.Machine, c common, repo stri
 		}
 		return out
 	}
+	live := func(account string, but []machine.Repo) liveness { return liveIn(mf, account, but) }
 	// spared says whether r is of a git directory that is not found, with a login
 	// that a repo still there names, one not of but.
 	spared := func(r machine.Repo, but []machine.Repo) bool {
@@ -826,12 +827,53 @@ func uninstallRepo(ctx context.Context, svc install.Machine, c common, repo stri
 		fmt.Fprintf(stderr, "rig-relay: uninstall: the service token %s was not revoked: %s\n", id, onboard.Redact(why, secrets...))
 		fmt.Fprintf(stderr, "revoke it with: rig-hq admin token revoke %s\nor when HQ is reachable, rerun: %s\n", id, again(given))
 	}
+	// A second repo may have adopted the login since planning. Serialize
+	// the final check and DELETE with machine writers. Pair probes here
+	// are nonblocking. Release the machine lock before updating records.
+	revokeIfUnused := func(account, id string, legacy bool, revoke func() error) bool {
+		attempted := false
+		err := machine.WithLocked(mpath, func(current machine.File) error {
+			if liveIn(current, account, nil) != liveNo {
+				return errLoginInUse
+			}
+			if legacy {
+				// A saved ID with no server can belong to another server's entry.
+				for _, r := range current.Repos {
+					other := tokenAccount(r)
+					if other == "" || other == account || accountClone(other) != accountClone(account) || liveIn(current, other, nil) == liveNo {
+						continue
+					}
+					switch stateOf(r.Server, other, id) {
+					case entryHolds, entryUnreadable:
+						return errLoginInUse
+					}
+				}
+			}
+			attempted = true
+			return revoke()
+		})
+		if err == nil {
+			return true
+		}
+		exit = 1
+		if attempted {
+			keep(id, err.Error())
+		} else {
+			fmt.Fprintf(stderr, "rig-relay: uninstall: %v. Kept the login. Retry with: %s\n", err, again(given))
+		}
+		return false
+	}
 	// forget drops the revoked entry from the records that name it.
 	forget := func(account string) {
 		if merr != nil || !slices.ContainsFunc(own, func(r machine.Repo) bool { return r.Account == account }) {
 			return
 		}
 		err := machine.Update(mpath, func(f *machine.File) error {
+			// A new install may have published the same account since DELETE.
+			// An enabled record whose directory is gone still needs cleanup.
+			if liveIn(*f, account, nil) != liveNo {
+				return nil
+			}
 			for i := range f.Repos {
 				if f.Repos[i].Account == account {
 					f.Repos[i].Account = ""
@@ -893,17 +935,8 @@ func uninstallRepo(ctx context.Context, svc install.Machine, c common, repo stri
 					clones = append(clones, cid)
 				}
 			}
-			// Recheck other folders after planning, immediately before revocation.
-			if live(account, own) != liveNo {
-				keep(k.ID, "another repo may use this login")
-				exit = 1
-				continue
-			}
 			secrets = append(secrets, k.Token)
-			if err := revokeEntry(ctx, e, dev); err != nil {
-				keep(k.ID, err.Error())
-				exit = 1
-			} else {
+			if revokeIfUnused(account, k.ID, false, func() error { return revokeEntry(ctx, e, dev) }) {
 				done(account, clones...)
 			}
 		}
@@ -920,13 +953,12 @@ func uninstallRepo(ctx context.Context, svc install.Machine, c common, repo stri
 			exit = 1
 		case fateAskHome:
 			s := resolve(home)
-			err := s.cause
-			if err == nil {
-				err = dev(s, rec)
-			}
-			if err != nil {
-				keep(rec, err.Error())
+			if s.cause != nil {
+				keep(rec, s.cause.Error())
 				exit = 1
+				continue
+			}
+			if !revokeIfUnused(svcAccount(home, cid), rec, saved.Server == "", func() error { return dev(s, rec) }) {
 				continue
 			}
 			// An entry that is there was not this token, or cannot be read.
@@ -1251,6 +1283,8 @@ func identify(ctx context.Context, repo string) identity {
 	}
 	return identity{common: common, cloneID: id}
 }
+
+var errLoginInUse = errors.New("another repo may now use this login")
 
 type uninstallEntry struct {
 	account string

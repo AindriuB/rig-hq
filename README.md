@@ -414,7 +414,8 @@ revokes its service tokens where safe. It keeps the service, developer login,
 history and event positions. An owner rule cannot turn it back on. Use
 `install --repo DIR` or an explicit `allow` for that exact repo and server.
 A deny rule still wins. If revocation fails, retry the command or follow
-the printed instructions for the token ID.
+the printed instructions for the token ID. If another repo starts using
+the login during uninstall, the final check keeps it and exits 1.
 If an unreadable saved folder leaves token ownership uncertain, uninstall
 keeps the token, names it, exits 1 and suggests retrying
 `rig-relay uninstall --repo OLD_DIR` once the folder is readable.
@@ -554,8 +555,10 @@ prints nothing for 60 seconds during a scan, the relay stops it and retries.
 **Delivery and gaps.** Large scans use a private temporary file after roughly
 4 MiB of buffered events. Allow space for the remaining scan in the system
 temporary directory. The relay advances its cursor only after every batch
-has a complete receipt. A receipt can list up to 4,096 missing ranges and
-stays under 1 MiB. `gapsTruncated: true` means more ranges exist.
+has a complete receipt. If a proxy returns a malformed success response,
+a continuous run retries the same batch with backoff. A one-off run
+(`--once`) exits 1 with the cursor unchanged. A receipt can list up to
+4,096 missing ranges and stays under 1 MiB. `gapsTruncated: true` means more ranges exist.
 Duplicate deliveries update source liveness and rebuild missing task rows. A task's `ingestedAt` changes
 when new events are projected or an administrator runs `admin reproject`.
 

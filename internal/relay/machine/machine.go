@@ -60,6 +60,37 @@ func Load(path string) (File, error) {
 // Update applies fn to the file under an exclusive lock and writes it back
 // (0600, temp file then rename). An error from fn writes nothing.
 func Update(path string, fn func(*File) error) error {
+	return withLocked(path, func(target string, f File) error {
+		if err := fn(&f); err != nil {
+			return err
+		}
+		// Never write a file that Load would refuse.
+		if err := f.validate(); err != nil {
+			return err
+		}
+		// The encoder stores invalid UTF-8 as U+FFFD, so an off record would no
+		// longer match. Sprint copies every string field's bytes as they are.
+		if !utf8.ValidString(fmt.Sprint(f)) {
+			return fmt.Errorf("write %s: a name or path is not valid UTF-8", target)
+		}
+		var out bytes.Buffer
+		enc := json.NewEncoder(&out)
+		enc.SetIndent("", "  ")
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(f); err != nil {
+			return err
+		}
+		return replace(target, out.Bytes())
+	})
+}
+
+// WithLocked reads the current settings and excludes Update until fn returns.
+// The callback must not call Update or wait for a pair lock.
+func WithLocked(path string, fn func(File) error) error {
+	return withLocked(path, func(_ string, f File) error { return fn(f) })
+}
+
+func withLocked(path string, fn func(string, File) error) error {
 	target, err := resolve(path)
 	if err != nil {
 		return err
@@ -77,26 +108,7 @@ func Update(path string, fn func(*File) error) error {
 	if err != nil {
 		return err
 	}
-	if err := fn(&f); err != nil {
-		return err
-	}
-	// Never write a file that Load would refuse.
-	if err := f.validate(); err != nil {
-		return err
-	}
-	// The encoder stores invalid UTF-8 as U+FFFD, so an off record would no
-	// longer match. Sprint copies every string field's bytes as they are.
-	if !utf8.ValidString(fmt.Sprint(f)) {
-		return fmt.Errorf("write %s: a name or path is not valid UTF-8", target)
-	}
-	var out bytes.Buffer
-	enc := json.NewEncoder(&out)
-	enc.SetIndent("", "  ")
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(f); err != nil {
-		return err
-	}
-	return replace(target, out.Bytes())
+	return fn(target, f)
 }
 
 func read(path string) (File, error) {
