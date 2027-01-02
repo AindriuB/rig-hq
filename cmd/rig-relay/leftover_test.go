@@ -1308,16 +1308,16 @@ func TestMachineCmdLeftoverAListedEntry(t *testing.T) { // AC6, row 29b
 	}
 }
 
-// f-m7j3 (2): a record that is off needs no look at its git directory.
+// The off record does not keep B's entry live (f-m7j3), but it cannot
+// settle ownership of the saved token at A while the folder is unreadable.
 func TestMachineCmdLeftoverAnOffRecordThatCannotBeRead(t *testing.T) { // AC6, row 29b
 	l, z := sharedWithZ(t, true)
 	l.editMachine(func(f *machine.File) { f.Repos[len(f.Repos)-1].On = false })
 	shut(t, z)
-	before := len(l.revokes())
-	code, all := l.uninstall("--server", l.b)
-	if got := l.revokes(); code != 0 || len(got) != before+1 || !slices.Contains(got, "B b-id svc-b-id") {
-		t.Errorf("exit %d, revokes %q: %s", code, got, all)
-	}
+	all := l.check(l.cid, "old-id", want{
+		exit: 1, revokes: []string{"B b-id svc-b-id"}, printed: true, kept: true,
+	}, "--server", l.b)
+	contain(t, all, l.listed(z), "cannot tell", "Retry when the saved folder is readable")
 }
 
 // linked is a directory root/a that is a link to root/b.
@@ -1827,4 +1827,104 @@ func TestMachineCmdLeftoverAnUnknownTokenIsPrintedOnce(t *testing.T) { // AC6
 	if n := strings.Count(all, "rig-hq admin token revoke old-id"); n != 1 {
 		t.Errorf("printed %d times: %s", n, all)
 	}
+}
+
+// O5b: the saved path might still have the clone, but we cannot check.
+func TestMachineCmdLeftoverUnreadableSavedFolder(t *testing.T) {
+	setup := func(t *testing.T) (*leftover, string) {
+		t.Helper()
+		l := newLeftover(t)
+		old := l.copyRepo(l.repo)
+		l.old(l.a, l.cid, old, "old-id")
+		shut(t, filepath.Dir(old))
+		if _, err := os.Stat(old); !errors.Is(err, fs.ErrPermission) {
+			t.Fatalf("want an inaccessible saved folder, got %v", err)
+		}
+		return l, old
+	}
+	check := func(t *testing.T, l *leftover, old string) string {
+		t.Helper()
+		all := l.none(1)
+		contain(t, all, l.listed(old), "cannot tell", "permission denied", "Retry when the saved folder is readable")
+		if strings.Contains(all, "admin token revoke old-id") || l.saved().Clones[l.cid].Path != old {
+			t.Errorf("expected a retry at the saved path: %s", all)
+		}
+		return all
+	}
+	for _, gone := range []bool{false, true} {
+		t.Run(fmt.Sprintf("retry gone=%t", gone), func(t *testing.T) {
+			l, old := setup(t)
+			check(t, l, old)
+			if err := os.Chmod(filepath.Dir(old), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if gone {
+				if err := os.RemoveAll(old); err != nil {
+					t.Fatal(err)
+				}
+				all := l.check(l.cid, "old-id", want{revokes: []string{"A old-id tok"}})
+				contain(t, all, "service token revoked")
+			} else {
+				contain(t, l.none(0), l.listed(old))
+			}
+		})
+	}
+	t.Run("claim names the saved folder", func(t *testing.T) {
+		l, old := setup(t)
+		if err := state.WriteClaim(filepath.Join(l.repo, ".git"), state.Claim{ID: l.cid, Path: filepath.Join(old, ".git")}); err != nil {
+			t.Fatal(err)
+		}
+		check(t, l, old)
+	})
+	t.Run("derived entry beside the saved id", func(t *testing.T) {
+		l, old := setup(t)
+		account := l.entry(l.a, l.cid, "entry-id")
+		all := check(t, l, old)
+		contain(t, all, strings.Replace(l.listed(old), "old-id", "entry-id", 1))
+		if !l.hasK(account) {
+			t.Error("derived entry removed")
+		}
+	})
+	t.Run("only a derived entry", func(t *testing.T) {
+		l, old := setup(t)
+		l.old(l.a, l.cid, old, "")
+		account := l.entry(l.a, l.cid, "entry-id")
+		code, all := l.uninstall()
+		if code != 1 || len(l.revokes()) != 0 || !l.hasK(account) || l.saved().Clones[l.cid].Path != old {
+			t.Errorf("exit %d, revokes %q: %s", code, l.revokes(), all)
+		}
+		contain(t, all, strings.Replace(l.listed(old), "old-id", "entry-id", 1), "cannot tell", "permission denied")
+	})
+	for _, saved := range []bool{false, true} {
+		t.Run(fmt.Sprintf("live entry saved server=%t", saved), func(t *testing.T) {
+			l, old := setup(t)
+			// Keep the clone here so the live login, not a held clone,
+			// settles the token after the saved path has been checked.
+			common := filepath.Join(l.repo, ".git")
+			if err := state.WriteClaim(common, state.Claim{ID: l.cid, Path: common}); err != nil {
+				t.Fatal(err)
+			}
+			server := l.a
+			if !saved {
+				l.old("", l.cid, old, "old-id")
+				server = l.b
+			}
+			account := l.entry(server, l.cid, "old-id")
+			l.live(server, account)
+			all := l.none(0, "--server", l.a)
+			if strings.Contains(all, "old-id") || strings.Contains(all, old) || !l.hasK(account) {
+				t.Errorf("live token: %s", all)
+			}
+		})
+	}
+	t.Run("own record names the entry", func(t *testing.T) {
+		l, _ := setup(t)
+		account := l.entry(l.a, l.cid, "old-id")
+		l.own(l.a, account)
+		all := l.check(l.cid, "old-id", want{revokes: []string{"A old-id svc-old-id"}})
+		contain(t, all, "service token revoked")
+		if l.hasK(account) {
+			t.Error("revoked entry remains")
+		}
+	})
 }
