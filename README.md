@@ -551,12 +551,20 @@ rig refs change, when there is no saved position or when it detects sleep.
 It also scans on the first cycle after five minutes without a scan. If rig
 prints nothing for 60 seconds during a scan, the relay stops it and retries.
 
+**Delivery and gaps.** Large scans use a private temporary file after roughly
+4 MiB of buffered events. Allow space for the remaining scan in the system
+temporary directory. The relay advances its cursor only after every batch
+has a complete receipt. A receipt can list up to 4,096 missing ranges and
+stays under 1 MiB. `gapsTruncated: true` means more ranges exist.
+Duplicate deliveries update source liveness and rebuild missing task rows. A task's `ingestedAt` changes
+when new events are projected or an administrator runs `admin reproject`.
+
 **Workflow definition.** At start, and again when the workflow file,
 `~/.rig/config.json` or the git config changes, the relay runs
 `rig workflow show --json`, and sends the workflow name, version and declared
 definition (`initial`, `transitions`, final states) in the ingest envelope's
 `source.workflow`. rig's `$` pseudo-states, such as `$previous`, are left out.
-It logs `workflow ... definition=sent`, or `definition=none reason=...` when
+It logs `workflow ... definition=prepared`, or `definition=none reason=...` when
 rig gives no usable definition. The relay needs a workflow name and version
 to start sending, but the definition is optional. rig-hq drops an
 invalid definition with a warning and still commits the events. When one event

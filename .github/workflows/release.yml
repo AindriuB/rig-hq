@@ -45,6 +45,13 @@ jobs:
       - run: go test ./...
         env:
           RIGHQ_TEST_DATABASE_URL: postgres://postgres@127.0.0.1:5432/postgres?sslmode=disable
+      - run: go install github.com/AindriuB/rig/cmd/rig@v1.6.0
+      - name: Verify registration and recreation with the current writer
+        run: go test -count=1 ./internal/relay/repos
+        env:
+          RIGHQ_REQUIRE_REGISTRATION: '1'
+      - name: Check relay concurrency
+        run: go test -race -count=1 -run 'Test(NewIDCannotSkip|ServeStartsAgainAfterAFailedScan|GateIsAskedAfterATokenRefresh|.*Lock)' ./internal/relay/{client,state,multi}
   release:
     needs: [check-tag, test]
     runs-on: ubuntu-latest
