@@ -479,3 +479,14 @@ func TestRulesTheFoldersOfARuleAreKeptInTheFile(t *testing.T) { // off rule, 7
 		t.Errorf("a rule without the field: %+v", d)
 	}
 }
+
+func TestOffRecordWinsInEitherOrder(t *testing.T) {
+	for _, on := range []bool{false, true} {
+		f := File{V: 1, Rules: []Rule{allow("github.com/me/*", home, "T")}, Repos: []Repo{
+			{Server: home, CommonDir: dir, On: on}, {Server: home, CommonDir: dir, On: !on},
+		}}
+		if d := decide(t, f, home, rem("origin", "github.com/me/a")); d.Why != TurnedOff || d.Allowed {
+			t.Fatal(d)
+		}
+	}
+}

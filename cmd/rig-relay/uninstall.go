@@ -668,47 +668,21 @@ func uninstallRepo(ctx context.Context, svc install.Machine, c common, repo stri
 	}
 
 	// Every fate is decided before the first DELETE.
-	entries := make([]struct {
-		k    credential
-		s    *settings
-		err  error
-		live liveness
-	}, len(targets))
-	for i, tg := range targets {
-		e := &entries[i]
-		e.k, e.s, e.err = look(tg.server, tg.account)
-		e.live = uses(tg.account)
-	}
-	// carries says whether the saved id of clone cid goes with the entry at
-	// account, which holds held. With a saved server, the entry at home replaced
-	// the saved id, whatever it holds; no other server's does.
-	carries := func(cid, account, held string) bool {
-		if saved.Server != "" {
-			return account == svcAccount(home, cid)
-		}
-		return held == saved.Clones[cid].ServiceTokenID
-	}
-	fates := map[string]fate{} // of the saved ids, by clone
-	states := map[string]entryState{}
+	entries := inspectEntries(targets, look, uses)
+	evidence := map[string]savedLogin{}
 	for _, cid := range cids {
 		rec := saved.Clones[cid].ServiceTokenID
 		if rec == "" {
 			continue
 		}
 		account := svcAccount(home, cid)
-		states[cid] = stateOf(home, account, rec)
-		wEntryHolds := false
-		for i, tg := range targets {
-			e := entries[i]
-			// An entry that gives no token has no id, so it never holds rec.
-			wEntryHolds = wEntryHolds || e.live == liveNo && e.k.ID == rec && carries(cid, tg.account, e.k.ID)
-		}
-		holderLive := liveNo // ids are not compared where a server is saved
+		login := savedLogin{ours: ours(cid), state: stateOf(home, account, rec), homeLive: uses(account)}
 		if saved.Server == "" {
-			holderLive = holder(cid, rec)
+			login.holderLive = holder(cid, rec)
 		}
-		fates[cid] = fateOf(ours(cid), saved.Server != "", wEntryHolds, states[cid], uses(account), holderLive)
+		evidence[cid] = login
 	}
+	fates := planSavedTokens(saved, home, evidence, entries)
 	// loginLive says whether the token that the saved clone speaks of is the
 	// login of a repo that is there.
 	loginLive := func(cid, rec string) bool {
@@ -719,17 +693,10 @@ func uninstallRepo(ctx context.Context, svc install.Machine, c common, repo stri
 	}
 	// listed keeps the retry command for the saved folder in either case.
 	listed := func(cid, id string) {
-		if err := unreadFolder[cid]; err != nil {
-			fmt.Fprintf(stderr, "rig-relay: uninstall: cannot tell who owns the token. Could not read %s: %v\nRetry when the saved folder is readable.\n", saved.Clones[cid].Path, err)
+		if reportSavedToken(stderr, saved, cid, id, unreadFolder[cid], again(saved.Clones[cid].Path)) {
 			exit = 1
 		}
-		what := "a service token of clone " + cid + " may still be live"
-		if id != "" {
-			what = "a service token " + id + " may still be live (clone " + cid + ")"
-		}
-		fmt.Fprintf(stderr, "%s; revoke it with: %s\n", what, again(saved.Clones[cid].Path))
 	}
-
 	var secrets []string
 	mayBeLive := func(id string) {
 		fmt.Fprintf(stderr, "the service token %s may be live; revoke it with: rig-hq admin token revoke %s\n", id, id)
@@ -912,7 +879,7 @@ func uninstallRepo(ctx context.Context, svc install.Machine, c common, repo stri
 			continue
 		}
 		e := entries[i]
-		k, s, account := e.k, e.s, tg.account
+		k, account := e.k, tg.account
 		switch {
 		case e.live == liveUnknown:
 			exit = 1
@@ -922,21 +889,19 @@ func uninstallRepo(ctx context.Context, svc install.Machine, c common, repo stri
 		default:
 			var clones []string
 			for _, cid := range slices.Sorted(maps.Keys(fates)) {
-				if fates[cid] == fateWithEntry && carries(cid, account, k.ID) {
+				if fates[cid] == fateWithEntry && carriesSaved(saved, home, cid, account, k.ID) {
 					clones = append(clones, cid)
 				}
 			}
-			// Its own token revokes it: a 404 is a success, a 401 falls back to dev.
-			secrets = append(secrets, k.Token)
-			err := revokeOwn(ctx, s.cfg.Server, k.Token, k.ID)
-			if code, _ := apiStatus(err); code == http.StatusUnauthorized {
-				err = dev(s, k.ID)
-			}
-			if err != nil {
-				keep(k.ID, err.Error())
+			// Recheck other folders after planning, immediately before revocation.
+			if live(account, own) != liveNo {
+				keep(k.ID, "another repo may use this login")
 				exit = 1
-			} else if err := s.st.Delete(ctx, account); err != nil {
-				keep(k.ID, "delete the keychain entry: "+err.Error())
+				continue
+			}
+			secrets = append(secrets, k.Token)
+			if err := revokeEntry(ctx, e, dev); err != nil {
+				keep(k.ID, err.Error())
 				exit = 1
 			} else {
 				done(account, clones...)
@@ -966,7 +931,7 @@ func uninstallRepo(ctx context.Context, svc install.Machine, c common, repo stri
 			}
 			// An entry that is there was not this token, or cannot be read.
 			account := ""
-			if states[cid] == entryMissing {
+			if evidence[cid].state == entryMissing {
 				account = svcAccount(home, cid)
 			}
 			done(account, cid)
@@ -1285,4 +1250,80 @@ func identify(ctx context.Context, repo string) identity {
 		return identity{common: common, cause: errors.New("the clone-id file is empty")}
 	}
 	return identity{common: common, cloneID: id}
+}
+
+type uninstallEntry struct {
+	account string
+	k       credential
+	s       *settings
+	err     error
+	live    liveness
+}
+
+func inspectEntries(targets []target, look func(string, string) (credential, *settings, error), uses func(string) liveness) []uninstallEntry {
+	entries := make([]uninstallEntry, len(targets))
+	for i, tg := range targets {
+		e := &entries[i]
+		e.account = tg.account
+		e.k, e.s, e.err = look(tg.server, tg.account)
+		e.live = uses(tg.account)
+	}
+	return entries
+}
+
+// Each server has its own token namespace. Compare IDs across entries only
+// when the old configuration did not identify a server.
+func carriesSaved(saved relayconf.Saved, home, cid, account, held string) bool {
+	if saved.Server != "" {
+		return account == svcAccount(home, cid)
+	}
+	return held == saved.Clones[cid].ServiceTokenID
+}
+
+type savedLogin struct {
+	ours                 bool
+	state                entryState
+	homeLive, holderLive liveness
+}
+
+// planSavedTokens uses only the gathered evidence. No credential lookup
+// or network call may change the plan halfway through revocation.
+func planSavedTokens(saved relayconf.Saved, home string, evidence map[string]savedLogin, entries []uninstallEntry) map[string]fate {
+	fates := make(map[string]fate, len(evidence))
+	for cid, login := range evidence {
+		rec := saved.Clones[cid].ServiceTokenID
+		held := slices.ContainsFunc(entries, func(e uninstallEntry) bool {
+			return e.live == liveNo && e.k.ID == rec && carriesSaved(saved, home, cid, e.account, e.k.ID)
+		})
+		fates[cid] = fateOf(login.ours, saved.Server != "", held, login.state, login.homeLive, login.holderLive)
+	}
+	return fates
+}
+
+// Delete the local entry only after the server confirms the revocation.
+// revokeOwn accepts a missing token. Only a 401 permits developer fallback.
+func revokeEntry(ctx context.Context, e uninstallEntry, dev func(*settings, string) error) error {
+	err := revokeOwn(ctx, e.s.cfg.Server, e.k.Token, e.k.ID)
+	if code, _ := apiStatus(err); code == http.StatusUnauthorized {
+		err = dev(e.s, e.k.ID)
+	}
+	if err != nil {
+		return err
+	}
+	if err := e.s.st.Delete(ctx, e.account); err != nil {
+		return fmt.Errorf("delete the keychain entry: %w", err)
+	}
+	return nil
+}
+
+func reportSavedToken(stderr io.Writer, saved relayconf.Saved, cid, id string, unread error, retry string) bool {
+	if unread != nil {
+		fmt.Fprintf(stderr, "rig-relay: uninstall: cannot tell who owns the token. Could not read %s: %v\nRetry when the saved folder is readable.\n", saved.Clones[cid].Path, unread)
+	}
+	what := "a service token of clone " + cid + " may still be live"
+	if id != "" {
+		what = "a service token " + id + " may still be live (clone " + cid + ")"
+	}
+	fmt.Fprintf(stderr, "%s; revoke it with: %s\n", what, retry)
+	return unread != nil
 }

@@ -410,8 +410,8 @@ func machineStore(cfg *relayconf.Config, c common, getenv func(string) string, f
 	}
 }
 
-// recordOf is the last record of the git directory and server, as the decision
-// reads them.
+// recordOf returns the last matching settings. Decide checks every matching
+// record and an off record takes precedence.
 func recordOf(f machine.File, gitDir, server string) (machine.Repo, bool) {
 	for i := len(f.Repos) - 1; i >= 0; i-- {
 		if r := f.Repos[i]; r.Server == server && filepath.Clean(r.CommonDir) == gitDir {
