@@ -458,7 +458,7 @@ func (s *hq) serve(w http.ResponseWriter, r *http.Request) {
 				s.got[e.Event.ID], s.repoOf[e.Event.ID] = time.Now(), m.Source.Repo
 			}
 		}
-		reply(200, map[string]any{"accepted": len(m.Events)})
+		reply(200, map[string]any{"accepted": len(m.Events), "duplicates": 0, "gaps": []any{}})
 	case r.URL.Path == "/v1/me":
 		me := map[string]any{"subject": "dev", "mode": s.mode, "scopes": []string{"rig.read"}, "teams": s.teams}
 		if repo := r.URL.Query().Get("repo"); repo != "" {
@@ -537,13 +537,16 @@ func (s *hq) has(id string) bool {
 	return ok
 }
 
-func eventually(t *testing.T, d time.Duration, what string, ok func() bool) {
+func eventually(t *testing.T, d time.Duration, what string, ok func() bool, detail ...func() string) {
 	t.Helper()
 	for end := time.Now().Add(d); ; time.Sleep(20 * time.Millisecond) {
 		if ok() {
 			return
 		}
 		if time.Now().After(end) {
+			for _, read := range detail {
+				what += "; status " + read()
+			}
 			t.Fatalf("not within %s: %s", d, what)
 		}
 	}
@@ -552,7 +555,33 @@ func eventually(t *testing.T, d time.Duration, what string, ok func() bool) {
 // arrives waits for the event at s.
 func (h *harness) arrives(s *hq, id string, d time.Duration) {
 	h.t.Helper()
-	eventually(h.t, d, "event "+id+" at the server; status "+h.dump(), func() bool { return s.has(id) })
+	var history []string
+	var last string
+	var next time.Time
+	eventually(h.t, d, "event "+id+" at the server", func() bool {
+		if s.has(id) {
+			return true
+		}
+		now := time.Now()
+		if now.After(next) {
+			next = now.Add(250 * time.Millisecond)
+			st, _ := ReadStatus(StatusPath(h.machine))
+			var states []string
+			for _, p := range st.Pairs {
+				if p.Server == s.url() {
+					states = append(states, p.CommonDir+"="+p.State)
+				}
+			}
+			if current := strings.Join(states, ", "); current != last {
+				last = current
+				history = append(history, now.Format(time.RFC3339Nano)+" "+current)
+				if len(history) > 5 {
+					history = history[1:]
+				}
+			}
+		}
+		return false
+	}, func() string { return strings.Join(history, "\n") + "\n" + h.dump() })
 }
 
 func (h *harness) dump() string {
@@ -577,9 +606,9 @@ func (h *harness) pair(r *testRepo, server string) (Pair, bool) {
 func (h *harness) state(r *testRepo, server, state string, d time.Duration) Pair {
 	h.t.Helper()
 	var p Pair
-	eventually(h.t, d, fmt.Sprintf("%s is %s; status %s", r.name, state, h.dump()), func() bool {
+	eventually(h.t, d, fmt.Sprintf("%s is %s", r.name, state), func() bool {
 		p, _ = h.pair(r, server)
 		return p.State == state
-	})
+	}, h.dump)
 	return p
 }

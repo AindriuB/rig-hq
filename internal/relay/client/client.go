@@ -61,9 +61,10 @@ type Gap struct {
 
 // Result is the server's answer to an accepted batch.
 type Result struct {
-	Accepted   int   `json:"accepted"`
-	Duplicates int   `json:"duplicates"`
-	Gaps       []Gap `json:"gaps"`
+	Accepted      int   `json:"accepted"`
+	Duplicates    int   `json:"duplicates"`
+	Gaps          []Gap `json:"gaps"`
+	GapsTruncated bool  `json:"gapsTruncated,omitempty"`
 }
 
 // Class says what the loop should do about an error.
@@ -207,6 +208,7 @@ func (c *Client) post(ctx context.Context, src Source, items []Item, refreshed *
 			a.Accepted += b.Accepted
 			a.Duplicates += b.Duplicates
 			a.Gaps = append(a.Gaps, b.Gaps...)
+			a.GapsTruncated = a.GapsTruncated || b.GapsTruncated
 			return a, nil
 		// An ended context keeps the first failure: a refresh could only lose its cause.
 		case e.Class == Unauthorized && !*refreshed && ctx.Err() == nil:
@@ -267,13 +269,12 @@ func (c *Client) once(ctx context.Context, src Source, items []Item) (Result, er
 		return Result{}, &Error{Class: Retryable, Detail: "transport error: " + redact(err.Error(), tok)}
 	}
 	defer resp.Body.Close()
-	body, rerr := io.ReadAll(io.LimitReader(resp.Body, maxResponse))
+	body, rerr := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
 	if resp.StatusCode == http.StatusOK {
-		var r Result
-		if rerr != nil || json.Unmarshal(body, &r) != nil {
-			return Result{}, &Error{Class: Retryable, Status: 200, Detail: "unreadable response body"}
+		if rerr != nil {
+			return Result{}, &Error{Class: Retryable, Status: 200, Detail: "reading acknowledgement failed"}
 		}
-		return r, nil
+		return receipt(body, len(items))
 	}
 	e := &Error{Status: resp.StatusCode, RetryAfter: retryAfter(resp.Header.Get("Retry-After"))}
 	var p struct {
@@ -321,4 +322,21 @@ func retryAfter(v string) time.Duration {
 		return maxRetryAfter
 	}
 	return time.Duration(n) * time.Second
+}
+
+// Validate each split independently before the loop promotes its scratch cursor.
+func receipt(body []byte, sent int) (Result, error) {
+	var ack struct {
+		Accepted, Duplicates *int
+		Gaps                 []Gap
+		GapsTruncated        bool
+	}
+	if len(body) > maxResponse {
+		return Result{}, &Error{Class: Rejected, Status: 200, Detail: "acknowledgement exceeds 1 MiB; check server gap reporting"}
+	}
+	if json.Unmarshal(body, &ack) != nil || ack.Accepted == nil || ack.Duplicates == nil || ack.Gaps == nil ||
+		*ack.Accepted < 0 || *ack.Accepted > sent || *ack.Duplicates != sent-*ack.Accepted {
+		return Result{}, &Error{Class: Rejected, Status: 200, Detail: fmt.Sprintf("invalid acknowledgement for %d events; check the server URL and response", sent)}
+	}
+	return Result{Accepted: *ack.Accepted, Duplicates: *ack.Duplicates, Gaps: ack.Gaps, GapsTruncated: ack.GapsTruncated}, nil
 }

@@ -488,7 +488,7 @@ func TestSharedLoginReportFailureSaysWhy(t *testing.T) { // AC9
 	withChecks(e)
 	in.reply = func(n int, w http.ResponseWriter) {
 		if n == 0 {
-			io.WriteString(w, `{"accepted":3}`)
+			io.WriteString(w, `{"accepted":3,"duplicates":0,"gaps":[]}`)
 			return
 		}
 		w.WriteHeader(401)

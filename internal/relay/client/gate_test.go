@@ -29,7 +29,10 @@ func newRecorder(t *testing.T) *recorder {
 	t.Setenv("HOME", t.TempDir())
 	r := &recorder{}
 	r.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
-		var body struct{ Source struct{ Repo string } }
+		var body struct {
+			Source struct{ Repo string }
+			Events []json.RawMessage
+		}
 		b, _ := io.ReadAll(q.Body)
 		_ = json.Unmarshal(b, &body)
 		r.mu.Lock()
@@ -40,7 +43,7 @@ func newRecorder(t *testing.T) *recorder {
 			r.reply(n, w)
 			return
 		}
-		fmt.Fprint(w, `{"accepted":1}`)
+		fmt.Fprintf(w, `{"accepted":%d,"duplicates":0,"gaps":[]}`, len(body.Events))
 	}))
 	t.Cleanup(r.srv.Close)
 	return r
@@ -101,7 +104,7 @@ func TestGateIsAskedForEachHalfOfASplit(t *testing.T) {
 		sizes := []int{413, 413, 200, 200, 413, 200, 200}
 		r.reply = func(n int, w http.ResponseWriter) {
 			w.WriteHeader(sizes[n])
-			fmt.Fprint(w, `{"accepted":1}`)
+			fmt.Fprint(w, `{"accepted":1,"duplicates":0,"gaps":[]}`)
 		}
 		tk := &countingTokens{}
 		c := &client.Client{BaseURL: r.srv.URL, Tokens: tk, Gate: gate(tc.allow)}
@@ -126,7 +129,7 @@ func TestGateIsAskedAfterATokenRefresh(t *testing.T) {
 				w.WriteHeader(http.StatusUnauthorized)
 				return
 			}
-			fmt.Fprint(w, `{}`)
+			fmt.Fprint(w, `{"accepted":0,"duplicates":0,"gaps":[]}`)
 		}
 		c := &client.Client{BaseURL: r.srv.URL, Tokens: tk, Gate: gate(tc.allow)}
 		_, err := c.Post(context.Background(), client.Source{}, nil)

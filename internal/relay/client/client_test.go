@@ -114,7 +114,7 @@ func TestBaseURLSlash(t *testing.T) {
 	var paths []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		paths = append(paths, r.URL.Path)
-		_, _ = w.Write([]byte(`{}`))
+		_, _ = w.Write([]byte(`{"accepted":0,"duplicates":0,"gaps":[]}`))
 	}))
 	defer srv.Close()
 	for _, u := range []string{srv.URL, srv.URL + "/"} {
@@ -152,7 +152,7 @@ func TestBatchBytesExact(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
 		n = len(b)
-		_, _ = w.Write([]byte(`{}`))
+		_, _ = w.Write([]byte(`{"accepted":2,"duplicates":0,"gaps":[]}`))
 	}))
 	defer srv.Close()
 	if _, err := newClient(srv.URL, &tokens{"t"}).Post(ctx, src, []client.Item{it, it}); err != nil {
@@ -194,7 +194,7 @@ func TestSplitOn413(t *testing.T) {
 			problem(w, 413, "BODY_TOO_LARGE", nil)
 			return
 		}
-		_, _ = fmt.Fprintf(w, `{"accepted":%d,"duplicates":1}`, len(env.Events))
+		_, _ = fmt.Fprintf(w, `{"accepted":%d,"duplicates":1,"gaps":[]}`, len(env.Events)-1)
 	}))
 	defer srv.Close()
 	items := make([]client.Item, 4)
@@ -205,7 +205,7 @@ func TestSplitOn413(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Accepted != 4 || res.Duplicates != 2 {
+	if res.Accepted != 2 || res.Duplicates != 2 {
 		t.Fatalf("result %+v", res)
 	}
 	if fmt.Sprint(sizes) != "[4 2 2]" {
@@ -223,7 +223,7 @@ func TestSplitOn413OffsetsEventIndexes(t *testing.T) {
 		case len(env.Events) == 2 && strings.Contains(string(env.Events[1]), "bad"):
 			problem(w, 422, "INVALID_EVENTS", map[string]any{"errors": []map[string]any{{"index": 1, "id": "E3", "field": "event", "reason": "bad"}}})
 		default:
-			_, _ = fmt.Fprintf(w, `{"accepted":%d}`, len(env.Events))
+			_, _ = fmt.Fprintf(w, `{"accepted":%d,"duplicates":0,"gaps":[]}`, len(env.Events))
 		}
 	}))
 	defer srv.Close()
@@ -305,7 +305,7 @@ func TestInvalidEventsAndUnreadable(t *testing.T) {
 	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(`not json`)) }))
 	defer bad.Close()
 	_, err = newClient(bad.URL, &tokens{"t"}).Post(ctx, src, nil)
-	if !errors.As(err, &e) || e.Class != client.Retryable {
+	if !errors.As(err, &e) || e.Class != client.Rejected {
 		t.Fatalf("got %#v", err)
 	}
 }
@@ -332,12 +332,12 @@ func TestRefreshOnce(t *testing.T) {
 			problem(w, 401, "UNAUTHENTICATED", nil)
 			return
 		}
-		_, _ = w.Write([]byte(`{"accepted":1}`))
+		_, _ = w.Write([]byte(`{"accepted":0,"duplicates":0,"gaps":[]}`))
 	}))
 	defer srv.Close()
 	rf := &refreshing{tokens: tokens{"old"}}
 	res, err := newClient(srv.URL, rf).Post(ctx, src, nil)
-	if err != nil || res.Accepted != 1 || rf.calls != 1 || len(auths) != 2 {
+	if err != nil || res.Accepted != 0 || rf.calls != 1 || len(auths) != 2 {
 		t.Fatalf("res=%+v err=%v calls=%d auths=%v", res, err, rf.calls, auths)
 	}
 }
@@ -441,7 +441,7 @@ func TestSourceEnvironmentMember(t *testing.T) {
 	var got []byte
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		got, _ = io.ReadAll(r.Body)
-		_, _ = w.Write([]byte(`{}`))
+		_, _ = w.Write([]byte(`{"accepted":1,"duplicates":0,"gaps":[]}`))
 	}))
 	defer srv.Close()
 	it := client.Item{Event: json.RawMessage(`{"a":1}`)}
@@ -471,7 +471,7 @@ func TestBatchSizeIncludesEnvironment(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
 		n = len(b)
-		_, _ = w.Write([]byte(`{}`))
+		_, _ = w.Write([]byte(`{"accepted":1,"duplicates":0,"gaps":[]}`))
 	}))
 	defer srv.Close()
 	it := client.Item{Event: json.RawMessage(`{"a":1}`)}
@@ -499,7 +499,7 @@ func TestSourceDefinitionMember(t *testing.T) {
 	var got []byte
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		got, _ = io.ReadAll(r.Body)
-		_, _ = w.Write([]byte(`{}`))
+		_, _ = w.Write([]byte(`{"accepted":1,"duplicates":0,"gaps":[]}`))
 	}))
 	defer srv.Close()
 	it := client.Item{Event: json.RawMessage(`{"a":1}`)}
@@ -555,7 +555,7 @@ func TestNearLimitDefinitionUnescaped(t *testing.T) {
 	var got []byte
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		got, _ = io.ReadAll(r.Body)
-		_, _ = w.Write([]byte(`{}`))
+		_, _ = w.Write([]byte(`{"accepted":1,"duplicates":0,"gaps":[]}`))
 	}))
 	defer srv.Close()
 	s := src
@@ -649,5 +649,38 @@ func TestSharedLoginEndedContextKeepsTheFirstCause(t *testing.T) {
 	_, err := newClient("http://127.0.0.1:0", src).Post(ctx, client.Source{}, nil)
 	if !errors.Is(err, src.why) || src.refreshes != 0 {
 		t.Fatalf("err %v, cause %v, refreshes %d", err, errors.Unwrap(err), src.refreshes)
+	}
+}
+
+func TestReceiptMustAccountForEveryEvent(t *testing.T) {
+	for _, body := range []string{"null", "{}", `{"accepted":1,"duplicates":0}`, `{"accepted":1,"duplicates":null,"gaps":[]}`, `{"accepted":0,"duplicates":0,"gaps":[]}`, `{"accepted":2,"duplicates":-1,"gaps":[]}`, strings.Repeat(" ", 1<<20) + "{}"} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, body) }))
+		_, err := newClient(srv.URL, &tokens{"t"}).Post(ctx, src, []client.Item{{Event: json.RawMessage("{}")}})
+		srv.Close()
+		var e *client.Error
+		if !errors.As(err, &e) || e.Class != client.Rejected {
+			t.Fatalf("length %d: %v", len(body), err)
+		}
+	}
+}
+
+func TestInvalidSecondSplitReceipt(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct{ Events []struct{ Task string } }
+		json.NewDecoder(r.Body).Decode(&body)
+		if len(body.Events) > 1 {
+			w.WriteHeader(413)
+			return
+		}
+		if body.Events[0].Task == "b" {
+			io.WriteString(w, "{}")
+			return
+		}
+		io.WriteString(w, `{"accepted":0,"duplicates":1,"gaps":[]}`)
+	}))
+	defer srv.Close()
+	_, err := newClient(srv.URL, &tokens{"t"}).Post(ctx, src, []client.Item{{Task: "a", Event: json.RawMessage("{}")}, {Task: "b", Event: json.RawMessage("{}")}})
+	if err == nil {
+		t.Fatal("accepted invalid second receipt")
 	}
 }
