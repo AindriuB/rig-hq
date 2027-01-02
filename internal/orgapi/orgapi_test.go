@@ -81,9 +81,9 @@ type tk struct {
 func seed(t *testing.T, s *postgres.Store, tasks ...tk) {
 	t.Helper()
 	for _, k := range tasks {
-		fold := func([]eventlog.Event, []string) (postgres.TaskRow, bool) {
+		fold := func([]eventlog.Event, []string) (postgres.TaskRow, bool, error) {
 			return postgres.TaskRow{Slug: k.id, State: k.state, WorkflowName: k.wf, OpenBlocking: k.blocking, Rounds: k.round,
-				Developers: k.devs, Created: now.Add(-k.age), Updated: now.Add(-k.age)}, true
+				Developers: k.devs, Created: now.Add(-k.age), Updated: now.Add(-k.age)}, true, nil
 		}
 		if err := s.RefreshTask(ctx, 1, k.repo, k.id, fold); err != nil {
 			t.Fatal(err)

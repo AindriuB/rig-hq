@@ -70,7 +70,9 @@ func TestRefreshDeletes(t *testing.T) {
 	if err := s.RefreshTask(ctx, 1, "r", "T1", projection.Fold); err != nil {
 		t.Fatal(err)
 	}
-	none := func([]eventlog.Event, []string) (postgres.TaskRow, bool) { return postgres.TaskRow{}, false }
+	none := func([]eventlog.Event, []string) (postgres.TaskRow, bool, error) {
+		return postgres.TaskRow{}, false, nil
+	}
 	if err := s.RefreshTask(ctx, 1, "r", "T1", none); err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +106,7 @@ func TestRefreshSerialises(t *testing.T) {
 	projAppend(t, s, "d", projEv(1, "T1", "created", projCreated))
 	entered := make(chan struct{})
 	release := make(chan struct{})
-	blocking := func(evs []eventlog.Event, devs []string) (postgres.TaskRow, bool) {
+	blocking := func(evs []eventlog.Event, devs []string) (postgres.TaskRow, bool, error) {
 		close(entered)
 		<-release
 		return projection.Fold(evs, devs)
@@ -387,7 +389,9 @@ func TestTransitionsRepeatAndNotATask(t *testing.T) {
 	if got := projTrans(t, c); len(got) != 2 {
 		t.Fatalf("rows %+v", got)
 	}
-	none := func([]eventlog.Event, []string) (postgres.TaskRow, bool) { return postgres.TaskRow{}, false }
+	none := func([]eventlog.Event, []string) (postgres.TaskRow, bool, error) {
+		return postgres.TaskRow{}, false, nil
+	}
 	if err := s.RefreshTask(ctx, 1, "r", "T1", none); err != nil {
 		t.Fatal(err)
 	}
@@ -405,11 +409,11 @@ func TestTransitionsSetReplaced(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A fold that drops E3, keeps E2 and changes its target replaces rows.
-	edited := func(evs []eventlog.Event, devs []string) (postgres.TaskRow, bool) {
-		r, ok := projection.Fold(evs, devs)
+	edited := func(evs []eventlog.Event, devs []string) (postgres.TaskRow, bool, error) {
+		r, ok, err := projection.Fold(evs, devs)
 		r.Transitions = r.Transitions[:2]
 		r.Transitions[1].To = "changed"
-		return r, ok
+		return r, ok, err
 	}
 	if err := s.RefreshTask(ctx, 1, "r", "T1", edited); err != nil {
 		t.Fatal(err)
@@ -621,7 +625,9 @@ func TestCountersNotATaskAndConcurrent(t *testing.T) {
 	if got := projCounters(t, c); !reflect.DeepEqual(got, map[string]int64{"rounds": 1}) {
 		t.Fatalf("rows %v", got)
 	}
-	none := func([]eventlog.Event, []string) (postgres.TaskRow, bool) { return postgres.TaskRow{}, false }
+	none := func([]eventlog.Event, []string) (postgres.TaskRow, bool, error) {
+		return postgres.TaskRow{}, false, nil
+	}
 	if err := s.RefreshTask(ctx, 1, "r", "T1", none); err != nil {
 		t.Fatal(err)
 	}

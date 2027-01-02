@@ -25,22 +25,22 @@ func blocking(sev string) bool {
 // Folder returns the fold every caller uses. fs decides which transition
 // closes a task.
 func Folder(fs config.FinalStates) postgres.FoldFunc {
-	return func(events []eventlog.Event, developers []string) (postgres.TaskRow, bool) {
+	return func(events []eventlog.Event, developers []string) (postgres.TaskRow, bool, error) {
 		return fold(fs, events, developers)
 	}
 }
 
 // Fold is Folder with the default final states.
-func Fold(events []eventlog.Event, developers []string) (postgres.TaskRow, bool) {
+func Fold(events []eventlog.Event, developers []string) (postgres.TaskRow, bool, error) {
 	return fold(config.FinalStates{}, events, developers)
 }
 
 // fold folds a task log to its row. It reports false when the log has no
 // task (the repository notes log).
-func fold(fs config.FinalStates, events []eventlog.Event, developers []string) (postgres.TaskRow, bool) {
+func fold(fs config.FinalStates, events []eventlog.Event, developers []string) (postgres.TaskRow, bool, error) {
 	task, findings, notes, _ := eventlog.Fold(events)
 	if task.ID == "" {
-		return postgres.TaskRow{}, false
+		return postgres.TaskRow{}, false, nil
 	}
 	if findings == nil {
 		findings = []eventlog.Finding{}
@@ -65,7 +65,7 @@ func fold(fs config.FinalStates, events []eventlog.Event, developers []string) (
 		Review   *Review            `json:"review,omitempty"`
 	}{task, findings, notes, reviewRequest(task, events)})
 	if err != nil {
-		return postgres.TaskRow{}, false
+		return postgres.TaskRow{}, false, err
 	}
 	return postgres.TaskRow{
 		Transitions: transitions(fs, task.Workflow.Name, events),
@@ -74,7 +74,7 @@ func fold(fs config.FinalStates, events []eventlog.Event, developers []string) (
 		External: ext, PR: task.PR, OpenFindings: task.OpenFindings, OpenBlocking: openBlocking,
 		Rounds: task.Counters["rounds"], Counters: task.Counters, Developers: developers,
 		Created: task.Created, Updated: task.Updated, Doc: doc,
-	}, true
+	}, true, nil
 }
 
 // transitions lists the events eventlog.Fold applies as a created or

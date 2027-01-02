@@ -12,9 +12,9 @@ import (
 
 func orgQueryTask(t *testing.T, s *postgres.Store, repo, id, state string, devs ...string) {
 	t.Helper()
-	fold := func([]eventlog.Event, []string) (postgres.TaskRow, bool) {
+	fold := func([]eventlog.Event, []string) (postgres.TaskRow, bool, error) {
 		now := time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC)
-		return postgres.TaskRow{State: state, Developers: devs, Created: now, Updated: now}, true
+		return postgres.TaskRow{State: state, Developers: devs, Created: now, Updated: now}, true, nil
 	}
 	if err := s.RefreshTask(ctx, 1, repo, id, fold); err != nil {
 		t.Fatal(err)

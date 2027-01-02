@@ -80,14 +80,14 @@ func (e *env) seed(repo, id string, mut func(*postgres.TaskRow)) {
 		Data: json.RawMessage(`{"short":"s"}`)}
 	_, _, err := e.s.AppendEvents(ctx, 1, []postgres.EventRecord{{RepoKey: repo, TaskID: id, CloneID: "c", Developer: "dev", Event: ev}})
 	must(e.t, err)
-	fold := func(_ []eventlog.Event, devs []string) (postgres.TaskRow, bool) {
+	fold := func(_ []eventlog.Event, devs []string) (postgres.TaskRow, bool, error) {
 		r := postgres.TaskRow{RepoKey: repo, TaskID: id, Short: "s-" + id, Slug: "slug", Title: "T " + id,
 			State: "new", WorkflowName: "wf", WorkflowVersion: 1, Developers: devs, Created: base, Updated: base,
 			Doc: []byte(`{"task":{"id":"` + id + `"},"findings":[],"notes":[]}`)}
 		if mut != nil {
 			mut(&r)
 		}
-		return r, true
+		return r, true, nil
 	}
 	must(e.t, e.s.RefreshTask(ctx, 1, repo, id, fold))
 }
@@ -441,7 +441,7 @@ func TestReprojectStoredEvalAndClaim(t *testing.T) {
 	appendEvent(2, "claim", `{"action":"claim","id":"c","holder":"worker"}`)
 	appendEvent(3, "eval", `{"id":"result","stage":"tester","verdict":"pass","sha":"abc","evidence":["test.log"]}`)
 	// Simulate an existing projection from a reader that skipped both kinds.
-	must(t, e.s.RefreshTask(ctx, 1, "repo-a", "T1", func(events []eventlog.Event, devs []string) (postgres.TaskRow, bool) {
+	must(t, e.s.RefreshTask(ctx, 1, "repo-a", "T1", func(events []eventlog.Event, devs []string) (postgres.TaskRow, bool, error) {
 		for i := range events {
 			if events[i].Kind != "created" {
 				events[i].Kind = "unknown"
