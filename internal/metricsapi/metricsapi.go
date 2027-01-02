@@ -178,7 +178,7 @@ func (h *handler) flow(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	res, err := h.d.Store.FlowMetrics(r.Context(), f.realm, postgres.FlowFilter{
+	res, err := h.d.Store.FlowMetrics(r.Context(), f.realm, postgres.FlowFilter{FinalStates: h.d.FinalStates,
 		Teams: f.teams, Team: f.team, Repo: f.repo, Developer: f.developer,
 		From: from, To: to, GroupBy: groupBy, Bucket: bucket})
 	if err != nil {

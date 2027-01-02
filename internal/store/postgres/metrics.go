@@ -6,6 +6,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/AindriuB/rig-hq/internal/config"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -23,13 +24,14 @@ const (
 // [From, To). GroupBy is "", "team", "repo" or "developer"; Bucket is "",
 // "day" or "week".
 type FlowFilter struct {
-	Teams     []string
-	Team      string
-	Repo      string
-	Developer string
-	From, To  time.Time
-	GroupBy   string
-	Bucket    string
+	FinalStates config.FinalStates
+	Teams       []string
+	Team        string
+	Repo        string
+	Developer   string
+	From, To    time.Time
+	GroupBy     string
+	Bucket      string
 }
 
 // FlowRow is one aggregate: Count observations of Metric (and State for the
@@ -54,18 +56,20 @@ type FlowResult struct {
 // flowBase builds, per closed visible task in the window, its created row,
 // the row that set closed_at and the observations each metric derives from it:
 // throughput (developer of the closing row), cycle, lead and per-state time
-// (developer of the created row). Parameters $1..$8 are realm, restrict,
-// teams, team, repo, developer, from and to.
+// (developer of the created row). Parameters $1..$9 are realm, restrict,
+// teams, team, repo, developer, from, to and final states.
+// Tied timestamps use the first final transition in fold order.
 const flowBase = `with f as (
 	select t.realm_id, t.repo_key, t.task_id, t.closed_at, t.started_at,
 	       c.at as c_at, coalesce(c.developer, '') as cdev, coalesce(k.developer, '') as kdev
 	from tasks t
 	left join lateral (select x.at, x.developer from task_transitions x
 		where x.realm_id = t.realm_id and x.repo_key = t.repo_key and x.task_id = t.task_id and x.from_state = ''
-		order by x.seq, x.event_id limit 1) c on true
+		order by x.seq, x.event_id collate "C" limit 1) c on true
 	left join lateral (select x.developer from task_transitions x
 		where x.realm_id = t.realm_id and x.repo_key = t.repo_key and x.task_id = t.task_id and x.at = t.closed_at
-		order by x.seq, x.event_id limit 1) k on true
+		  and coalesce(($9::jsonb->'w')->t.workflow_name,$9::jsonb->'d') ? x.to_state
+		order by x.seq, x.event_id collate "C" limit 1) k on true
 	where t.realm_id = $1 and ` + taskQueryVisible + `
 	  and t.closed_at >= $7 and t.closed_at < $8
 	  and ($4 = '' or exists (select 1 from team_repos tf
@@ -84,7 +88,7 @@ const flowBase = `with f as (
 	from f cross join lateral (
 		select i.state, sum(i.secs)::float8 as secs from (
 			select x.to_state as state,
-			       greatest(0, extract(epoch from least(coalesce(lead(x.at) over (order by x.seq, x.event_id), f.closed_at), f.closed_at) - x.at)) as secs
+			       greatest(0, extract(epoch from least(coalesce(lead(x.at) over (order by x.seq, x.event_id collate "C"), f.closed_at), f.closed_at) - x.at)) as secs
 			from task_transitions x
 			where x.realm_id = f.realm_id and x.repo_key = f.repo_key and x.task_id = f.task_id
 		) i group by i.state having sum(i.secs) > 0
@@ -122,7 +126,11 @@ func (s *Store) FlowMetrics(ctx context.Context, realm int64, f FlowFilter) (Flo
 		return FlowResult{}, fmt.Errorf("flow metrics: %w", err)
 	}
 	restrict, teams := taskQueryTeams(f.Teams)
-	args := []any{realm, restrict, teams, f.Team, f.Repo, f.Developer, f.From, f.To}
+	finals, err := finalStatesJSON(f.FinalStates)
+	if err != nil {
+		return FlowResult{}, err
+	}
+	args := []any{realm, restrict, teams, f.Team, f.Repo, f.Developer, f.From, f.To, string(finals)}
 	const devOK = ` where ($6 = '' or o.dev = $6)`
 
 	var res FlowResult
@@ -149,7 +157,7 @@ func (s *Store) FlowMetrics(ctx context.Context, realm int64, f FlowFilter) (Flo
 		sort.SliceStable(res.Groups, func(i, j int) bool { return res.Groups[i].Key < res.Groups[j].Key })
 	}
 	if f.Bucket == "day" || f.Bucket == "week" {
-		if res.Buckets, err = flowQuery(ctx, tx, flowBase+`select to_char(date_trunc($9, o.ts at time zone 'UTC'),
+		if res.Buckets, err = flowQuery(ctx, tx, flowBase+`select to_char(date_trunc($10, o.ts at time zone 'UTC'),
 				'YYYY-MM-DD"T"HH24:MI:SS"Z"'), o.metric, o.state, `+flowAgg+`
 			from obs o`+devOK+` and o.metric <> 'state' group by 1, o.metric, o.state`,
 			append(args, f.Bucket)); err != nil {
@@ -205,7 +213,7 @@ const stateWhere = `t.realm_id = $1 and ` + taskQueryVisible + `
 const stateFrom = `from tasks t
 	left join lateral (select x.developer from task_transitions x
 		where x.realm_id = t.realm_id and x.repo_key = t.repo_key and x.task_id = t.task_id and x.from_state = ''
-		order by x.seq, x.event_id limit 1) c on true`
+		order by x.seq, x.event_id collate "C" limit 1) c on true`
 
 // OpenStateAges groups the visible tasks whose current state is not final by
 // that state, sorted by state. isFinal says, per workflow name and state,

@@ -179,7 +179,8 @@ const flowOpenSQL = flowVisible + `, docs as (
  from scoped v join tasks t on t.realm_id=v.realm_id and t.repo_key=v.repo_key and t.task_id=v.task_id
  left join workflow_checks wc on wc.realm_id=v.realm_id and wc.repo_key=v.repo_key and wc.task_id=v.task_id
   and wc.last_pos=t.last_pos and wc.observed_at>now()-interval '90 seconds' and wc.observation->>'state'=v.state
- where not v.final offset 0
+ where not v.final and ($12::text[] is null or (v.repo_key,v.task_id) in
+  (select * from unnest($12::text[], $13::text[]))) offset 0
 ), facts as (
  select d.*,
  d.doc#>>'{review,subject}' as subject,
@@ -313,15 +314,7 @@ func (r *flowRead) load(ctx context.Context, realm int64) error {
 		return err
 	}
 
-	defaults := r.final.Default
-	if defaults == nil {
-		defaults = config.DefaultFinalStates
-	}
-	workflows := r.final.Workflows
-	if workflows == nil {
-		workflows = map[string][]string{}
-	}
-	finals, err := json.Marshal(map[string]any{"d": defaults, "w": workflows})
+	finals, err := finalStatesJSON(r.final)
 	if err != nil {
 		return err
 	}
@@ -366,7 +359,13 @@ func (r *flowRead) defsJSON() (string, error) {
 
 // open classifies the open tasks in scope.
 func (r *flowRead) open(ctx context.Context) ([]flowTask, error) {
-	rows, err := r.tx.Query(ctx, flowOpenSQL, append(slices.Clip(r.args), FlowInactiveDays)...)
+	return r.openPage(ctx, nil, nil)
+}
+
+// openPage narrows document and transition work after visibility-wide inference.
+// A nil key list selects all tasks for status filters and aggregate reads.
+func (r *flowRead) openPage(ctx context.Context, repos, ids []string) ([]flowTask, error) {
+	rows, err := r.tx.Query(ctx, flowOpenSQL, append(slices.Clip(r.args), FlowInactiveDays, repos, ids)...)
 	if err != nil {
 		return nil, fmt.Errorf("flow: classify: %w", err)
 	}
@@ -686,4 +685,16 @@ func (r *flowRead) rows(ctx context.Context, tasks []flowTask) ([]TaskRow, error
 		out = append(out, row)
 	}
 	return out, nil
+}
+
+func finalStatesJSON(fs config.FinalStates) ([]byte, error) {
+	defaults := fs.Default
+	if defaults == nil {
+		defaults = config.DefaultFinalStates
+	}
+	workflows := fs.Workflows
+	if workflows == nil {
+		workflows = map[string][]string{}
+	}
+	return json.Marshal(map[string]any{"d": defaults, "w": workflows})
 }
