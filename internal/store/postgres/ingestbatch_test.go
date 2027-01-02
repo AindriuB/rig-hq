@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -268,7 +269,7 @@ func TestFoldErrorPreservesProjection(t *testing.T) {
 	broken := func([]eventlog.Event, []string) (postgres.TaskRow, bool, error) {
 		return postgres.TaskRow{}, false, fail
 	}
-	if _, _, err := s.IngestBatch(ctx, 1, []postgres.EventRecord{a, b}, broken); !errors.Is(err, fail) {
+	if _, _, err := s.IngestBatch(ctx, 1, []postgres.EventRecord{a, b}, broken); !errors.Is(err, fail) || !strings.Contains(err.Error(), `realm 1 repo "r" task "T1"`) {
 		t.Fatal(err)
 	}
 	row, err := s.TaskRowByKey(ctx, 1, "r", "T1")

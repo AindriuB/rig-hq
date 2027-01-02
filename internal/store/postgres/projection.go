@@ -105,7 +105,7 @@ func refreshTx(ctx context.Context, tx pgx.Tx, realm int64, repoKey, taskID stri
 
 	row, ok, err := fold(events, developers)
 	if err != nil {
-		return fmt.Errorf("refresh task: fold: %w", err)
+		return fmt.Errorf("refresh task: realm %d repo %q task %q: fold: %w", realm, repoKey, taskID, err)
 	}
 	if !ok {
 		if _, err := tx.Exec(ctx, `delete from task_transitions where realm_id=$1 and repo_key=$2 and task_id=$3`,
