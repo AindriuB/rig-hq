@@ -85,7 +85,7 @@ func TestServeHeldRepoSendsNothingFromTheStart(t *testing.T) {
 	id := ok.event()
 	h.start()
 	h.arrives(s, id, 20*time.Second)
-	eventually(t, 20*time.Second, "every other repo is shown as held; status "+h.dump(), func() bool {
+	eventually(t, 20*time.Second, "every other repo is shown as held", func() bool {
 		st, _ := ReadStatus(StatusPath(h.machine))
 		n := 0
 		for _, p := range st.Pairs {
@@ -94,7 +94,7 @@ func TestServeHeldRepoSendsNothingFromTheStart(t *testing.T) {
 			}
 		}
 		return n == len(held)
-	})
+	}, h.dump)
 	// The two rules name different servers, so neither is proposed.
 	p := h.state(second, "", Held, time.Second)
 	want := "rig-relay allow 'github.com/other/hush-second' --server 'URL' --team 'TEAM'"
@@ -144,10 +144,10 @@ func TestServeStopsSendingWhenARepoBecomesHeld(t *testing.T) {
 			id := r.event()
 			h.state(r, s.url(), Held, 30*time.Second)
 			if c.name == "no rule" {
-				eventually(t, 30*time.Second, "the commands to settle it; "+h.dump(), func() bool {
+				eventually(t, 30*time.Second, "the commands to settle it", func() bool {
 					p, _ := h.pair(r, s.url())
 					return len(p.Commands) == 2 && p.Commands[1] == "rig-relay deny 'github.com/acme/hush'"
-				})
+				}, h.dump)
 			}
 			before := len(s.carrying("hush"))
 			time.Sleep(time.Second)
@@ -279,10 +279,10 @@ func TestServeSendsNothingWhileSettingsOrGitCannotBeRead(t *testing.T) {
 			if n := s.count(""); n != before || s.has(id) {
 				t.Fatalf("%d requests while unreadable, event sent: %v", n-before, s.has(id))
 			}
-			eventually(t, 30*time.Second, "the status says why; "+h.dump(), func() bool {
+			eventually(t, 30*time.Second, "the status says why", func() bool {
 				p, _ := h.pair(r, s.url())
 				return p.State == Retrying && p.Reason != ""
-			})
+			}, h.dump)
 			c.mend(h, r)
 			h.arrives(s, id, 30*time.Second)
 		})
@@ -490,9 +490,9 @@ func TestServeAFaultStaysWithItsPair(t *testing.T) {
 		}
 	}
 	h.state(gone, good.url(), Retrying, 20*time.Second)
-	eventually(t, 30*time.Second, "the panic is shown; "+h.dump(), func() bool {
+	eventually(t, 30*time.Second, "the panic is shown", func() bool {
 		return strings.Contains(h.dump(), "internal error")
-	})
+	}, h.dump)
 }
 
 // delays records what each stopped pair asks to wait, and lets it go at once
@@ -677,10 +677,10 @@ func TestServeWaitsForTheLockAndLeavesAnOldPair(t *testing.T) {
 		}
 	})
 	must(t, unlock())
-	eventually(t, 30*time.Second, "the lock is taken; "+h.dump(), func() bool {
+	eventually(t, 30*time.Second, "the lock is taken", func() bool {
 		p, _ := h.pair(locked, s.url())
 		return p.State != WaitingForLock
-	})
+	}, h.dump)
 	release()
 	h.arrives(s, first, 20*time.Second)
 
@@ -794,9 +794,9 @@ func TestServeSendsATemporaryRepoOnlyWithARecord(t *testing.T) {
 	write(t, h.machine, string(good), 0o600)
 	// Without its record it is skipped again, although a rule allows it.
 	h.update(func(f *machine.File) error { f.Repos = nil; return nil })
-	eventually(t, 30*time.Second, "the pair is gone; "+h.dump(), func() bool {
+	eventually(t, 30*time.Second, "the pair is gone", func() bool {
 		return !strings.Contains(h.dump(), kept.commonDir)
-	})
+	}, h.dump)
 	id = kept.event()
 	time.Sleep(time.Second)
 	if s.has(id) || len(h.shown()) != 0 {
@@ -1294,10 +1294,10 @@ func TestServeSaysWhyAJoinStopped(t *testing.T) {
 			}
 			r := h.repo("app", origin("app"))
 			h.start()
-			eventually(t, 30*time.Second, "the reason; "+h.dump(), func() bool {
+			eventually(t, 30*time.Second, "the reason", func() bool {
 				p, _ := h.pair(r, s.url())
 				return p.State == c.state && strings.Contains(p.Reason, c.reason)
-			})
+			}, h.dump)
 			p, _ := h.pair(r, s.url())
 			if (c.state == SignInRequired) != (len(p.Commands) == 1) {
 				t.Fatalf("commands %v", p.Commands)
@@ -1540,10 +1540,10 @@ func TestServeSaysRetryingWhileSendsFail(t *testing.T) {
 			r := h.repo("app", origin("app"))
 			r.event()
 			h.start()
-			eventually(t, 30*time.Second, "the failure is shown; "+h.dump(), func() bool {
+			eventually(t, 30*time.Second, "the failure is shown", func() bool {
 				p, _ := h.pair(r, s.url())
 				return p.State == Retrying && strings.Contains(p.Reason, "500")
-			})
+			}, h.dump)
 			// Cycles go on, or the batch is tried again; neither is a delivery.
 			time.Sleep(time.Second)
 			if p, _ := h.pair(r, s.url()); p.State != Retrying {
@@ -1562,10 +1562,10 @@ func TestServeSaysRetryingWhileRigFails(t *testing.T) {
 	h.state(r, s.url(), Delivering, 30*time.Second)
 	write(t, filepath.Join(r.commonDir, "fake", "broken"), "", 0o600)
 	r.event()
-	eventually(t, 30*time.Second, "the scan failure is shown; "+h.dump(), func() bool {
+	eventually(t, 30*time.Second, "the scan failure is shown", func() bool {
 		p, _ := h.pair(r, s.url())
 		return p.State == Retrying && strings.Contains(p.Reason, "scan failed")
-	})
+	}, h.dump)
 	time.Sleep(1500 * time.Millisecond)
 	if p, _ := h.pair(r, s.url()); p.State != Retrying {
 		t.Fatalf("pair %+v", p)
@@ -1680,10 +1680,10 @@ func TestServeNamesADeletedRepoWithItsRecord(t *testing.T) {
 		return nil
 	})
 	h.start()
-	eventually(t, 30*time.Second, "the pair is named; "+h.dump(), func() bool {
+	eventually(t, 30*time.Second, "the pair is named", func() bool {
 		st, _ := ReadStatus(StatusPath(h.machine))
 		return len(st.Pairs) == 1 && st.Pairs[0].Server == s.url() && st.Pairs[0].State == Retrying && st.Pairs[0].Reason != ""
-	})
+	}, h.dump)
 }
 
 func TestServeNoticeWaitsForReposStillBeingRead(t *testing.T) {
@@ -1779,6 +1779,7 @@ func TestServeStartsAgainAfterAFailedScan(t *testing.T) {
 			breakIt := c.prepare(h, s, r)
 			h.start()
 			h.arrives(s, r.event(), 30*time.Second)
+			h.state(r, s.url(), "delivering", 30*time.Second)
 			breakIt()
 			h.arrives(s, r.event(), 30*time.Second)
 			d, err := state.Open(r.commonDir, s.url())
@@ -2611,10 +2612,10 @@ func TestServeRecordsAFailedCheckOrHead(t *testing.T) {
 					`"fields":{"reviewRequest":"{\"v\":1,\"task\":\"t-1\",\"state\":\"implementing\"}"}}]`, 0o644)
 			h.record(s, r, func(rec *machine.Repo) { rec.ReviewHeads = c.send == "reviewHeads" })
 			h.start()
-			eventually(t, 30*time.Second, "the failure; "+h.dump(), func() bool {
+			eventually(t, 30*time.Second, "the failure", func() bool {
 				p, _ := h.pair(r, s.url())
 				return p.State != Delivering && strings.Contains(p.Reason, c.reason) && !p.LastFailure.IsZero()
-			})
+			}, h.dump)
 		})
 	}
 }
@@ -2668,10 +2669,10 @@ func TestServeRecordsAFailedJoinRequestOnly(t *testing.T) {
 				server = ""
 			}
 			p := h.state(r, server, c.state, 30*time.Second)
-			eventually(t, 30*time.Second, "the reason; "+h.dump(), func() bool {
+			eventually(t, 30*time.Second, "the reason", func() bool {
 				p, _ = h.pair(r, server)
 				return p.Reason != "starting"
-			})
+			}, h.dump)
 			if c.state == Held {
 				// The pair is gone; its failure time would be in the cursor directory.
 				if _, ok := state.NewReader(r.commonDir, s.url()).LastFail(); ok {
@@ -2788,7 +2789,7 @@ func TestServeStartsAWaitingPairOnceItsCauseIsGone(t *testing.T) {
 						}
 					}
 					// Mended only once the failure is seen, however slow the machine.
-					eventually(t, 30*time.Second, "the pair to stop; "+h.dump(), func() bool { return len(delayed.all()) > stops })
+					eventually(t, 30*time.Second, "the pair to stop", func() bool { return len(delayed.all()) > stops }, h.dump)
 					if cause == "git" {
 						// With the pair stopped, a failed run is the worker's.
 						seen := failedRuns()

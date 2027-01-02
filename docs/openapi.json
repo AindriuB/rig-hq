@@ -3573,6 +3573,10 @@
           "duplicates": {
             "type": "integer"
           },
+          "gapsTruncated": {
+            "type": "boolean",
+            "description": "True when the gap summary omits ranges to keep the acknowledgement under 1 MiB or within 4096 ranges. Counts cover the full batch."
+          },
           "gaps": {
             "type": "array",
             "items": {

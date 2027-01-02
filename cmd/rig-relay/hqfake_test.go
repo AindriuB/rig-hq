@@ -144,7 +144,9 @@ func (h *hqFake) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h.ingest = append(h.ingest, tok)
-		js(200, map[string]any{"accepted": 0, "duplicates": 0, "gaps": []any{}})
+		var events []json.RawMessage
+		_ = json.Unmarshal(raw["events"], &events)
+		js(200, map[string]any{"accepted": len(events), "duplicates": 0, "gaps": []any{}})
 	case r.Method == "DELETE" && strings.HasPrefix(r.URL.Path, "/v1/relay-tokens/"):
 		id := strings.TrimPrefix(r.URL.Path, "/v1/relay-tokens/")
 		code := 204

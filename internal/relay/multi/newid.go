@@ -72,19 +72,11 @@ func lockServers(common string, skip []string) (release func(), err error) {
 		if !e.IsDir() {
 			continue
 		}
-		url, err := os.ReadFile(filepath.Join(root, e.Name(), "server"))
-		// An empty file is being rewritten by the relay that holds the lock.
-		if errors.Is(err, os.ErrNotExist) || err == nil && (len(url) == 0 || slices.Contains(skip, string(url))) {
+		dir, ok := state.ServerDir(common, e.Name())
+		if !ok || slices.ContainsFunc(skip, dir.Matches) {
 			continue
 		}
-		var dir *state.Dir
-		var unlock func() error
-		if err == nil {
-			dir, err = state.Open(common, string(url))
-		}
-		if err == nil {
-			unlock, err = dir.Lock()
-		}
+		unlock, err := dir.Lock()
 		if err != nil {
 			release()
 			if errors.Is(err, state.ErrLocked) {

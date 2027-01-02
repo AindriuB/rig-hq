@@ -41,7 +41,8 @@ type TaskFilter struct {
 	After        *TaskCursor
 	Limit        int
 
-	// Setting any of the next seven leaves today's query behind.
+	// Status filters classify before pagination. WithStatus alone classifies
+	// the page. Workflow, Repos and Developers add SQL predicates.
 	Statuses, Reasons, WaitingOn []string
 	Workflow                     string
 	Repos, Developers            []string
@@ -156,29 +157,37 @@ func (s *Store) ListTasks(ctx context.Context, realm int64, f TaskFilter) ([]Tas
 
 	q := pgxQuerier(s.pool)
 	var classified map[[2]string]flowTask
-	if f.WithStatus || len(f.Statuses) > 0 || len(f.Reasons) > 0 || len(f.WaitingOn) > 0 {
+	var page *flowRead
+	filterStatus := len(f.Statuses) > 0 || len(f.Reasons) > 0 || len(f.WaitingOn) > 0
+	if f.WithStatus || filterStatus {
 		r, err := s.beginFlow(ctx, realm, FlowReadFilter{Teams: f.Teams, Team: f.Team, Workflow: f.Workflow,
 			Repos: f.Repos, Developers: f.Developers, States: f.States, FinalStates: f.FinalStates})
 		if err != nil {
 			return nil, err
 		}
 		defer r.tx.Rollback(ctx)
-		tasks, err := r.open(ctx)
-		if err != nil {
-			return nil, err
-		}
-		classified = map[[2]string]flowTask{}
-		repos, ids := []string{}, []string{}
-		for _, t := range tasks {
-			classified[[2]string{t.repo, t.id}] = t
-			if f.selects(t) {
-				repos, ids = append(repos, t.repo), append(ids, t.id)
+		q = r.tx
+		if !filterStatus {
+			page = r
+		} else {
+			tasks, err := r.open(ctx)
+			if err != nil {
+				return nil, err
 			}
-		}
-		if len(f.Statuses) > 0 || len(f.Reasons) > 0 || len(f.WaitingOn) > 0 {
+			if f.WithStatus {
+				classified = map[[2]string]flowTask{}
+			}
+			repos, ids := []string{}, []string{}
+			for _, t := range tasks {
+				if f.selects(t) {
+					if f.WithStatus {
+						classified[[2]string{t.repo, t.id}] = t
+					}
+					repos, ids = append(repos, t.repo), append(ids, t.id)
+				}
+			}
 			add(` and (t.repo_key, t.task_id) in (select * from unnest($%d::text[], $%d::text[]))`, repos, ids)
 		}
-		q = r.tx
 	}
 	rows, err := q.Query(ctx, `select `+taskQueryCols+taskQueryFrom+`
 		where t.realm_id = $1 and `+taskQueryVisible+`
@@ -208,6 +217,20 @@ func (s *Store) ListTasks(ctx context.Context, realm int64, f TaskFilter) ([]Tas
 	out, err := taskQueryScan(rows)
 	if err != nil || !f.WithStatus {
 		return out, err
+	}
+	if page != nil && len(out) > 0 {
+		repos, ids := make([]string, len(out)), make([]string, len(out))
+		for i, t := range out {
+			repos[i], ids[i] = t.RepoKey, t.TaskID
+		}
+		tasks, err := page.openPage(ctx, repos, ids)
+		if err != nil {
+			return nil, err
+		}
+		classified = make(map[[2]string]flowTask, len(tasks))
+		for _, t := range tasks {
+			classified[[2]string{t.repo, t.id}] = t
+		}
 	}
 	for i := range out {
 		// A task with no classification is finished.

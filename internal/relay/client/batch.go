@@ -39,25 +39,37 @@ func NewBatch(src Source, maxEvents, maxBytes int) *Batch {
 	return b
 }
 
+// TryAdd sizes the item once on the normal path. A full batch returns
+// false without an error. An item too large even on its own returns an error.
+func (b *Batch) TryAdd(it Item) (bool, error) {
+	n := itemSize(it)
+	if err := b.check(n); err != nil {
+		return false, err
+	}
+	if !b.fits(n) {
+		return false, nil
+	}
+	b.add(it, n)
+	return true, nil
+}
+
 // Check returns ErrItemTooLarge if it cannot fit an empty batch, else nil.
-func (b *Batch) Check(it Item) error {
-	if b.maxEvents < 1 || b.prefix+len(bodySuffix)+itemSize(it) > b.maxBytes {
+func (b *Batch) Check(it Item) error { return b.check(itemSize(it)) }
+func (b *Batch) check(n int) error {
+	if b.maxEvents < 1 || b.prefix+len(bodySuffix)+n > b.maxBytes {
 		return ErrItemTooLarge
 	}
 	return nil
 }
 
 // Fits reports whether it can be added without exceeding either limit.
-func (b *Batch) Fits(it Item) bool {
-	if len(b.items) >= b.maxEvents {
-		return false
-	}
-	return b.size+b.sep()+itemSize(it) <= b.maxBytes
-}
+func (b *Batch) Fits(it Item) bool { return b.fits(itemSize(it)) }
+func (b *Batch) fits(n int) bool   { return len(b.items) < b.maxEvents && b.size+b.sep()+n <= b.maxBytes }
 
-// Add appends it. The caller checks Fits first.
-func (b *Batch) Add(it Item) {
-	b.size += b.sep() + itemSize(it)
+// Add appends an item already known to fit.
+func (b *Batch) Add(it Item) { b.add(it, itemSize(it)) }
+func (b *Batch) add(it Item, n int) {
+	b.size += b.sep() + n
 	b.items = append(b.items, it)
 }
 
@@ -118,7 +130,14 @@ func appendItem(dst []byte, it Item) []byte {
 	return append(dst, '}')
 }
 
-func itemSize(it Item) int { return len(appendItem(nil, it)) }
+func itemSize(it Item) int {
+	n := len(`{"event":}`) + len(it.Event)
+	if it.Task != "" {
+		task, _ := json.Marshal(it.Task)
+		n += len(`"task":,`) + len(task)
+	}
+	return n
+}
 
 func encodeBody(src Source, items []Item) []byte {
 	out := bodyPrefix(src)

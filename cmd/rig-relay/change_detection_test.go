@@ -346,13 +346,15 @@ func TestChangeFailedSendIsSentAgain(t *testing.T) {
 	loggedRig(e)
 	e.login(in.srv.URL, patSentinel)
 	status := http.StatusServiceUnavailable
-	in.reply = func(_ int, w http.ResponseWriter) {
+	in.reply = func(n int, w http.ResponseWriter) {
 		if status != 0 {
 			w.WriteHeader(status)
 			status = 0
 			return
 		}
-		fmt.Fprint(w, `{"accepted":1,"duplicates":0,"gaps":[]}`)
+		in.mu.Lock()
+		defer in.mu.Unlock()
+		fmt.Fprintf(w, `{"accepted":%d,"duplicates":0,"gaps":[]}`, len(in.reqs[n].ids))
 	}
 	s := startRelay(t, e.runArgs(in.srv.URL)) // the first Wait is the retry's
 	if e.cursor() != "" {
@@ -450,6 +452,18 @@ func TestChangeWorkflowVersionIsUsedWithoutARestart(t *testing.T) {
 	s.step(time.Minute)
 	if got := lastVersion(in); got != float64(400) {
 		t.Fatalf("after the second file's change: version %v", got)
+	}
+}
+
+func TestStableWorkflowReadOnce(t *testing.T) {
+	isolate(t)
+	e, in := newEnv(t), newIngest(t)
+	loggedRig(e)
+	e.write(filepath.Join(e.rigDir, "workflow"), `{"source":{"preset":"basic"},"workflow":{"name":"basic","version":1}}`, 0600)
+	e.login(in.srv.URL, patSentinel)
+	startRelay(t, e.runArgs(in.srv.URL))
+	if got := e.ran("workflow"); got != 1 {
+		t.Fatalf("workflow reads %d", got)
 	}
 }
 

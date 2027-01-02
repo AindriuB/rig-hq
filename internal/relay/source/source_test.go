@@ -395,6 +395,12 @@ func TestResolveRemote(t *testing.T) {
 		t.Fatalf("none: %v", err)
 	}
 	git(t, repo, "remote", "add", "a", "git@h.com:x/a.git")
+	if got, err := ResolveRemote(ctx, repo, ""); err != nil || got != "a" {
+		t.Fatalf("sole remote: %q %v", got, err)
+	}
+	if _, err := ResolveRemote(ctx, repo, "gone"); err == nil {
+		t.Fatal("replaced a saved remote")
+	}
 	git(t, repo, "remote", "add", "b", "git@h.com:x/b.git")
 	if _, err := ResolveRemote(ctx, repo, ""); !errors.Is(err, ErrAmbiguousRemote) || !strings.Contains(err.Error(), "--remote") {
 		t.Fatalf("ambiguous: %v", err)

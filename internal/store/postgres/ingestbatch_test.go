@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -38,13 +39,16 @@ func TestIngestBatchRollsBackOnFoldFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	calls := 0
-	fold := func(evs []eventlog.Event, devs []string) (postgres.TaskRow, bool) {
+	fold := func(evs []eventlog.Event, devs []string) (postgres.TaskRow, bool, error) {
 		calls++
 		if calls == 2 {
 			// A timestamp Postgres cannot store makes the upsert fail for this task.
-			row, _ := projection.Fold(evs, devs)
+			row, _, foldErr := projection.Fold(evs, devs)
+			if foldErr != nil {
+				t.Fatal(foldErr)
+			}
 			row.Created = time.Date(300000, 1, 1, 0, 0, 0, 0, time.UTC)
-			return row, true
+			return row, true, nil
 		}
 		return projection.Fold(evs, devs)
 	}
@@ -182,7 +186,10 @@ func TestIngestBatchConcurrentSameLog(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want, _ := projection.Fold(evs, []string{"d"})
+	want, _, foldErr := projection.Fold(evs, []string{"d"})
+	if foldErr != nil {
+		t.Fatal(foldErr)
+	}
 	got := projTrans(t, c)
 	if len(got) != len(want.Transitions) {
 		t.Fatalf("transitions %d, fold %d", len(got), len(want.Transitions))
@@ -248,5 +255,28 @@ func TestIngestBatchOppositeOrderNoDeadlock(t *testing.T) {
 			before.State != after.State || !before.Updated.Equal(after.Updated) || len(before.Transitions) != len(after.Transitions) {
 			t.Fatalf("%s: row differs from a final refresh: %+v vs %+v", id, before, after)
 		}
+	}
+}
+
+func TestFoldErrorPreservesProjection(t *testing.T) {
+	s := pgtest.New(t)
+	a := ibRec("T1", projEv(1, "T1", "created", projCreatedKit))
+	b := ibRec("T1", projEv(2, "E2", "transition", projTr("planned", "implementing")))
+	if _, _, err := s.IngestBatch(ctx, 1, []postgres.EventRecord{a}, projection.Fold); err != nil {
+		t.Fatal(err)
+	}
+	fail := errors.New("document encoding failed")
+	broken := func([]eventlog.Event, []string) (postgres.TaskRow, bool, error) {
+		return postgres.TaskRow{}, false, fail
+	}
+	if _, _, err := s.IngestBatch(ctx, 1, []postgres.EventRecord{a, b}, broken); !errors.Is(err, fail) || !strings.Contains(err.Error(), `realm 1 repo "r" task "T1"`) {
+		t.Fatal(err)
+	}
+	row, err := s.TaskRowByKey(ctx, 1, "r", "T1")
+	if err != nil || row.State != "planned" {
+		t.Fatal(row.State, err)
+	}
+	if n, d, err := s.IngestBatch(ctx, 1, []postgres.EventRecord{a, b}, projection.Fold); err != nil || n != 1 || d != 1 {
+		t.Fatal(n, d, err)
 	}
 }

@@ -36,10 +36,29 @@ func Open(commonDir, serverURL string) (*Dir, error) {
 			return nil, err
 		}
 	}
-	if err := os.WriteFile(filepath.Join(dir, "server"), []byte(serverURL), 0o600); err != nil {
-		return nil, err
+	// Another process may already hold the lock. Never truncate its marker.
+	if data, err := os.ReadFile(filepath.Join(dir, "server")); err != nil || string(data) != serverURL {
+		if err := replaceFile(dir, "server", []byte(serverURL)); err != nil {
+			return nil, err
+		}
 	}
 	return &Dir{root: root, dir: dir}, nil
+}
+
+// ServerDir identifies an existing state directory by its on-disk name.
+// A missing or damaged server marker must not hide a busy lock from new-id.
+func ServerDir(commonDir, name string) (*Dir, bool) {
+	if b, err := hex.DecodeString(name); err != nil || len(b) != 8 {
+		return nil, false
+	}
+	root := filepath.Join(commonDir, "rig-relay")
+	return &Dir{root: root, dir: filepath.Join(root, name)}, true
+}
+
+// Matches reports whether this is the directory for serverURL.
+func (d *Dir) Matches(serverURL string) bool {
+	_, path := layout(filepath.Dir(d.root), serverURL)
+	return d.dir == path
 }
 
 // layout returns the state root and the per-server directory.

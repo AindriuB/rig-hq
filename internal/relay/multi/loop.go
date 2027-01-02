@@ -37,26 +37,29 @@ type LoopSpec struct {
 }
 
 // NewLoop builds the relay loop for one clone and server, as run and serve
-// both do. It reads the workflow once.
+// both do. The first cycle rechecks an uncertain workflow source.
 func NewLoop(ctx context.Context, s LoopSpec) (*relay.Loop, error) {
 	runner, log := s.Runner, s.Log
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil, err
+	}
+	paths := &relay.Paths{CommonDir: s.CommonDir, Home: home}
+	before := paths.SettingsStamp()
+	started := time.Now()
 	wf, err := runner.WorkflowRead(ctx)
 	if err != nil {
 		return nil, err
 	}
 	logWorkflow := func(w source.WorkflowInfo) {
 		if w.Definition != nil {
-			log.Info("workflow", "workflow", w.Name, "version", w.Version, "definition", "sent")
+			log.Info("workflow", "workflow", w.Name, "version", w.Version, "definition", "prepared")
 		} else {
 			log.Info("workflow", "workflow", w.Name, "version", w.Version, "definition", "none", "reason", w.Reason)
 		}
 	}
 	logWorkflow(wf)
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return nil, err
-	}
-	paths := &relay.Paths{CommonDir: s.CommonDir, Home: home, Workflow: wf.Path}
+
 	loop := &relay.Loop{
 		CheckEvery: s.CheckEvery,
 		State:      s.State,
@@ -75,6 +78,22 @@ func NewLoop(ctx context.Context, s LoopSpec) (*relay.Loop, error) {
 		Once:      s.Once,
 		FromStart: s.FromStart,
 		Log:       log,
+	}
+	// Older runners can omit the source. Keep a second read when we
+	// cannot establish which settings the first response covered.
+	stable := wf.Path != "" || wf.Preset != ""
+	paths.Workflow = wf.Path
+	stamp := paths.SettingsStamp()
+	// The external command first tells us which file it read. Recheck if
+	// that file may have changed during the command.
+	if wf.Path != "" {
+		info, err := os.Stat(wf.Path)
+		stable = stable && err == nil && info.ModTime().Before(started)
+	}
+	base := *paths
+	base.Workflow = ""
+	if stable && base.SettingsStamp() == before {
+		loop.PrimeWorkflow(stamp)
 	}
 	loop.Stamps = paths.Stamps
 	loop.ReadWorkflow = func(ctx context.Context) (relay.Workflow, error) {

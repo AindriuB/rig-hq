@@ -72,6 +72,9 @@ type watch struct {
 	heads  feed[reviewhead.Observation]
 }
 
+// PrimeWorkflow associates the initial source with the settings it was read from.
+func (l *Loop) PrimeWorkflow(stamp string) { l.wfRead, l.wfStamp = true, stamp }
+
 // begin takes this cycle's stamps and notices a sleep.
 func (l *Loop) begin(ctx context.Context) Stamps {
 	if l.Stamps == nil {

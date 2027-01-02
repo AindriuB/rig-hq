@@ -29,8 +29,8 @@ func TestFoldRow(t *testing.T) {
 		pev(8, "N1", "note", `{"id":"N1","short":"n-1","kind":"decision","text":"hi"}`),
 		pev(9, "E9", "external", `{"kind":"jira","key":"PROJ-123"}`),
 	}
-	row, ok := projection.Fold(evs, []string{"a", "b"})
-	if !ok {
+	row, ok, foldErr := projection.Fold(evs, []string{"a", "b"})
+	if foldErr != nil || !ok {
 		t.Fatal("want ok")
 	}
 	task, findings, notes, _ := eventlog.Fold(evs)
@@ -71,7 +71,10 @@ func TestFoldBlockingCounts(t *testing.T) {
 		pev(1, "T1", "created", `{"short":"t","slug":"s","state":"new","workflow":{"name":"wf","version":1}}`),
 		pev(2, "F1", "finding", `{"id":"F1","short":"f","severity":"P2","key":"k1","summary":"x"}`),
 	}
-	row, _ := projection.Fold(evs, nil)
+	row, _, err := projection.Fold(evs, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if row.OpenBlocking != 1 {
 		t.Fatalf("blocking %d", row.OpenBlocking)
 	}
@@ -79,15 +82,15 @@ func TestFoldBlockingCounts(t *testing.T) {
 
 func TestFoldNotesLog(t *testing.T) {
 	evs := []eventlog.Event{pev(1, "N1", "note", `{"id":"N1","short":"n","kind":"k","text":"t"}`)}
-	if _, ok := projection.Fold(evs, nil); ok {
+	if _, ok, err := projection.Fold(evs, nil); err != nil || ok {
 		t.Fatal("want false")
 	}
 }
 
 func TestFoldEmptyLists(t *testing.T) {
 	evs := []eventlog.Event{pev(1, "T1", "created", `{"short":"t","slug":"s","state":"new","workflow":{"name":"wf","version":1}}`)}
-	row, ok := projection.Fold(evs, nil)
-	if !ok {
+	row, ok, foldErr := projection.Fold(evs, nil)
+	if foldErr != nil || !ok {
 		t.Fatal("want ok")
 	}
 	d := string(row.Doc)
@@ -98,9 +101,9 @@ func TestFoldEmptyLists(t *testing.T) {
 
 func TestFolderEqualsFold(t *testing.T) {
 	evs := []eventlog.Event{pev(1, "T1", "created", `{"short":"t","slug":"s","title":"T","state":"new","workflow":{"name":"basic","version":1}}`)}
-	a, aok := projection.Fold(evs, []string{"d"})
-	b, bok := projection.Folder(config.FinalStates{Default: []string{"x"}})(evs, []string{"d"})
-	if !aok || !bok || !reflect.DeepEqual(a, b) {
+	a, aok, aerr := projection.Fold(evs, []string{"d"})
+	b, bok, berr := projection.Folder(config.FinalStates{Default: []string{"x"}})(evs, []string{"d"})
+	if aerr != nil || berr != nil || !aok || !bok || !reflect.DeepEqual(a, b) {
 		t.Fatalf("%+v %+v", a, b)
 	}
 }
@@ -118,8 +121,8 @@ func TestFoldEvaluationsAndClaims(t *testing.T) {
 	}
 	check := func(events []eventlog.Event) eventlog.Task {
 		t.Helper()
-		row, ok := projection.Fold(events, nil)
-		if !ok || row.State != "review" || row.OpenBlocking != 1 || len(row.Transitions) != 2 ||
+		row, ok, foldErr := projection.Fold(events, nil)
+		if foldErr != nil || !ok || row.State != "review" || row.OpenBlocking != 1 || len(row.Transitions) != 2 ||
 			!row.Updated.Equal(events[len(events)-1].Time) {
 			t.Fatalf("unexpected projection: %+v", row)
 		}

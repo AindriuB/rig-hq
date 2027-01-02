@@ -14,6 +14,7 @@ import (
 	"io"
 	"net/url"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -122,7 +123,7 @@ func parseLine(line []byte) (Item, error) {
 	if err := json.Unmarshal(ev, &id); err != nil {
 		return Item{}, fmt.Errorf("bad event: %v", err)
 	}
-	it := Item{EventID: id.ID, Event: json.RawMessage(append([]byte(nil), ev...))}
+	it := Item{EventID: id.ID, Event: ev}
 	if w.Task != nil {
 		it.Task = w.Task.ID
 	}
@@ -220,6 +221,7 @@ func (r Runner) Scan(ctx context.Context, cursorFile string, fromStart bool, fn 
 // WorkflowInfo is what rig workflow show says; Path is "" for a preset.
 type WorkflowInfo struct {
 	Name, Path, Reason string
+	Preset             string
 	Version            int
 	Definition         json.RawMessage
 }
@@ -254,12 +256,13 @@ func (r Runner) WorkflowRead(ctx context.Context) (WorkflowInfo, error) {
 	// A "source" of another shape names no file.
 	var src struct {
 		Source struct {
-			Path string `json:"path"`
+			Path   string `json:"path"`
+			Preset string `json:"preset"`
 		} `json:"source"`
 	}
 	_ = json.Unmarshal(out, &src)
 	def, reason := definitionOf(out)
-	return WorkflowInfo{Name: v.Workflow.Name, Path: src.Source.Path, Reason: reason, Version: v.Workflow.Version, Definition: def}, nil
+	return WorkflowInfo{Name: v.Workflow.Name, Path: src.Source.Path, Preset: src.Source.Preset, Reason: reason, Version: v.Workflow.Version, Definition: def}, nil
 }
 
 func definitionOf(out []byte) (json.RawMessage, string) {
@@ -330,36 +333,37 @@ var ErrNoRemote = errors.New("no git remote in this clone; add one or give --rem
 var ErrAmbiguousRemote = errors.New("no origin remote and several others; choose one with --remote")
 
 // ResolveRemote picks the remote the repo key comes from: explicit if set (it
-// must exist), else origin, else an error when none or several others exist.
+// must exist), else origin, else the only remote.
 func ResolveRemote(ctx context.Context, repo, explicit string) (string, error) {
 	r := Runner{Repo: repo}
 	out, err := r.run(ctx, "git", "-C", repo, "remote")
 	if err != nil {
 		return "", err
 	}
-	names := strings.Fields(string(out))
+	return SelectRemote(strings.Fields(string(out)), explicit)
+}
+
+// SelectRemote applies the same precedence to an explicit or saved choice.
+func SelectRemote(names []string, explicit string) (string, error) {
+	if explicit != "" && slices.Contains(names, explicit) {
+		return explicit, nil
+	}
+	if explicit == "" {
+		switch {
+		case len(names) == 0:
+			return "", ErrNoRemote
+		case len(names) == 1:
+			return names[0], nil
+		case slices.Contains(names, "origin"):
+			return "origin", nil
+		}
+	}
 	shown := make([]string, len(names))
 	for i, n := range names {
 		shown[i] = redactURL(n)
 	}
-	has := func(n string) bool {
-		for _, x := range names {
-			if x == n {
-				return true
-			}
-		}
-		return false
-	}
-	switch {
-	case explicit != "":
-		if !has(explicit) {
-			return "", fmt.Errorf("--remote %q is not a remote of this clone (remotes: %s)", redactURL(explicit), strings.Join(shown, ", "))
-		}
-		return explicit, nil
-	case has("origin"):
-		return "origin", nil
-	case len(names) == 0:
-		return "", ErrNoRemote
+	if explicit != "" {
+		return "", fmt.Errorf("--remote %q is not a remote of this clone (remotes: %s)", redactURL(explicit), strings.Join(shown, ", "))
 	}
 	return "", fmt.Errorf("%w (remotes: %s)", ErrAmbiguousRemote, strings.Join(shown, ", "))
 }

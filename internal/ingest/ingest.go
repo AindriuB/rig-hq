@@ -1,6 +1,6 @@
 // Package ingest serves POST /v1/events: a relay sends batches of rig events,
 // which are stored verbatim and idempotently, with the source recorded, the
-// touched task projections refreshed and per-log seq gaps reported.
+// changed or missing task projections refreshed and a bounded gap summary returned.
 package ingest
 
 import (
@@ -44,7 +44,7 @@ type Store interface {
 	IngestBatch(ctx context.Context, realm int64, recs []postgres.EventRecord, fold postgres.FoldFunc) (accepted, duplicates int, err error)
 	TouchSource(ctx context.Context, realm int64, src postgres.Source, at time.Time) error
 	PutWorkflowDefinition(ctx context.Context, realm int64, name string, version int, def []byte, at time.Time) error
-	Gaps(ctx context.Context, realm int64, repoKey, taskID string) ([]postgres.SeqRange, error)
+	GapsForLogs(ctx context.Context, realm int64, repoKey string, tasks []string, limit int) ([]postgres.LogGaps, error)
 	CanWriteRepo(ctx context.Context, realm int64, subject, repoKey string) (bool, error)
 }
 
@@ -54,7 +54,7 @@ type Deps struct {
 	Log       *slog.Logger
 	MaxBytes  int64
 	MaxEvents int
-	// Fold refolds a touched task log; nil means projection.Fold.
+	// Fold rebuilds a changed or missing task projection; nil means projection.Fold.
 	Fold postgres.FoldFunc
 }
 
@@ -141,9 +141,10 @@ type logGaps struct {
 }
 
 type result struct {
-	Accepted   int       `json:"accepted"`
-	Duplicates int       `json:"duplicates"`
-	Gaps       []logGaps `json:"gaps"`
+	Accepted      int       `json:"accepted"`
+	Duplicates    int       `json:"duplicates"`
+	Gaps          []logGaps `json:"gaps"`
+	GapsTruncated bool      `json:"gapsTruncated,omitempty"`
 }
 
 func (h *handler) serve(w http.ResponseWriter, r *http.Request) {
@@ -198,11 +199,16 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request) {
 		httpx.Problem(w, http.StatusRequestEntityTooLarge, "TOO_MANY_EVENTS", "too many events in one batch", map[string]any{"limit": h.MaxEvents})
 		return
 	}
-	logSet := map[string]struct{}{}
+	var logs []string
+	seen := map[string]bool{}
 	for _, it := range env.Events {
-		logSet[it.Task.V] = struct{}{}
+		if seen[it.Task.V] {
+			continue
+		}
+		seen[it.Task.V] = true
+		logs = append(logs, it.Task.V)
 	}
-	if len(logSet) > maxLogs {
+	if len(logs) > maxLogs {
 		httpx.Problem(w, http.StatusRequestEntityTooLarge, "TOO_MANY_LOGS", "too many task logs in one batch", map[string]any{"limit": maxLogs})
 		return
 	}
@@ -300,30 +306,14 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	var logs []string
-	seen := map[string]bool{}
-	for _, it := range env.Events {
-		if seen[it.Task.V] {
-			continue
-		}
-		seen[it.Task.V] = true
-		logs = append(logs, it.Task.V)
-	}
 	res := result{Accepted: accepted, Duplicates: dups, Gaps: []logGaps{}}
-	for _, t := range logs {
-		g, err := h.Store.Gaps(ctx, p.RealmID, src.Repo, t)
+	if len(logs) > 0 {
+		groups, err := h.Store.GapsForLogs(ctx, p.RealmID, src.Repo, logs, maxGapRanges+1)
 		if err != nil {
 			httpx.StoreError(w, h.Log, err)
 			return
 		}
-		if len(g) == 0 {
-			continue
-		}
-		lg := logGaps{Repo: src.Repo, Task: t, Missing: make([]missing, len(g))}
-		for i, m := range g {
-			lg.Missing[i] = missing{From: m.From, To: m.To}
-		}
-		res.Gaps = append(res.Gaps, lg)
+		res.summarize(src.Repo, groups)
 	}
 	httpx.JSON(w, http.StatusOK, res)
 }
@@ -457,4 +447,35 @@ func checkEvent(i int, task taskField, raw json.RawMessage, ev *eventlog.Event) 
 		add("v", "is outside the int4 range")
 	}
 	return errs
+}
+
+const maxGapRanges = 4096
+
+// Reserve room for counts, brackets, the truncation flag and newline
+// under the relay's 1 MiB response limit. Count escaped strings on the wire.
+func (r *result) summarize(repo string, groups []postgres.LogGaps) {
+	budget, left := (1<<20)-256, maxGapRanges
+	for _, g := range groups {
+		n := min(left, len(g.Missing))
+		if n == 0 {
+			r.GapsTruncated = true
+			return
+		}
+		lg := logGaps{Repo: repo, Task: g.Task, Missing: make([]missing, n)}
+		for i, m := range g.Missing[:n] {
+			lg.Missing[i] = missing{m.From, m.To}
+		}
+		encoded, _ := json.Marshal(lg) // strings and integers only
+		budget -= len(encoded) + 1
+		if budget < 0 {
+			r.GapsTruncated = true
+			return
+		}
+		r.Gaps = append(r.Gaps, lg)
+		left -= n
+		if n < len(g.Missing) {
+			r.GapsTruncated = true
+			return
+		}
+	}
 }

@@ -193,21 +193,26 @@ func (l *Loop) cycle(ctx context.Context) outcome {
 		return o
 	}
 	// Nothing is sent while rig runs: it holds a slot that other repos wait for.
-	var scanned []source.Item
-	serr := l.Scanner.Scan(ctx, scratch, fromStart, func(it source.Item) error {
-		scanned = append(scanned, it)
-		return nil
-	})
+	scanned := scanSpool{remaining: 4 << 20}
+	defer scanned.close()
+	serr := l.Scanner.Scan(ctx, scratch, fromStart, scanned.add)
 	// A cancelled context decides the outcome whatever shape the scan error
 	// has: killing rig mid-line surfaces as a parse error, not ctx.Err().
 	if ctx.Err() != nil {
 		return fail(stopped)
 	}
 	p := &pending{b: client.NewBatch(l.Source, l.MaxEvents, l.MaxBytes)}
-	for _, it := range scanned {
-		if o := l.add(ctx, p, it); o != committed {
-			return fail(o)
+	o, err := scanned.drain(func(it source.Item) outcome {
+		if ctx.Err() != nil {
+			return stopped
 		}
+		return l.add(ctx, p, it)
+	})
+	if err != nil {
+		l.fault("buffer scan", err)
+	}
+	if o != committed {
+		return fail(o)
 	}
 	if serr != nil {
 		l.Log.Error("scan failed; will retry", "err", serr)
@@ -226,7 +231,8 @@ func (l *Loop) cycle(ctx context.Context) outcome {
 // add puts one item in the batch, sending full batches on the way.
 func (l *Loop) add(ctx context.Context, p *pending, it source.Item) outcome {
 	ci := client.Item{Task: it.Task, Event: it.Event}
-	if err := p.b.Check(ci); err != nil {
+	added, err := p.b.TryAdd(ci)
+	if err != nil {
 		// The definition shrinks the room for one event. An event that
 		// fits only without it goes alone in a bare batch.
 		bare := l.Source
@@ -245,12 +251,12 @@ func (l *Loop) add(ctx context.Context, p *pending, it source.Item) outcome {
 		bb.Add(ci)
 		return l.flush(ctx, &pending{b: bb, ids: []string{it.EventID}}, bare)
 	}
-	if !p.b.Fits(ci) {
+	if !added {
 		if o := l.flush(ctx, p, l.Source); o != committed {
 			return o
 		}
+		p.b.Add(ci)
 	}
-	p.b.Add(ci)
 	p.ids = append(p.ids, it.EventID)
 	return committed
 }
@@ -278,6 +284,14 @@ func (l *Loop) flush(ctx context.Context, p *pending, src client.Source) outcome
 		var ce *client.Error
 		if !errors.As(err, &ce) {
 			ce = &client.Error{Class: client.Retryable, Detail: err.Error()}
+		}
+		// A proxy can temporarily replace a successful response with HTML
+		// or an incomplete receipt. Continuous runs can replay idempotently.
+		// Keep --once diagnostic and never commit an unverified cursor.
+		if !l.Once && ce.Class == client.Rejected && ce.Status == 200 {
+			retry := *ce
+			retry.Class = client.Retryable
+			ce = &retry
 		}
 		switch ce.Class {
 		case client.Retryable:
@@ -355,6 +369,9 @@ func (l *Loop) logRejected(ce *client.Error, ids []string) {
 }
 
 func (l *Loop) logGaps(r client.Result) {
+	if r.GapsTruncated {
+		l.Log.Warn("server truncated gap report; additional ranges are missing")
+	}
 	for _, g := range r.Gaps {
 		for _, m := range g.Missing {
 			k := gapKey{g.Task, m.From, m.To}

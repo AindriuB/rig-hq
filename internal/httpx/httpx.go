@@ -44,20 +44,39 @@ func Problem(w http.ResponseWriter, status int, code, detail string, ext map[str
 			body[k] = v
 		}
 	}
+	encoded, err := json.Marshal(body)
+	if err != nil {
+		status = http.StatusInternalServerError
+		encoded = []byte(`{"type":"about:blank","title":"Internal Server Error","status":500,"detail":"internal error","code":"INTERNAL"}`)
+	}
 	if status == http.StatusServiceUnavailable && w.Header().Get("Retry-After") == "" {
 		w.Header().Set("Retry-After", RetryAfterSeconds)
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(body)
+	writeBody(w, status, append(encoded, '\n'))
 }
 
 // JSON writes v as application/json with Cache-Control private, no-cache.
 func JSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json")
+	b, err := json.Marshal(v)
+	if err != nil {
+		Problem(w, http.StatusInternalServerError, "INTERNAL", "internal error", nil)
+		return
+	}
 	w.Header().Set("Cache-Control", "private, no-cache")
+	writeJSON(w, status, b)
+}
+
+func writeJSON(w http.ResponseWriter, status int, b []byte) {
+	w.Header().Set("Content-Type", "application/json")
+	writeBody(w, status, append(b, '\n'))
+}
+
+func writeBody(w http.ResponseWriter, status int, b []byte) {
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
+	if _, err := w.Write(b); err != nil {
+		slog.Warn("write JSON response", "err", err)
+	}
 }
 
 // JSONWithETag writes v with a strong ETag and answers a matching
@@ -76,9 +95,7 @@ func JSONWithETag(w http.ResponseWriter, r *http.Request, v any) {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(append(b, '\n'))
+	writeJSON(w, http.StatusOK, b)
 }
 
 // RawJSONWithETag is JSONWithETag for a body already encoded: the tag is over
@@ -93,8 +110,7 @@ func RawJSONWithETag(w http.ResponseWriter, r *http.Request, status int, body []
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_, _ = w.Write(body)
+	writeBody(w, status, body)
 }
 
 func matchesETag(values []string, tag string) bool {

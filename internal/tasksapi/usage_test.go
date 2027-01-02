@@ -184,7 +184,7 @@ func TestUsageShownAfterReproject(t *testing.T) {
 	e := newEnv(t)
 	usageLog(t, e, base, [2]string{"created", usageCreated}, [2]string{"usage", validUsage})
 	// Simulate a row projected by a reader that skipped the kind.
-	must(t, e.s.RefreshTask(ctx, 1, "repo-a", "T", func(events []eventlog.Event, devs []string) (postgres.TaskRow, bool) {
+	must(t, e.s.RefreshTask(ctx, 1, "repo-a", "T", func(events []eventlog.Event, devs []string) (postgres.TaskRow, bool, error) {
 		events[1].Kind = "unknown"
 		return projection.Fold(events, devs)
 	}))

@@ -1,43 +1,20 @@
 # Conventions
 
-Fill this in per workspace. It is what `reviewer` checks against, so keep it to
-rules that are actually checkable in a diff — a convention nobody can verify is
-a preference, and it belongs in a conversation rather than in this file.
-
-Sections marked *(kit)* below arrived with the agent kit. They are not project
-guesses: each one was written after a specific failure cost a real workspace
-attempts or lost work, and the failure is stated so the rule can be argued with
-rather than obeyed blindly. Delete one only when you have decided it does not
-apply here — not because it is long.
+Sections marked *(kit)* are inherited workspace guidance. Examples illustrate the rules. Check current repository behaviour against the code, tests and README.
 
 ## Commits
 
-`<task-id>: <imperative summary>` — for example `03: add IBAN checksum guard`.
+`<task-id>: <imperative summary>` — for example `159: validate relay acknowledgements`.
 Body only when the *why* is not obvious from the diff. No emoji.
 
 *(kit)* `Co-Authored-By:` and `Claude-Session:` trailers are permitted on
-agent-authored commits. The operating harness appends both automatically to
-every commit; they are accurate provenance, not noise, and a rule the tooling
-cannot follow costs a review round trip on every commit without improving the
-history. A reviewer must not block a merge over their presence, and no existing
-commit needs amending to strip them.
+agent-authored commits. Some harnesses add these automatically. Keep accurate
+provenance and leave existing commits intact.
 
 ## Branches
 
 `task/<slug>`, created by `rig task start <slug>`. Never work directly
 on the default branch.
-
-## Naming
-
-<!-- e.g. files kebab-case, types PascalCase, no abbreviations except id/url/api -->
-
-## Errors
-
-<!-- e.g. no silent catch; every thrown error carries a stable machine-readable code -->
-
-## Tests
-
-<!-- e.g. one assert per behaviour; test names read as sentences; no sleeps -->
 
 ## Code comments *(kit)*
 

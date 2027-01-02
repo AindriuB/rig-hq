@@ -266,7 +266,7 @@ func TestDefinitionStartLineAndBody(t *testing.T) {
 		name, out, line string
 		sent            bool
 	}{
-		{"sent", wfJSON, "definition=sent", true},
+		{"prepared", wfJSON, "definition=prepared", true},
 		{"none", `{"workflow":{"name":"kit-loop","version":3,"states":[]}}`, "definition=none reason=", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -34,7 +34,7 @@ Decided: approach A, event-log replication.
 - The server stores rig events verbatim, append-only, idempotent on the event ULID. They are keyed by (realm, repo key `host/path`, task id).
 - Projections (current task state and so on) are folded with rig-eventlog, so rig-hq can never disagree with `rig task show`.
 - Gaps are detected on the per-log `seq`.
-- `rig-relay` runs one `rig events --json --cursor-file` scan at a time against a scratch copy of its cursor, POSTs batches, and promotes the copy to the real cursor only after every batch is acknowledged. It does not use `--follow`: rig rewrites its cursor file after every scan, so a follow run would advance the cursor before the server acks.
+- Each repo/server pair in the shared relay runs one `rig events --json --cursor-file` scan at a time against a scratch copy of its cursor, POSTs batches, and promotes the copy to the real cursor only after every batch is acknowledged. It does not use `--follow`: rig rewrites its cursor file after every scan, so a follow run would advance the cursor before the server acks.
 - The relay's token lives in rig's secret store or the OS keychain, never in a repo file. The server URL follows rig's trust rule (as `tracker.url` does, see `internal/config/trust.go`): it is not read from a repo-tracked file.
 
 Rejected alternatives:
@@ -132,7 +132,7 @@ Token spend and developer time are the same shape from different sources. Pricin
 
 - Go, matching rig and rig-crew. Stdlib `net/http` with Go 1.22+ routing, no framework. rig's `go.mod` says go 1.24.0; this host has 1.27.4.
 - pgx for Postgres. SQL migrations embedded in the binary.
-- Event payloads in jsonb, plus typed projection tables.
+- Preserve event bytes in `raw bytea` even when Postgres cannot populate the nullable `data jsonb` column. Store projections in typed tables.
 - A standard OIDC/JWT library (go-oidc or lestrrat-go/jwx; see open questions).
 
 ## Shipping
@@ -169,5 +169,5 @@ Token spend and developer time are the same shape from different sources. Pricin
 2. The exact rig-eventlog API surface. Decide while extracting in phase 1.
 3. Whether `rig-relay` later folds into rig as `rig sync`.
 4. How rig's own `docs/plan`, kept untracked on whichever machine maintains rig, records the rig-side change.
-5. How the relay is deployed per developer: manual, a systemd/launchd unit, or a rig queued hook. Partly answered in 0.2.0: `rig-relay install` writes a systemd user unit (Linux) or a LaunchAgent (macOS) per clone; a rig queued hook is still open.
+5. Relay deployment is settled. One systemd user unit or macOS LaunchAgent serves the user's repositories. Per-clone units from 0.2.0 are migration inputs. Use `uninstall --repo DIR` to turn off one repository and handle its logins. Bare `uninstall` removes the shared service.
 6. Notices: settled. A notice may not be sent to a team the sender does not belong to, and an acknowledgement is keyed by notice and caller. See `docs/plan/specs/2026-12-08-notice-addresses.md`.

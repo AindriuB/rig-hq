@@ -2,7 +2,9 @@ package relay
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -28,13 +30,15 @@ func recording(t *testing.T, status func(n int) int) (*client.Client, func() int
 	t.Setenv("HOME", t.TempDir())
 	var mu sync.Mutex
 	n := 0
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		mu.Lock()
 		s := status(n)
 		n++
 		mu.Unlock()
 		w.WriteHeader(s)
-		_, _ = w.Write([]byte(`{}`))
+		var body struct{ Events []json.RawMessage }
+		_ = json.NewDecoder(req.Body).Decode(&body)
+		fmt.Fprintf(w, `{"accepted":%d,"duplicates":0,"gaps":[]}`, len(body.Events))
 	}))
 	t.Cleanup(srv.Close)
 	return &client.Client{BaseURL: srv.URL, Tokens: staticToken{}}, func() int { mu.Lock(); defer mu.Unlock(); return n }

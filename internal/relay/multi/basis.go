@@ -45,36 +45,24 @@ func basisOf(machinePath string, f machine.File, common, server, path string, re
 	if temporary && !b.exists {
 		return b, &refusal{"a temporary repo is sent only once it has a record"}
 	}
-	named := func(name string) int {
-		return slices.IndexFunc(remotes, func(r machine.Remote) bool { return r.Name == name })
+	i, err := remoteIndex(b.rec.Remote, remotes)
+	if err != nil && b.rec.Remote != "" {
+		return b, &refusal{fmt.Sprintf("remote %q, chosen for this repo, is gone; add it again with git remote add, or remove \"remote\" from the repo's entry in %s", redacted(b.rec.Remote), machinePath)}
 	}
-	// The record's remote, else origin, else the only one. A chosen remote is
-	// never replaced by another.
-	i := -1
-	if name := b.rec.Remote; name != "" {
-		if i = named(redacted(name)); i < 0 {
-			return b, &refusal{fmt.Sprintf("remote %q, chosen for this repo, is gone; add it again with git remote add, or remove \"remote\" from the repo's entry in %s",
-				redacted(name), machinePath)}
-		}
-		b.remote = name
-	} else if len(remotes) > 0 {
-		if i = named("origin"); i < 0 && len(remotes) == 1 {
-			i = 0
-		}
-		if i < 0 {
-			names := make([]string, len(remotes))
-			for n, r := range remotes {
-				names[n] = r.Name
-			}
-			return b, &refusal{fmt.Sprintf("%v (remotes: %s)", source.ErrAmbiguousRemote, strings.Join(names, ", "))}
-		}
+	if err != nil && !errors.Is(err, source.ErrNoRemote) {
+		return b, &refusal{err.Error()}
+	}
+	if i >= 0 {
 		b.remote = remotes[i].Name
+		if b.rec.Remote != "" {
+			b.remote = b.rec.Remote
+		}
 	}
 	d, err := f.Decide(common, server, remotes)
 	if err != nil {
 		return b, err
 	}
-	if !d.Allowed {
+	if !d.Allowed || i < 0 {
 		return b, &refusal{d.Reason()}
 	}
 	if b.rec.Move == "old" {
@@ -210,4 +198,16 @@ func (a *askedTokens) Refresh(ctx context.Context) error {
 		return errors.New("this token cannot be refreshed")
 	}
 	return r.Refresh(ctx)
+}
+
+func remoteIndex(chosen string, remotes []machine.Remote) (int, error) {
+	names := make([]string, len(remotes))
+	for i, r := range remotes {
+		names[i] = r.Name
+	}
+	name, err := source.SelectRemote(names, redacted(chosen))
+	if err != nil {
+		return -1, err
+	}
+	return slices.Index(names, name), nil
 }

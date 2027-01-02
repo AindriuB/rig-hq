@@ -152,14 +152,14 @@ func TestServeHoldsOneOfTwoCopiesThatJoinAtOnce(t *testing.T) {
 	two.record(h.home)
 	h.start()
 	var held, other *testRepo
-	eventually(t, 10*time.Second, "one is held; status "+h.dump(), func() bool {
+	eventually(t, 10*time.Second, "one is held", func() bool {
 		for _, c := range [][2]*testRepo{{app, two}, {two, app}} {
 			if p, _ := h.pair(c[0], s.url()); p.State == Held {
 				held, other = c[0], c[1]
 			}
 		}
 		return held != nil
-	})
+	}, h.dump)
 	close(release)
 	h.arrives(s, other.event(), 15*time.Second)
 	h.copied(held, other, s)
@@ -188,6 +188,7 @@ func TestServeNewIDRefusesWhileTheIDMayBeInUse(t *testing.T) {
 			unlock, err := d.Lock()
 			must(h.t, err)
 			h.t.Cleanup(func() { _ = unlock() })
+			must(h.t, os.Truncate(filepath.Join(d.Path(), "server"), 0))
 		}},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -200,19 +201,28 @@ func TestServeNewIDRefusesWhileTheIDMayBeInUse(t *testing.T) {
 			c.arrange(h, s, two, id)
 			h.start()
 			var p Pair
-			eventually(t, 30*time.Second, "held with the refusal; status "+h.dump(), func() bool {
+			eventually(t, 30*time.Second, "held with the refusal", func() bool {
 				p, _ = h.pair(two, s.url())
 				return p.State == Held && strings.Contains(p.Reason, c.why)
-			})
+			}, h.dump)
 			if len(p.Commands) != 0 || !strings.Contains(p.Reason, app.path) {
 				t.Fatalf("reason %q, commands %q", p.Reason, p.Commands)
 			}
 			h.stop()
 			n := s.count("")
+			snapshot := func() string {
+				var out strings.Builder
+				for _, path := range []string{h.machine, h.cfg.ConfigPath, state.ClaimPath(two.commonDir)} {
+					data, err := os.ReadFile(path)
+					fmt.Fprintf(&out, "%q %v", data, err)
+				}
+				return out.String()
+			}
+			before := snapshot()
 			if err := h.newID(two); err == nil || !strings.Contains(err.Error(), c.why) {
 				t.Fatalf("new-id: %v", err)
 			}
-			if h.cloneID(two, s) != id || s.count("") != n {
+			if snapshot() != before || h.cloneID(two, s) != id || s.count("") != n {
 				t.Fatal("the refusal changed something")
 			}
 		})
@@ -268,10 +278,10 @@ func TestServeShowsTheLockOfARunningPairInsteadOfTheCommand(t *testing.T) {
 	})
 	h.start()
 	h.arrives(s, app.event(), 30*time.Second)
-	eventually(t, 30*time.Second, "the refusal; status "+h.dump(), func() bool {
+	eventually(t, 30*time.Second, "the refusal", func() bool {
 		p, _ := h.pair(app, other.url())
 		return p.State == Held && strings.Contains(p.Reason, "holds a lock") && len(p.Commands) == 0
-	})
+	}, h.dump)
 }
 
 func TestServeJoinsOrdinaryClonesAndWorktreesByThemselves(t *testing.T) {
@@ -512,7 +522,7 @@ func TestServeCloneRaceTwoFoldersWithNoClaim(t *testing.T) { // AC9
 			var owner, held *testRepo
 			settle := func() {
 				h.start()
-				eventually(t, 30*time.Second, "one is held; status "+h.dump(), func() bool {
+				eventually(t, 30*time.Second, "one is held", func() bool {
 					a, _ := h.pair(app, s.url())
 					b, _ := h.pair(two, s.url())
 					switch {
@@ -524,7 +534,7 @@ func TestServeCloneRaceTwoFoldersWithNoClaim(t *testing.T) { // AC9
 						return false
 					}
 					return true
-				})
+				}, h.dump)
 				h.stop()
 			}
 			settle()
@@ -658,10 +668,10 @@ func TestServeCloneGateReadsTheClaim(t *testing.T) { // AC2
 			if c.state != Retrying {
 				return
 			}
-			eventually(t, 30*time.Second, "the file is named; status "+h.dump(), func() bool {
+			eventually(t, 30*time.Second, "the file is named", func() bool {
 				p, _ = h.pair(app, s.url())
 				return p.State == Retrying && strings.Contains(p.Reason, state.ClaimPath(app.commonDir))
-			})
+			}, h.dump)
 			// Tried again by itself.
 			must(t, os.Remove(state.ClaimPath(app.commonDir)))
 			write(t, state.ClaimPath(app.commonDir), string(claim), 0o600)

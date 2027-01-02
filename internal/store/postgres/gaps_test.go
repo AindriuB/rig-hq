@@ -1,6 +1,7 @@
 package postgres_test
 
 import (
+	"fmt"
 	"reflect"
 	"testing"
 
@@ -45,5 +46,54 @@ func TestGaps(t *testing.T) {
 				t.Fatalf("got %v want %v", got, c.want)
 			}
 		})
+	}
+}
+
+func BenchmarkGroupedGaps(b *testing.B) {
+	s := pgtest.New(b)
+	var tasks []string
+	var recs []postgres.EventRecord
+	for i := range 256 {
+		task := fmt.Sprintf("T%03d", 255-i)
+		if i == 0 {
+			task = ""
+		}
+		tasks = append(tasks, task)
+		for j, seq := range []int{2, 2, 4} {
+			id := fmt.Sprintf("E%d-%d", i, j)
+			recs = append(recs, ibRec(task, projEv(seq, id, "note", `{}`)))
+		}
+	}
+	if _, _, err := s.AppendEvents(ctx, 1, recs); err != nil {
+		b.Fatal(err)
+	}
+	for _, n := range []int{1, 16, 256} {
+		b.Run(fmt.Sprint(n), func(b *testing.B) {
+			for b.Loop() {
+				groups, err := s.GapsForLogs(ctx, 1, "r", tasks[:n], 4097)
+				if err != nil || len(groups) != n || groups[n-1].Task != tasks[n-1] || len(groups[n-1].Missing) != 2 {
+					b.Fatal(n, err)
+				}
+			}
+		})
+	}
+}
+
+func TestGroupedGapsKeepRequestOrderAndLimit(t *testing.T) {
+	s := pgtest.New(t)
+	var recs []postgres.EventRecord
+	for i, task := range []string{"A", "", "B"} {
+		for j, seq := range []int{2, 2, 4} {
+			id := fmt.Sprintf("E%d-%d", i, j)
+			recs = append(recs, ibRec(task, projEv(seq, id, "note", `{}`)))
+		}
+	}
+	if _, _, err := s.AppendEvents(ctx, 1, recs); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.GapsForLogs(ctx, 1, "r", []string{"B", "", "A"}, 3)
+	want := []postgres.LogGaps{{Task: "B", Missing: []postgres.SeqRange{{1, 1}, {3, 3}}}, {Task: "", Missing: []postgres.SeqRange{{1, 1}}}}
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatal(got, err)
 	}
 }

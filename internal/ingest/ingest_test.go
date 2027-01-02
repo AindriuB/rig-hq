@@ -160,7 +160,7 @@ func TestIngestFoldOncePerTask(t *testing.T) {
 	s := newStore(t)
 	var mu sync.Mutex
 	calls := 0
-	fold := func(e []eventlog.Event, d []string) (postgres.TaskRow, bool) {
+	fold := func(e []eventlog.Event, d []string) (postgres.TaskRow, bool, error) {
 		mu.Lock()
 		calls++
 		mu.Unlock()
@@ -481,7 +481,7 @@ func (f *fakeStore) TouchSource(context.Context, int64, postgres.Source, time.Ti
 	f.calls = append(f.calls, "touch")
 	return nil
 }
-func (f *fakeStore) Gaps(context.Context, int64, string, string) ([]postgres.SeqRange, error) {
+func (f *fakeStore) GapsForLogs(context.Context, int64, string, []string, int) ([]postgres.LogGaps, error) {
 	f.calls = append(f.calls, "gaps")
 	return nil, nil
 }
@@ -508,7 +508,7 @@ func TestIngestStoreDown(t *testing.T) {
 		f := &fakeStore{}
 		srv := newServer(t, ingest.Deps{Store: f}, writer)
 		post(t, srv, batch(item("T1", ev(1, "T1", "created", created)), item("", ev(1, "N1", "note", `{}`))), nil)
-		if got := strings.Join(f.calls, ","); got != "ingest,touch,gaps,gaps" {
+		if got := strings.Join(f.calls, ","); got != "ingest,touch,gaps" {
 			t.Fatalf("calls %s", got)
 		}
 	})

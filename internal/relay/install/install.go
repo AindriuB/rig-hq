@@ -1,8 +1,6 @@
-// Package install keeps one clone's relay running without a terminal.
-//
-// The platform-independent part lives here: the unit id, the command line, the
-// path rules and a registry that platform files fill in init(). Linux's systemd
-// user units are in systemd.go; another platform adds a file and calls Register.
+// Package install manages the shared user service. Start with MachineSpec,
+// MachineArgs and Machine in machine.go. Legacy per-clone units and timers
+// still need to be identified and stopped during migration.
 package install
 
 import (
@@ -23,7 +21,7 @@ import (
 	"time"
 )
 
-// Spec is everything a platform needs to install one clone's relay.
+// Spec describes the legacy per-clone service.
 type Spec struct {
 	Repo      string // canonical absolute repo path
 	RigRelay  string // absolute path of the rig-relay binary
@@ -42,7 +40,7 @@ type Spec struct {
 	CredentialAccount string
 }
 
-// TimerMode reports whether the relay runs as a timer rather than a loop.
+// TimerMode reports whether the legacy relay runs as a timer rather than a loop.
 func (s Spec) TimerMode() bool { return s.Timer > 0 }
 
 // Env is what a platform needs from the process, injectable in tests.

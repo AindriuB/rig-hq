@@ -21,9 +21,9 @@ func tqSeed(t *testing.T, s *postgres.Store, repo, id, parent string, updated ti
 	if _, _, err := s.AppendEvents(ctx, 1, []postgres.EventRecord{{RepoKey: repo, TaskID: id, CloneID: "c", Developer: "d", Event: ev}}); err != nil {
 		t.Fatal(err)
 	}
-	fold := func(_ []eventlog.Event, devs []string) (postgres.TaskRow, bool) {
+	fold := func(_ []eventlog.Event, devs []string) (postgres.TaskRow, bool, error) {
 		return postgres.TaskRow{RepoKey: repo, TaskID: id, Parent: parent, Developers: devs, Created: tqBase,
-			Updated: updated, Doc: []byte(`{}`)}, true
+			Updated: updated, Doc: []byte(`{}`)}, true, nil
 	}
 	if err := s.RefreshTask(ctx, 1, repo, id, fold); err != nil {
 		t.Fatal(err)
@@ -292,8 +292,8 @@ func TestCoordinatesLatestEventUsesIndex(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	fold := func(_ []eventlog.Event, devs []string) (postgres.TaskRow, bool) {
-		return postgres.TaskRow{RepoKey: "r", TaskID: "T", Developers: devs, Created: tqBase, Updated: tqBase, Doc: []byte(`{}`)}, true
+	fold := func(_ []eventlog.Event, devs []string) (postgres.TaskRow, bool, error) {
+		return postgres.TaskRow{RepoKey: "r", TaskID: "T", Developers: devs, Created: tqBase, Updated: tqBase, Doc: []byte(`{}`)}, true, nil
 	}
 	if err := s.RefreshTask(ctx, 1, "r", "T", fold); err != nil {
 		t.Fatal(err)

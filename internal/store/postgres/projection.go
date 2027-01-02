@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -53,8 +55,8 @@ type TransitionRow struct {
 }
 
 // FoldFunc folds a task log and its distinct developers to a row. It returns
-// false when the log is not a task (no created event).
-type FoldFunc func(events []eventlog.Event, developers []string) (TaskRow, bool)
+// false with no error only for a log without a task. An error aborts the transaction.
+type FoldFunc func(events []eventlog.Event, developers []string) (TaskRow, bool, error)
 
 // projLockKey derives the advisory lock key for one task log.
 func projLockKey(realm int64, repoKey, taskID string) int64 {
@@ -101,7 +103,10 @@ func refreshTx(ctx context.Context, tx pgx.Tx, realm int64, repoKey, taskID stri
 		return err
 	}
 
-	row, ok := fold(events, developers)
+	row, ok, err := fold(events, developers)
+	if err != nil {
+		return fmt.Errorf("refresh task: realm %d repo %q task %q: fold: %w", realm, repoKey, taskID, err)
+	}
 	if !ok {
 		if _, err := tx.Exec(ctx, `delete from task_transitions where realm_id=$1 and repo_key=$2 and task_id=$3`,
 			realm, repoKey, taskID); err != nil {
@@ -323,34 +328,38 @@ type projMeta struct {
 // the developers, event count and last position of the same log. One
 // statement means one snapshot, so the stats always describe the events.
 func projEvents(ctx context.Context, tx pgx.Tx, realm int64, repoKey, taskID string) (out []eventlog.Event, developers []string, count, lastPos int64, meta map[string]projMeta, err error) {
-	rows, err := tx.Query(ctx, `with e as (
-			select raw, seq, id, developer, pos, received_at from events where realm_id=$1 and repo_key=$2 and task_id=$3)
-		select raw, id, developer, received_at,
-			coalesce((select array_agg(d order by d collate "C") from (select distinct developer d from e) x), '{}'),
-			(select count(*) from e), (select coalesce(max(pos), 0) from e)
-		from e order by seq, id`, realm, repoKey, taskID)
+	rows, err := tx.Query(ctx, `select raw,id,developer,received_at,pos from events
+ where realm_id=$1 and repo_key=$2 and task_id=$3 order by seq,id collate "C"`, realm, repoKey, taskID)
 	if err != nil {
 		return nil, nil, 0, 0, nil, fmt.Errorf("refresh task: events: %w", err)
 	}
 	defer rows.Close()
 	meta = map[string]projMeta{}
+	// The scan already visits every row in the same snapshot. Avoid sending
+	// the whole developer list and aggregate values back with every event.
+	devs := map[string]struct{}{}
 	for rows.Next() {
 		var raw []byte
 		var id string
 		var m projMeta
-		if err := rows.Scan(&raw, &id, &m.developer, &m.received, &developers, &count, &lastPos); err != nil {
+		var pos int64
+		if err := rows.Scan(&raw, &id, &m.developer, &m.received, &pos); err != nil {
 			return nil, nil, 0, 0, nil, fmt.Errorf("refresh task: events: %w", err)
 		}
 		var ev eventlog.Event
 		if err := json.Unmarshal(raw, &ev); err != nil {
 			return nil, nil, 0, 0, nil, fmt.Errorf("refresh task: decode: %w", err)
 		}
+		devs[m.developer] = struct{}{}
+		lastPos = max(lastPos, pos)
+		count++
 		meta[id] = m
 		out = append(out, ev)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, nil, 0, 0, nil, fmt.Errorf("refresh task: events: %w", err)
 	}
+	developers = slices.Sorted(maps.Keys(devs))
 	return out, developers, count, lastPos, meta, nil
 }
 

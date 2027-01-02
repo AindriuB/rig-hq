@@ -21,7 +21,7 @@ import (
 )
 
 // worker watches one repository and runs a pair for each server it may be sent
-// to. Only its own goroutine reads the repository, so a stuck git stops no other.
+// to. Pair attempts and pre-send gates also read Git independently.
 type worker struct {
 	s      *server
 	dir    string // the git directory as rig or machine.json names it
@@ -52,16 +52,18 @@ func (w *worker) share() *source.Slots {
 // snapshot is the worker's status entries and whether the repo has been read.
 func (w *worker) snapshot() (entries []Pair, common string, evaluated bool) {
 	w.mu.Lock()
-	defer w.mu.Unlock()
+	common, evaluated = w.common, w.evaluated
+	pairs := slices.Collect(maps.Values(w.pairs))
 	entries = slices.Clone(w.static)
+	w.mu.Unlock()
 	// A running pair holds its lock, so new-id would refuse.
 	busy := false
-	for _, p := range w.pairs {
+	for _, p := range pairs {
 		p.mu.Lock()
 		busy = busy || p.running
 		p.mu.Unlock()
 	}
-	for _, p := range w.pairs {
+	for _, p := range pairs {
 		st := p.status()
 		p.mu.Lock()
 		if p.copied && busy {
@@ -71,7 +73,7 @@ func (w *worker) snapshot() (entries []Pair, common string, evaluated bool) {
 		entries = append(entries, st)
 	}
 	slices.SortFunc(entries, func(a, b Pair) int { return strings.Compare(a.Server, b.Server) })
-	return entries, w.common, w.evaluated
+	return entries, common, evaluated
 }
 
 // wakeBlind starts at once the pairs whose last read failed, now that the repo
@@ -180,7 +182,7 @@ func isRecordOf(r machine.Repo, common, server string) bool {
 }
 
 // recordAt is the index of the record of common and server, or -1. The last
-// one counts, as Decide reads them.
+// one supplies settings. Decide refuses if any matching record is off.
 func recordAt(f machine.File, common, server string) int {
 	for i := len(f.Repos) - 1; i >= 0; i-- {
 		if isRecordOf(f.Repos[i], common, server) {
@@ -364,11 +366,7 @@ func (w *worker) evaluate(ctx context.Context) {
 
 // keyNow is the key the repo is sent under, by the remote basisOf takes.
 func keyNow(rec machine.Repo, remotes []machine.Remote) string {
-	name := cmp.Or(redacted(rec.Remote), "origin")
-	i := slices.IndexFunc(remotes, func(r machine.Remote) bool { return r.Name == name })
-	if i < 0 && rec.Remote == "" && len(remotes) == 1 {
-		i = 0
-	}
+	i, _ := remoteIndex(rec.Remote, remotes)
 	if i < 0 || len(remotes[i].Keys) == 0 {
 		return ""
 	}
